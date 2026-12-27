@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1 (2026-12-27)
+
+- Document update contract in `docs/updates.md` for full OSS release audit compliance.
+
 ## 0.1.0 (2026-12-27)
 
 - Initial release of the Click web framework built in Clack.
