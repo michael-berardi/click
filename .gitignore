@@ -1,0 +1,5 @@
+.clack-out/
+.click-cache/
+dist/
+*.tmp
+.DS_Store

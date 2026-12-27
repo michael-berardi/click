@@ -1,0 +1,14 @@
+# Click Architecture
+
+## Compilation Pipeline (`click build`)
+
+1. **Config & path validation** (`src/config.cl`): Parses `click.toml`, rejects unknown keys, unsafe `out_dir` paths, and CSP header injection characters.
+2. **Symlink-safe discovery** (`src/builder.cl`): Walks `src/` and `public/` using `symlink_metadata`, failing immediately on any symlink. Detects route collisions before compilation.
+3. **Parallel `.click` compilation** (`src/template.cl`): Compiles pages across CPU cores. Resolves frontmatter, JSON data, layouts, `<slot />`, `<Component />`, `{#each}`, `{#if}`, and built-in zero-JS primitives. Interpolated values are HTML-escaped and sealed so untrusted data can never execute in subsequent template passes.
+4. **O(N) CSS & HTML minification** (`src/minify.cl`): Deduplicates and hoists `<style>` blocks in cascade order (global -> layout -> page/component), inlines critical CSS into `<head>` for single-roundtrip first paint, and minifies HTML while preserving raw-text and inline phrasing whitespace.
+5. **Parallel multi-codec precompression** (`src/compress.cl`): Generates `.br` (Brotli-11), `.zst` (Zstd-19), and `.gz` (Gzip-9) sidecars cached by content SHA-256 in `.click-cache/`.
+6. **Atomic audit & publish** (`src/security.cl`, `src/builder.cl`): Tokenizes and audits every compiled HTML page and public `.html`/`.svg` asset. Builds into a staging directory and swaps into `dist/` only after all security and WCAG checks pass. Emits `sitemap.xml`, `robots.txt`, and Cloudflare Pages/Workers `_headers`.
+
+## Pre-Baked Wire Server (`click serve`)
+
+At startup, `src/server.cl` reads `dist/` into an immutable `Arc<RouteTable>` backed by Clack's OS-entropy SipHash-2-4 `HashMap`. For each route and encoding (`br`, `zstd`, `gzip`, `identity`), the complete HTTP/1.1 response (status line, content headers, `Vary`, content-hash weak ETag, strict security headers, and compressed payload) is concatenated into a single contiguous `Vec<u8>`. Each `GET` request executes with lock-free lookup and a single `write_all()` syscall over `TCP_NODELAY` keep-alive connections, bounded by a total header deadline, per-IP connection cap, and strict request framing checks.
