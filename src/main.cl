@@ -787,3 +787,31 @@ fn test_opus_round3_utf8_entities_refresh_and_minify() {
 
     let _ = std::fs::remove_dir_all(base);
 }
+
+
+#[test]
+fn test_opus_round4_script_prefix_no_hang() {
+    let base = "/tmp/click-test-round4";
+    let _ = std::fs::remove_dir_all(base);
+    std::fs::create_dir_all(&format!("{}/src/pages", base)).unwrap();
+    std::fs::write(&format!("{}/click.toml", base), "name = \"t\"\nsite_url = \"https://t.test\"\n").unwrap();
+    std::fs::write(
+        &format!("{}/src/pages/index.click", base),
+        "<!doctype html><html lang=\"en\"><head><title>Caf&eacute;</title></head><body><main><script-runner>hi</script-runner><scripty>ok</scripty></main></body></html>"
+    ).unwrap();
+    let b = builder::build_site(base, true).unwrap();
+    let h = std::fs::read_to_string(&b.pages[0].out_path).unwrap();
+    assert!(h.contains("<script-runner>hi</script-runner>"));
+    assert!(h.contains("<scripty>ok</scripty>"));
+
+    // Unclosed `<script src=a.js>` must NOT hang — must return Err from zero-JS audit promptly
+    std::fs::write(
+        &format!("{}/src/pages/index.click", base),
+        "<!doctype html><html lang=\"en\"><head><title>T</title></head><body><main><script src=a.js></main></body></html>"
+    ).unwrap();
+    let bad = builder::build_site(base, true);
+    assert!(bad.is_err(), "unclosed <script src=a.js> must fail audit without hanging");
+
+    assert_eq!(security::decode_html_entities("Caf&eacute;&nbsp;1"), "Café\u{00a0}1");
+    let _ = std::fs::remove_dir_all(base);
+}

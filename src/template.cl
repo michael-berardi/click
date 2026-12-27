@@ -638,19 +638,6 @@ fn interpolate_expressions(input: &str, scope: &serde_json::Value) -> Result<Str
     let mut i: usize = 0;
 
     while i < n {
-        // Copy `<script ...>...</script>` blocks verbatim so JSON-LD `{...}` placeholders never execute as template code
-        if bytes[i] == b'<' && i + 7 < n && bytes[i..i + 7].eq_ignore_ascii_case(b"<script") {
-            let b7 = bytes[i + 7];
-            if b7 == b'>' || b7 == b' ' || b7 == b'\t' || b7 == b'\n' || b7 == b'\r' || b7 == b'/' {
-                let lower_tail = input[i..].to_ascii_lowercase();
-                if let Some(close_rel) = lower_tail.find("</script>") {
-                    let end = i + close_rel + 9;
-                    out.push_str(&input[i..end]);
-                    i = end;
-                    continue;
-                }
-            }
-        }
         // Fast scan to next `{` or `<script`
         let start = i;
         while i < n && bytes[i] != b'{' && !(bytes[i] == b'<' && i + 7 < n && bytes[i..i + 7].eq_ignore_ascii_case(b"<script")) {
@@ -662,7 +649,21 @@ fn interpolate_expressions(input: &str, scope: &serde_json::Value) -> Result<Str
         if i >= n {
             break;
         }
-        if bytes[i] != b'{' {
+        if bytes[i] == b'<' {
+            // Copy well-formed `<script ...>...</script>` verbatim so JSON-LD `{...}` never executes as template code
+            let b7 = if i + 7 < n { bytes[i + 7] } else { 0 };
+            if b7 == b'>' || b7 == b' ' || b7 == b'\t' || b7 == b'\n' || b7 == b'\r' || b7 == b'/' {
+                let lower_tail = input[i..].to_ascii_lowercase();
+                if let Some(close_rel) = lower_tail.find("</script>") {
+                    let close_end = i + close_rel + 9;
+                    out.push_str(&input[i..close_end]);
+                    i = close_end;
+                    continue;
+                }
+            }
+            // Not a complete `<script ...>...</script>` tag (`<script-runner>`, `<scripty>`, unclosed): emit `<` and advance
+            out.push('<');
+            i += 1;
             continue;
         }
         if i + 1 < n && bytes[i + 1] == b'{' {
