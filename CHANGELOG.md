@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.2 (2026-12-27)
+
+- Add `update-contract: v1` marker to `docs/updates.md`.
+
 ## 0.1.1 (2026-12-27)
 
 - Document update contract in `docs/updates.md` for full OSS release audit compliance.

@@ -4,7 +4,7 @@ use std::io::{Write, IsTerminal};
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 
-pub const VERSION: &str = "0.1.1";
+pub const VERSION: &str = "0.1.2";
 
 const AGENT: &str = "click-update-check";
 const DAY: u64 = 86400;

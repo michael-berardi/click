@@ -1,3 +1,4 @@
+<!-- update-contract: v1 -->
 # Updates
 
 Click checks for new stable releases anonymously at most once every 24 hours when run interactively in a TTY outside CI.

@@ -6,9 +6,9 @@ Click delivers the component authoring ergonomics of Astro — single-file pages
 
 ## Benchmarks against stock Astro
 
-Measured on an Apple M5 Max (18 CPU cores, macOS) comparing stock Astro v5.18.2 (default config) against stock Click v0.1.1 on an identical 5-page site with alternating runs (5 cold builds, 5 warm builds, 5,000 keep-alive requests at 16 concurrency, 1,000 single-client requests). Full methodology and harness in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and [bench/astro-vs-click.sh](bench/astro-vs-click.sh).
+Measured on an Apple M5 Max (18 CPU cores, macOS) comparing stock Astro v5.18.2 (default config) against stock Click v0.1.2 on an identical 5-page site with alternating runs (5 cold builds, 5 warm builds, 5,000 keep-alive requests at 16 concurrency, 1,000 single-client requests). Full methodology and harness in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and [bench/astro-vs-click.sh](bench/astro-vs-click.sh).
 
-| Metric | Stock Astro v5.18.2 | Click v0.1.1 | Advantage |
+| Metric | Stock Astro v5.18.2 | Click v0.1.2 | Advantage |
 | --- | ---: | ---: | ---: |
 | Cold build (median of 5) | 2,320 ms | 51 ms | **45.5× faster** |
 | Warm rebuild (median of 5) | 1,812 ms | 19 ms | **95.4× faster** |
@@ -25,7 +25,7 @@ Measured on an Apple M5 Max (18 CPU cores, macOS) comparing stock Astro v5.18.2 
 
 Porting a multi-section production agency site from Astro (37 script requests, 341.8 KiB JS transferred, 711.6 KiB total) to Click (0 script requests, 0 B JS, 8.3 KiB Brotli HTML and inline CSS fitting inside a single TCP initial congestion window):
 
-| Lighthouse Audit (Mobile) | Production Astro | Click v0.1.1 | Delta |
+| Lighthouse Audit (Mobile) | Production Astro | Click v0.1.2 | Delta |
 | --- | ---: | ---: | ---: |
 | Performance / A11y / Best Practices / SEO | 74 / 100 / 100 / 100 | **100 / 100 / 100 / 100** | **+26 Performance** |
 | Largest Contentful Paint (LCP) | 5.8 s | **0.9 s** | **6.4× faster** |
