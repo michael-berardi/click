@@ -154,10 +154,6 @@ pub fn sanitize_single_line(raw: &str) -> String {
             out.push(' ');
         } else if ch == '"' || ch == '\\' {
             out.push(' ');
-        } else if ch == '{' {
-            out.push_str("&#123;");
-        } else if ch == '}' {
-            out.push_str("&#125;");
         } else {
             out.push(ch);
         }

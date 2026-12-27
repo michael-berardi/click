@@ -57,7 +57,7 @@ pub fn minify_css(input: &str) -> String {
                 if i < n {
                     let next = bytes[i];
                     let prev_tok = prev.is_ascii_alphanumeric() || prev == b'%' || prev == b'_' || prev == b'-' || prev == b')';
-                    let next_tok = next.is_ascii_alphanumeric() || next == b'_' || next == b'-' || next == b'(';
+                    let next_tok = next.is_ascii_alphanumeric() || next == b'_' || next == b'-' || next == b'(' || (next == b'.' && i + 1 < n && bytes[i + 1].is_ascii_digit());
                     if prev_tok && next_tok {
                         pending_space = true;
                     }

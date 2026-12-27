@@ -1,23 +1,23 @@
 # Click
 
-Click is a zero-JavaScript web framework in [Clack](https://github.com/michael-berardi/clack) that builds 35× faster than Astro, serves at 34,138 req/sec and 3.2 MiB RAM, and ports Astro or Next.js sites in one command.
+Click is a zero-JavaScript web framework in [Clack](https://github.com/michael-berardi/clack) that builds 21× faster than Astro, serves at 42,544 req/sec using 53× less RAM, and ports Astro or Next.js sites in one command.
 
 Click delivers Astro's authoring ergonomics — single-file pages, layouts, slots, frontmatter, JSON data, scoped CSS, and file-based routing — without Node.js, npm, V8, or a single byte of client-side JavaScript. Every page undergoes cascade-preserving CSS tree-shaking, parallel Brotli-11/Zstd-19/Gzip-9 precompression, and scriptless CSP enforcement before serving from a pre-baked wire buffer in a single write syscall.
 
 ## Benchmarks against stock Astro
 
-Measured on an Apple M5 Max (18 CPU cores, macOS) comparing stock Astro v5.18.2 (default config) against stock Click v0.2.0 on an identical 5-page site with alternating runs (5 cold builds, 5 warm builds, 5,000 keep-alive requests at 16 concurrency, 1,000 single-client requests). Full methodology and harness in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and [bench/astro-vs-click.sh](bench/astro-vs-click.sh).
+Measured on an Apple M5 Max (18 CPU cores, macOS) comparing current stock Astro v7.5.3 (default config) against stock Click v0.2.0 on identical 5-page markup with alternating runs (5 cold builds, 5 warm builds, 5,000 keep-alive requests at 16 concurrency, 1,000 single-client requests). Full methodology and harness in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and [bench/astro-vs-click.sh](bench/astro-vs-click.sh).
 
-| Metric | Stock Astro v5.18.2 | Click v0.2.0 | Advantage |
+| Metric | Stock Astro v7.5.3 | Click v0.2.0 | Advantage |
 | --- | ---: | ---: | ---: |
-| Cold build (median of 5) | 799 ms | 44 ms | **18.2× faster** |
-| Warm rebuild (median of 5) | 811 ms | 23 ms | **35.3× faster** |
-| Throughput (16 concurrent) | 11,861 req/sec | 34,138 req/sec | **2.9× higher** |
-| p99 latency (16 concurrent) | 11.35 ms | 0.92 ms | **12.4× lower** |
-| p50 latency (single client) | 116 µs | 27 µs | **4.3× lower** |
-| p99 latency (single client) | 354 µs | 108 µs | **3.3× lower** |
-| Server memory (RSS) | 122.6 MiB | 3.2 MiB | **38.5× less RAM** |
-| Install footprint | 151 MiB | 896 KiB | **172× smaller** |
+| Cold build (median of 5) | 1,059 ms | 62 ms | **17.1× faster** |
+| Warm rebuild (median of 5) | 693 ms | 32 ms | **21.7× faster** |
+| Throughput (16 concurrent) | 5,473 req/sec | 42,544 req/sec | **7.8× higher** |
+| p99 latency (16 concurrent) | 6.49 ms | 0.94 ms | **6.9× lower** |
+| p50 latency (single client) | 441 µs | 59 µs | **7.5× lower** |
+| p99 latency (single client) | 1,281 µs | 184 µs | **7.0× lower** |
+| Server memory (RSS) | 243.7 MiB | 4.6 MiB | **53.4× less RAM** |
+| Install footprint | 176 MiB | 896 KiB | **201× smaller** |
 | Client JavaScript shipped | Optional islands | **0 B (enforced)** | **Zero JS** |
 | Default security headers | 0 headers | **8 strict headers + scriptless CSP** | **Hardened by default** |
 

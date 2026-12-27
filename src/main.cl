@@ -742,3 +742,48 @@ fn test_opus_round2_regressions() {
 
     let _ = std::fs::remove_dir_all(base);
 }
+
+
+#[test]
+fn test_opus_round3_utf8_entities_refresh_and_minify() {
+    let cfg = config::SiteConfig::defaults();
+
+    let base = "/tmp/click-test-round3";
+    let _ = std::fs::remove_dir_all(base);
+    std::fs::create_dir_all(&format!("{}/src/pages", base)).unwrap();
+    std::fs::write(&format!("{}/click.toml", base), "name = \"t\"\nsite_url = \"https://t.test\"\n").unwrap();
+    std::fs::write(
+        &format!("{}/src/pages/index.click", base),
+        "---\ntitle = \"Café — {x}\"\n---\n<!doctype html><html lang=\"en\"><head><title>{title}</title></head><body><main><p>café</p><i>日本</i></main></body></html>"
+    ).unwrap();
+    let b = builder::build_site(base, true).unwrap();
+    let h = std::fs::read_to_string(&b.pages[0].out_path).unwrap();
+    assert!(h.contains("<p>café</p>"));
+    assert!(h.contains("<i>日本</i>"));
+    assert!(h.contains("<title>Café — {x}</title>"), "literal brace in title mangled: {}", h);
+
+    let p_in = format!("{}/pre", base);
+    let p_out = format!("{}/pre-out", base);
+    std::fs::create_dir_all(&format!("{}/dist", p_in)).unwrap();
+    std::fs::write(
+        &format!("{}/dist/index.html", p_in),
+        "<!doctype html><html lang=\"en\"><head><title>A &mdash; B {x}</title></head><body><main><p>café</p></main></body></html>"
+    ).unwrap();
+    let _ = port::run_port(p_in.as_str(), p_out.as_str(), "", "", 5).unwrap();
+    let pb = builder::build_site(p_out.as_str(), true).unwrap();
+    let ph = std::fs::read_to_string(&pb.pages[0].out_path).unwrap();
+    assert!(ph.contains("<title>A — B {x}</title>") && !ph.contains("&amp;mdash;"), "entity/brace bug: {}", ph);
+
+    for payload in [
+        "<!doctype html><html lang=\"en\"><head><meta http-equiv=\"refresh\" content=\"0 url=javascript:alert(1)\"></head><body></body></html>",
+        "<!doctype html><html lang=\"en\"><head><meta http-equiv=\"refresh\" content=\"0;url=javascript:alert(1)\" content=\"0;url=/safe\"></head><body></body></html>",
+    ] {
+        let f = security::audit_html("/r/", payload, 100, &cfg);
+        assert!(f.iter().any(|x| x.severity == "error"), "meta refresh gap: {}", payload);
+    }
+
+    let mc = minify::minify_css(".a/**/.b{margin:0/**/.5em}");
+    assert!(mc.contains(".a.b{margin:0 .5em}"), "got: {}", mc);
+
+    let _ = std::fs::remove_dir_all(base);
+}

@@ -121,6 +121,24 @@ fn decode_single_entity(ent: &str) -> Option<char> {
         "colon" => Some(':'),
         "tab" => Some('\t'),
         "newline" => Some('\n'),
+        "nbsp" => Some(' '),
+        "mdash" => Some('—'),
+        "ndash" => Some('–'),
+        "rsquo" => Some('’'),
+        "lsquo" => Some('‘'),
+        "rdquo" => Some('”'),
+        "ldquo" => Some('“'),
+        "copy" => Some('©'),
+        "reg" => Some('®'),
+        "trade" => Some('™'),
+        "middot" => Some('·'),
+        "hellip" => Some('…'),
+        "bull" => Some('•'),
+        "rarr" => Some('→'),
+        "larr" => Some('←'),
+        "times" => Some('×'),
+        "laquo" => Some('«'),
+        "raquo" => Some('»'),
         _ => None,
     }
 }
@@ -760,23 +778,30 @@ pub fn audit_markup_asset(route: &str, markup: &str, cfg: &SiteConfig) -> Vec<Au
         }
         if tag == "meta" {
             let mut is_refresh = false;
-            let mut content_val = String::new();
+            let mut content_vals: Vec<String> = Vec::new();
             for (k, v) in attrs {
                 if k == "http-equiv" && decode_html_entities(v.as_str()).trim().eq_ignore_ascii_case("refresh") {
                     is_refresh = true;
                 }
                 if k == "content" {
-                    content_val = decode_html_entities(v.as_str());
+                    content_vals.push(decode_html_entities(v.as_str()));
                 }
             }
             if is_refresh {
-                if let Some(sep_idx) = content_val.find(|c| c == ';' || c == ',') {
-                    let mut rest = content_val[sep_idx + 1..].trim();
+                for content_val in content_vals {
+                    let trimmed = content_val.trim_start();
+                    let mut p = 0usize;
+                    let cb = trimmed.as_bytes();
+                    while p < cb.len() && (cb[p].is_ascii_digit() || cb[p] == b'.') { p += 1; }
+                    let mut rest = trimmed[p..].trim_start();
+                    if let Some(r) = rest.strip_prefix(';').or_else(|| rest.strip_prefix(',')) {
+                        rest = r.trim_start();
+                    }
                     let rest_l = rest.to_ascii_lowercase();
                     if rest_l.starts_with("url") {
                         let after_url = rest[3..].trim_start();
                         if let Some(after_eq) = after_url.strip_prefix('=') {
-                            rest = after_eq.trim();
+                            rest = after_eq.trim_start();
                         }
                     }
                     let raw_u = rest.trim_matches('"').trim_matches('\'').trim();

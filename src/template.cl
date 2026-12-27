@@ -639,7 +639,7 @@ fn interpolate_expressions(input: &str, scope: &serde_json::Value) -> Result<Str
 
     while i < n {
         // Copy `<script ...>...</script>` blocks verbatim so JSON-LD `{...}` placeholders never execute as template code
-        if bytes[i] == b'<' && i + 7 < n && input[i..i + 7].eq_ignore_ascii_case("<script") {
+        if bytes[i] == b'<' && i + 7 < n && bytes[i..i + 7].eq_ignore_ascii_case(b"<script") {
             let b7 = bytes[i + 7];
             if b7 == b'>' || b7 == b' ' || b7 == b'\t' || b7 == b'\n' || b7 == b'\r' || b7 == b'/' {
                 let lower_tail = input[i..].to_ascii_lowercase();
@@ -653,7 +653,7 @@ fn interpolate_expressions(input: &str, scope: &serde_json::Value) -> Result<Str
         }
         // Fast scan to next `{` or `<script`
         let start = i;
-        while i < n && bytes[i] != b'{' && !(bytes[i] == b'<' && i + 7 < n && input[i..i + 7].eq_ignore_ascii_case("<script")) {
+        while i < n && bytes[i] != b'{' && !(bytes[i] == b'<' && i + 7 < n && bytes[i..i + 7].eq_ignore_ascii_case(b"<script")) {
             i += 1;
         }
         if i > start {
