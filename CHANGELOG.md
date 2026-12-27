@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0 (2026-12-27)
+
+- Add `click port` command to convert Astro and Next.js sites (live SSR snapshot, prebuilt `dist/`/`out/`, or direct `.astro`/`.tsx` source) into zero-JS Click projects with automatic asset localization, hydration stripping, and pure-CSS interactive lowering (radio tabs, marquee pause/play, mobile nav drawer, WCAG 2.1 AA accessibility dialog).
+- Add sound, cascade-preserving per-page CSS tree-shaking (`src/css_purge.cl`) with Tailwind v3/v4 escaped selector support, `@layer`/`@media`/`@supports` preservation, last-wins `@keyframes` pruning, and automatic primary `.woff2` `fetchpriority="high"` font preloading.
+- Harden CSS/HTML minifiers (`src/minify.cl`) for strict O(N) performance, Tailwind backslash/hex escapes, `--var: ;` custom properties, `0/**/auto`, and unquoted `url(...)`.
+- Harden static security auditor (`src/security.cl`) against SVG SMIL `<animate>`/`<set>` `href`/event injection and `<meta http-equiv="refresh" content="...url=javascript:...">`, audit public `.xml`/`.xhtml`, escape `</style` in inlined CSS, enforce strict same-origin manual redirect checks + symlink rejection + TOML/frontmatter/template-interpolation sanitization in `click port`, and restrict immutable cache headers to content-hashed paths.
+
 ## 0.1.2 (2026-12-27)
 
 - Add `update-contract: v1` marker to `docs/updates.md`.

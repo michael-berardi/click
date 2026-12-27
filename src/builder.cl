@@ -7,6 +7,7 @@ use std::thread;
 use std::time::Instant;
 use crate::config::{load_config_checked, SiteConfig};
 use crate::compress;
+use crate::css_purge;
 use crate::minify;
 use crate::security;
 use crate::template::{parse_click_doc, render_template, unseal, ParsedDoc, RenderContext};
@@ -179,7 +180,7 @@ fn copy_and_audit_public_assets(
                     message: format!("/{}: JavaScript file forbidden in Zero-JS mode", rel),
                 });
             }
-        } else if lower.ends_with(".html") || lower.ends_with(".htm") || lower.ends_with(".svg") {
+        } else if lower.ends_with(".html") || lower.ends_with(".htm") || lower.ends_with(".svg") || lower.ends_with(".xml") || lower.ends_with(".xhtml") {
             let text = String::from_utf8_lossy(&bytes);
             let mut af = security::audit_markup_asset(&format!("/{}", rel), text.as_ref(), cfg);
             findings.append(&mut af);
@@ -287,16 +288,40 @@ fn compile_single_page(
     final_html = unseal(final_html.as_str());
 
     let combined_css_raw = ctx.collected_styles.join("\n");
-    let combined_css = if cfg.minify {
-        minify::minify_css(combined_css_raw.as_str())
+    let combined_css_purged = if cfg.purge_css {
+        css_purge::purge_css(combined_css_raw.as_str(), final_html.as_str())
     } else {
         combined_css_raw
     };
+    let combined_css = if cfg.minify {
+        minify::minify_css(combined_css_purged.as_str())
+    } else {
+        combined_css_purged
+    };
+    if cfg.preload_fonts && !combined_css.is_empty() {
+        let woff2_urls = css_purge::extract_local_woff2_urls(combined_css.as_str());
+        let mut preloads = String::new();
+        for u in woff2_urls.into_iter().take(1) {
+            let safe_font = u.starts_with('/') && !u.starts_with("//") && !u.contains("..")
+                && u.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'/' || b == b'.' || b == b'-' || b == b'_');
+            if !safe_font { continue; }
+            let esc = security::escape_html(u.as_str());
+            let needle = format!("href=\"{}\"", esc);
+            if !final_html.contains(needle.as_str()) {
+                preloads.push_str(&format!("<link rel=\"preload\" href=\"{}\" as=\"font\" type=\"font/woff2\" crossorigin fetchpriority=\"high\">", esc));
+            }
+        }
+        if !preloads.is_empty() {
+            if let Some(pos) = final_html.find("</head>") {
+                final_html = format!("{}{}{}", &final_html[..pos], preloads, &final_html[pos..]);
+            }
+        }
+    }
     let css_bytes = combined_css.len();
 
     if !combined_css.is_empty() {
         let css_tag = if cfg.inline_css {
-            format!("<style>{}</style>", combined_css)
+            format!("<style>{}</style>", escape_style_close(combined_css.as_str()))
         } else {
             let hash = &std::crypto::sha256::str(combined_css.as_str())[..12];
             let css_rel = format!("_click/style.{}.css", hash);
@@ -602,6 +627,11 @@ pub fn build_site_opts(project_dir: &str, fail_on_audit_error: bool, publish_out
         let _ = std::fs::remove_dir_all(prev_dir.as_str());
     }
 
+    for bp in &mut built_pages {
+        if let Some(rest) = bp.out_path.strip_prefix(staging_dir.as_str()) {
+            bp.out_path = format!("{}{}", out_dir, rest);
+        }
+    }
     Ok(BuildReport {
         pages: built_pages,
         assets_copied: assets_copied,
@@ -611,4 +641,22 @@ pub fn build_site_opts(project_dir: &str, fail_on_audit_error: bool, publish_out
         total_br_html: total_br_html,
         total_js_bytes: total_js_bytes,
     })
+}
+
+
+fn escape_style_close(css: &str) -> String {
+    let lower = css.to_ascii_lowercase();
+    if !lower.contains("</style") {
+        return css.to_string();
+    }
+    let mut out = String::with_capacity(css.len() + 16);
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find("</style") {
+        let abs = pos + rel;
+        out.push_str(&css[pos..abs]);
+        out.push_str("<\\/style");
+        pos = abs + 7;
+    }
+    out.push_str(&css[pos..]);
+    out
 }

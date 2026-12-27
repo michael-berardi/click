@@ -1,0 +1,749 @@
+// Sound, cascade-preserving per-page CSS tree-shaker written in Clack.
+// - Decodes full HTML entities (including numeric &#34;, &#x22;, etc.) via crate::security.
+// - Bounds nested selector recursion (M8) to prevent stack overflow DoS.
+// - Preserves CSS cascade order strictly (M9): never strips @media/@supports around
+//   @keyframes/@font-face, never moves @font-face before @import/@charset, never drops
+//   empty @layer blocks or reorders layers, and keeps last-wins @keyframes semantics.
+// - Generic & provider-neutral (zero site-specific rules).
+
+use std::collections::{HashMap, HashSet};
+use crate::security;
+
+pub struct DomTokens {
+    pub classes: HashSet<String>,
+    pub ids: HashSet<String>,
+    pub tags: HashSet<String>,
+}
+
+fn is_ascii_ws(b: u8) -> bool {
+    b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == 0x0C
+}
+
+fn starts_with_ci(bytes: &[u8], pos: usize, lit: &[u8]) -> bool {
+    if pos + lit.len() > bytes.len() {
+        return false;
+    }
+    let mut k = 0;
+    while k < lit.len() {
+        let a = bytes[pos + k];
+        let al = if a >= b'A' && a <= b'Z' { a + 32 } else { a };
+        if al != lit[k] {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// Extract all tag names, class tokens, and IDs from compiled HTML (skipping <style>/<script> bodies).
+pub fn extract_dom_tokens(html: &str) -> DomTokens {
+    let mut classes: HashSet<String> = HashSet::new();
+    let mut ids: HashSet<String> = HashSet::new();
+    let mut tags: HashSet<String> = HashSet::new();
+    let bytes = html.as_bytes();
+    let n = bytes.len();
+    let mut i: usize = 0;
+
+    while i < n {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if i + 3 < n && bytes[i + 1] == b'!' && bytes[i + 2] == b'-' && bytes[i + 3] == b'-' {
+            i += 4;
+            while i + 2 < n && !(bytes[i] == b'-' && bytes[i + 1] == b'-' && bytes[i + 2] == b'>') {
+                i += 1;
+            }
+            if i + 2 < n { i += 3; }
+            continue;
+        }
+        if i + 1 >= n || bytes[i + 1] == b'/' || bytes[i + 1] == b'!' || bytes[i + 1] == b'?' {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        while j < n && !is_ascii_ws(bytes[j]) && bytes[j] != b'>' && bytes[j] != b'/' {
+            j += 1;
+        }
+        let tag = html[i + 1..j].to_ascii_lowercase();
+        if !tag.is_empty() {
+            tags.insert(tag.clone());
+        }
+
+        while j < n {
+            while j < n && (is_ascii_ws(bytes[j]) || bytes[j] == b'/') {
+                j += 1;
+            }
+            if j >= n || bytes[j] == b'>' {
+                if j < n { j += 1; }
+                break;
+            }
+            let k_start = j;
+            while j < n && !is_ascii_ws(bytes[j]) && bytes[j] != b'=' && bytes[j] != b'>' && bytes[j] != b'/' {
+                j += 1;
+            }
+            let k_end = j;
+            while j < n && is_ascii_ws(bytes[j]) {
+                j += 1;
+            }
+            let mut val_start = j;
+            let mut val_end = j;
+            if j < n && bytes[j] == b'=' {
+                j += 1;
+                while j < n && is_ascii_ws(bytes[j]) {
+                    j += 1;
+                }
+                if j < n && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                    let q = bytes[j];
+                    j += 1;
+                    val_start = j;
+                    while j < n && bytes[j] != q {
+                        j += 1;
+                    }
+                    val_end = j;
+                    if j < n { j += 1; }
+                } else {
+                    val_start = j;
+                    while j < n && !is_ascii_ws(bytes[j]) && bytes[j] != b'>' {
+                        j += 1;
+                    }
+                    val_end = j;
+                }
+            }
+            if k_end > k_start && val_end > val_start {
+                let k = &html[k_start..k_end];
+                if k.eq_ignore_ascii_case("class") {
+                    let v = security::decode_html_entities(&html[val_start..val_end]);
+                    for tok in v.split_whitespace() {
+                        if !tok.is_empty() {
+                            classes.insert(tok.to_string());
+                        }
+                    }
+                } else if k.eq_ignore_ascii_case("id") {
+                    let v = security::decode_html_entities(&html[val_start..val_end]).trim().to_string();
+                    if !v.is_empty() {
+                        ids.insert(v);
+                    }
+                }
+            }
+        }
+
+        if tag == "style" {
+            while j < n {
+                if bytes[j] == b'<' && starts_with_ci(bytes, j, b"</style") {
+                    break;
+                }
+                j += 1;
+            }
+        } else if tag == "script" {
+            while j < n {
+                if bytes[j] == b'<' && starts_with_ci(bytes, j, b"</script") {
+                    break;
+                }
+                j += 1;
+            }
+        }
+        i = j;
+    }
+
+    DomTokens { classes, ids, tags }
+}
+
+fn hex_digit(b: u8) -> Option<u32> {
+    if b >= b'0' && b <= b'9' { Some((b - b'0') as u32) }
+    else if b >= b'a' && b <= b'f' { Some((b - b'a' + 10) as u32) }
+    else if b >= b'A' && b <= b'F' { Some((b - b'A' + 10) as u32) }
+    else { None }
+}
+
+fn is_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b >= 0x80
+}
+
+fn parse_css_ident(s: &str, mut pos: usize) -> (String, usize) {
+    let bytes = s.as_bytes();
+    let n = bytes.len();
+    let mut out = String::new();
+    while pos < n {
+        let b = bytes[pos];
+        if b == b'\\' {
+            pos += 1;
+            if pos >= n { break; }
+            if hex_digit(bytes[pos]).is_some() {
+                let mut val: u32 = 0;
+                let mut cnt = 0;
+                while pos < n && cnt < 6 {
+                    if let Some(d) = hex_digit(bytes[pos]) {
+                        val = val * 16 + d;
+                        pos += 1;
+                        cnt += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if pos < n && is_ascii_ws(bytes[pos]) {
+                    pos += 1;
+                }
+                if let Some(ch) = char::from_u32(val) {
+                    out.push(ch);
+                }
+            } else if let Some(ch) = s[pos..].chars().next() {
+                out.push(ch);
+                pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        } else if is_ident_char(b) {
+            if let Some(ch) = s[pos..].chars().next() {
+                out.push(ch);
+                pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    (out, pos)
+}
+
+fn split_selectors(list: &str) -> Vec<&str> {
+    let bytes = list.as_bytes();
+    let n = bytes.len();
+    let mut out: Vec<&str> = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    let mut paren: usize = 0;
+    let mut bracket: usize = 0;
+    let mut in_str: u8 = 0;
+
+    while i < n {
+        let b = bytes[i];
+        if in_str != 0 {
+            if b == b'\\' && i + 1 < n { i += 2; continue; }
+            if b == in_str { in_str = 0; }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < n { i += 2; continue; }
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') { i += 1; }
+            if i + 1 < n { i += 2; }
+            continue;
+        }
+        if b == b'"' || b == b'\'' { in_str = b; i += 1; continue; }
+        if b == b'(' { paren += 1; }
+        else if b == b')' && paren > 0 { paren -= 1; }
+        else if b == b'[' { bracket += 1; }
+        else if b == b']' && bracket > 0 { bracket -= 1; }
+        else if b == b',' && paren == 0 && bracket == 0 {
+            let seg = list[start..i].trim();
+            if !seg.is_empty() { out.push(seg); }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let last = list[start..].trim();
+    if !last.is_empty() { out.push(last); }
+    out
+}
+
+fn strip_css_comments(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let n = bytes.len();
+    let mut out: Vec<u8> = Vec::with_capacity(n);
+    let mut i = 0;
+    let mut in_str: u8 = 0;
+    while i < n {
+        let b = bytes[i];
+        if in_str != 0 {
+            out.push(b);
+            if b == b'\\' && i + 1 < n { i += 1; out.push(bytes[i]); }
+            else if b == in_str { in_str = 0; }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' { in_str = b; out.push(b); i += 1; continue; }
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') { i += 1; }
+            if i + 1 < n { i += 2; }
+            continue;
+        }
+        out.push(b);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+}
+
+/// Sound selector matcher with bounded recursion depth (M8).
+fn selector_may_match(raw_sel: &str, dom: &DomTokens, depth: usize) -> bool {
+    if depth >= 16 {
+        return true;
+    }
+    let sel = strip_css_comments(raw_sel);
+    let trimmed = sel.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.contains('&') {
+        return true;
+    }
+
+    let bytes = trimmed.as_bytes();
+    let n = bytes.len();
+    let mut i: usize = 0;
+    let mut paren: usize = 0;
+    let mut bracket: usize = 0;
+    let mut in_str: u8 = 0;
+
+    while i < n {
+        let b = bytes[i];
+        if in_str != 0 {
+            if b == b'\\' && i + 1 < n { i += 2; continue; }
+            if b == in_str { in_str = 0; }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < n { i += 2; continue; }
+        if b == b'"' || b == b'\'' { in_str = b; i += 1; continue; }
+
+        if b == b'[' { bracket += 1; i += 1; continue; }
+        if b == b']' { if bracket > 0 { bracket -= 1; } i += 1; continue; }
+        if bracket > 0 { i += 1; continue; }
+
+        if b == b'(' {
+            if paren == 0 {
+                let mut pdepth = 1;
+                let mut j = i + 1;
+                let mut q: u8 = 0;
+                while j < n && pdepth > 0 {
+                    let cb = bytes[j];
+                    if q != 0 {
+                        if cb == b'\\' && j + 1 < n { j += 2; continue; }
+                        if cb == q { q = 0; }
+                    } else {
+                        if cb == b'\\' && j + 1 < n { j += 2; continue; }
+                        if cb == b'"' || cb == b'\'' { q = cb; }
+                        else if cb == b'(' { pdepth += 1; }
+                        else if cb == b')' { pdepth -= 1; }
+                    }
+                    j += 1;
+                }
+                if pdepth != 0 {
+                    return true;
+                }
+                let prefix_lower = trimmed[..i].to_ascii_lowercase();
+                if prefix_lower.ends_with(":is") || prefix_lower.ends_with(":where") {
+                    let inner = &trimmed[i + 1..j.saturating_sub(1)];
+                    let branches = split_selectors(inner);
+                    if !branches.is_empty() && !branches.iter().any(|br| selector_may_match(br, dom, depth + 1)) {
+                        return false;
+                    }
+                }
+                i = j;
+                continue;
+            }
+            paren += 1;
+            i += 1;
+            continue;
+        }
+        if b == b')' { if paren > 0 { paren -= 1; } i += 1; continue; }
+        if paren > 0 { i += 1; continue; }
+
+        if b == b'.' {
+            let (cls, next) = parse_css_ident(trimmed, i + 1);
+            if !cls.is_empty() && !dom.classes.contains(&cls) {
+                return false;
+            }
+            i = next;
+            continue;
+        }
+        if b == b'#' {
+            let (id, next) = parse_css_ident(trimmed, i + 1);
+            if !id.is_empty() && !dom.ids.contains(&id) {
+                return false;
+            }
+            i = next;
+            continue;
+        }
+        i += 1;
+    }
+
+    true
+}
+
+fn find_matching_brace(bytes: &[u8], open_pos: usize) -> Option<usize> {
+    let n = bytes.len();
+    let mut i = open_pos + 1;
+    let mut depth: usize = 1;
+    let mut in_str: u8 = 0;
+
+    while i < n {
+        let b = bytes[i];
+        if in_str != 0 {
+            if b == b'\\' && i + 1 < n { i += 2; continue; }
+            if b == in_str { in_str = 0; }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < n { i += 2; continue; }
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') { i += 1; }
+            if i + 1 < n { i += 2; }
+            continue;
+        }
+        if b == b'"' || b == b'\'' { in_str = b; i += 1; continue; }
+        if b == b'{' { depth += 1; }
+        else if b == b'}' {
+            depth -= 1;
+            if depth == 0 { return Some(i); }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_at_rule_name(prelude: &str) -> String {
+    let s = prelude.trim_start();
+    if !s.starts_with('@') { return String::new(); }
+    let mut name = String::new();
+    for ch in s[1..].chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            name.push(ch.to_ascii_lowercase());
+        } else {
+            break;
+        }
+    }
+    name
+}
+
+fn extract_keyframe_name(prelude: &str) -> String {
+    let parts: Vec<&str> = prelude.split_whitespace().collect();
+    if parts.len() >= 2 {
+        parts[1].trim_matches('"').trim_matches('\'').to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn extract_font_family_raw(inner: &str) -> (String, bool) {
+    let low_in = inner.to_ascii_lowercase();
+    if let Some(fp) = low_in.find("font-family:") {
+        let after = inner[fp + 12..].trim_start();
+        let end = after.find(';').unwrap_or(after.len());
+        let raw = after[..end].trim();
+        let has_escape = raw.contains('\\');
+        let cleaned = raw.trim_matches('"').trim_matches('\'').to_string();
+        return (cleaned, has_escape);
+    }
+    (String::new(), false)
+}
+
+fn contains_ident_token(haystack: &str, ident: &str) -> bool {
+    if ident.is_empty() { return true; }
+    let hb = haystack.as_bytes();
+    let ib = ident.as_bytes();
+    let mut pos = 0;
+    while let Some(rel) = haystack[pos..].find(ident) {
+        let abs = pos + rel;
+        let before_ok = abs == 0 || !is_ident_char(hb[abs - 1]);
+        let after = abs + ib.len();
+        let after_ok = after >= hb.len() || !is_ident_char(hb[after]);
+        if before_ok && after_ok {
+            return true;
+        }
+        pos = abs + 1;
+    }
+    false
+}
+
+/// Kind of item emitted inside a CSS block so cascade order is preserved strictly in-place.
+enum CssItem {
+    /// Verbatim statement/rule (dedup key empty = never dedup, or non-empty for exact same-block dedup)
+    Rule { key: String, first_wins: bool, text: String },
+    /// @keyframes rule kept in-place (pruned only if unreferenced in surviving CSS; last-wins dedup by exact text)
+    Keyframes { name: String, text: String },
+    /// @font-face rule kept in-place (never moved ahead of @import; pruned only if unescaped family unreferenced)
+    FontFace { family: String, has_escape: bool, text: String },
+}
+
+fn parse_and_purge_items(css: &str, dom: &DomTokens, depth: usize) -> Result<Vec<CssItem>, ()> {
+    if depth > 16 {
+        return Ok(vec![CssItem::Rule { key: String::new(), first_wins: false, text: css.to_string() }]);
+    }
+    let bytes = css.as_bytes();
+    let n = bytes.len();
+    let mut items: Vec<CssItem> = Vec::new();
+    let mut i: usize = 0;
+
+    while i < n {
+        while i < n {
+            if is_ascii_ws(bytes[i]) {
+                i += 1;
+            } else if bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') { i += 1; }
+                if i + 1 < n { i += 2; }
+            } else {
+                break;
+            }
+        }
+        if i >= n { break; }
+
+        let rule_start = i;
+        let mut in_str: u8 = 0;
+        let mut found_brace: Option<usize> = None;
+        let mut found_semi: Option<usize> = None;
+
+        while i < n {
+            let b = bytes[i];
+            if in_str != 0 {
+                if b == b'\\' && i + 1 < n { i += 2; continue; }
+                if b == in_str { in_str = 0; }
+                i += 1;
+                continue;
+            }
+            if b == b'\\' && i + 1 < n { i += 2; continue; }
+            if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') { i += 1; }
+                if i + 1 < n { i += 2; }
+                continue;
+            }
+            if b == b'"' || b == b'\'' { in_str = b; i += 1; continue; }
+            if b == b'{' { found_brace = Some(i); break; }
+            if b == b';' { found_semi = Some(i); break; }
+            i += 1;
+        }
+
+        if let Some(semi) = found_semi {
+            let stmt = css[rule_start..=semi].trim();
+            if !stmt.is_empty() {
+                // Keep FIRST occurrence of @charset/@import/@layer ordering statements (never reorder!)
+                items.push(CssItem::Rule {
+                    key: format!("S:{}", stmt),
+                    first_wins: true,
+                    text: format!("{}\n", stmt),
+                });
+            }
+            i = semi + 1;
+            continue;
+        }
+
+        let Some(open_b) = found_brace else {
+            let rem = css[rule_start..].trim();
+            if !rem.is_empty() {
+                items.push(CssItem::Rule { key: String::new(), first_wins: false, text: rem.to_string() });
+            }
+            break;
+        };
+
+        let Some(close_b) = find_matching_brace(bytes, open_b) else {
+            return Err(());
+        };
+
+        let prelude = css[rule_start..open_b].trim();
+        let inner = &css[open_b + 1..close_b];
+        i = close_b + 1;
+
+        if prelude.starts_with('@') {
+            let at_name = extract_at_rule_name(prelude);
+            if at_name == "keyframes" || at_name == "-webkit-keyframes" {
+                let kf_name = extract_keyframe_name(prelude);
+                items.push(CssItem::Keyframes {
+                    name: kf_name,
+                    text: format!("{}{{{}}}\n", prelude, inner),
+                });
+            } else if at_name == "font-face" {
+                let (fam, has_esc) = extract_font_family_raw(inner);
+                items.push(CssItem::FontFace {
+                    family: fam,
+                    has_escape: has_esc,
+                    text: format!("{}{{{}}}\n", prelude, inner),
+                });
+            } else if at_name == "layer" {
+                // Never drop an empty @layer name {} or reorder layers (layer order is declared on first sight!)
+                let inner_items = parse_and_purge_items(inner, dom, depth + 1)?;
+                let rendered_inner = render_items_in_place(&inner_items, None);
+                let full = format!("{}{{{}}}\n", prelude, rendered_inner);
+                items.push(CssItem::Rule {
+                    key: String::new(), // Never deduplicate/move @layer blocks so layer precedence order is 100% preserved
+                    first_wins: false,
+                    text: full,
+                });
+            } else if matches!(
+                at_name.as_str(),
+                "media" | "supports" | "container" | "scope" | "document"
+            ) {
+                let inner_items = parse_and_purge_items(inner, dom, depth + 1)?;
+                let rendered_inner = render_items_in_place(&inner_items, None);
+                if !rendered_inner.trim().is_empty() {
+                    let full = format!("{}{{{}}}\n", prelude, rendered_inner);
+                    let key = if rendered_inner.to_ascii_lowercase().contains("@layer") {
+                        String::new()
+                    } else {
+                        format!("M:{}:{}", prelude, rendered_inner.trim())
+                    };
+                    items.push(CssItem::Rule {
+                        key,
+                        first_wins: false,
+                        text: full,
+                    });
+                }
+            } else {
+                // @property, @page, @starting-style, etc.
+                let full = format!("{}{{{}}}\n", prelude, inner);
+                items.push(CssItem::Rule {
+                    key: format!("V:{}:{}", prelude, inner.trim()),
+                    first_wins: false,
+                    text: full,
+                });
+            }
+        } else {
+            let selectors = split_selectors(prelude);
+            let mut kept: Vec<&str> = Vec::new();
+            for sel in selectors {
+                if selector_may_match(sel, dom, 0) {
+                    kept.push(sel);
+                }
+            }
+            if !kept.is_empty() {
+                let sel_str = kept.join(",");
+                let full = format!("{}{{{}}}\n", sel_str, inner);
+                items.push(CssItem::Rule {
+                    key: format!("R:{}:{}", sel_str, inner.trim()),
+                    first_wins: false,
+                    text: full,
+                });
+            }
+        }
+    }
+
+    Ok(items)
+}
+
+/// Render items strictly in-place. When `ref_corpus` is Some(s), prunes unreferenced top-level
+/// @keyframes (keeping last-wins order!) and unreferenced unescaped @font-face rules in-place.
+fn render_items_in_place(items: &[CssItem], ref_corpus: Option<&str>) -> String {
+    let mut last_rule_idx: HashMap<String, usize> = HashMap::new();
+    let mut last_kf_idx: HashMap<String, usize> = HashMap::new();
+    let mut last_ff_idx: HashMap<String, usize> = HashMap::new();
+
+    for (idx, it) in items.iter().enumerate() {
+        match it {
+            CssItem::Rule { key, first_wins, .. } => {
+                if !key.is_empty() && !*first_wins {
+                    last_rule_idx.insert(key.clone(), idx);
+                }
+            }
+            CssItem::Keyframes { text, .. } => {
+                last_kf_idx.insert(text.clone(), idx);
+            }
+            CssItem::FontFace { text, .. } => {
+                last_ff_idx.insert(text.clone(), idx);
+            }
+        }
+    }
+
+    let mut seen_first: HashSet<String> = HashSet::new();
+    let mut out = String::new();
+    for (idx, it) in items.iter().enumerate() {
+        match it {
+            CssItem::Rule { key, first_wins, text } => {
+                if key.is_empty() {
+                    out.push_str(text.as_str());
+                } else if *first_wins {
+                    if seen_first.insert(key.clone()) {
+                        out.push_str(text.as_str());
+                    }
+                } else if last_rule_idx.get(key).copied() == Some(idx) {
+                    out.push_str(text.as_str());
+                }
+            }
+            CssItem::Keyframes { name, text } => {
+                // Keep last-wins duplicate in-place!
+                if last_kf_idx.get(text).copied() != Some(idx) {
+                    continue;
+                }
+                if let Some(corpus) = ref_corpus {
+                    if !name.is_empty() && !contains_ident_token(corpus, name.as_str()) {
+                        continue;
+                    }
+                }
+                out.push_str(text.as_str());
+            }
+            CssItem::FontFace { family, has_escape, text } => {
+                if last_ff_idx.get(text).copied() != Some(idx) {
+                    continue;
+                }
+                if let Some(corpus) = ref_corpus {
+                    if !*has_escape && !family.is_empty() && !corpus.to_ascii_lowercase().contains(&family.to_ascii_lowercase()) {
+                        continue;
+                    }
+                }
+                out.push_str(text.as_str());
+            }
+        }
+    }
+    out
+}
+
+/// Tree-shake and cascade-safely deduplicate CSS against a rendered HTML page.
+pub fn purge_css(css: &str, html: &str) -> String {
+    if css.trim().is_empty() {
+        return String::new();
+    }
+    let dom = extract_dom_tokens(html);
+    let Ok(items) = parse_and_purge_items(css, &dom, 0) else {
+        return css.to_string();
+    };
+
+    // Build reference corpus from surviving non-keyframe/non-font-face CSS + HTML
+    let mut non_kf_css = String::new();
+    for it in &items {
+        if let CssItem::Rule { text, .. } = it {
+            non_kf_css.push_str(text.as_str());
+        }
+    }
+    let ref_corpus = format!("{}\n{}", non_kf_css, html);
+
+    // Emit everything strictly in-place (preserving @import, @layer, @media, @font-face, and last-wins @keyframes!)
+    render_items_in_place(&items, Some(ref_corpus.as_str()))
+}
+
+/// Extract local .woff2 URLs from `@font-face` rules so Click can emit `<link rel="preload" as="font">`.
+pub fn extract_local_woff2_urls(css: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let lower = css.to_ascii_lowercase();
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find("@font-face") {
+        let start = pos + rel;
+        let Some(open_rel) = css[start..].find('{') else { break; };
+        let open_abs = start + open_rel;
+        let Some(close_abs) = find_matching_brace(css.as_bytes(), open_abs) else { break; };
+        let block = &css[open_abs + 1..close_abs];
+        let mut upos = 0;
+        while let Some(urel) = block[upos..].find("url(") {
+            let ustart = upos + urel + 4;
+            if let Some(uend_rel) = block[ustart..].find(')') {
+                let raw = block[ustart..ustart + uend_rel]
+                    .trim()
+                    .trim_matches('"')
+                    .trim_matches('\'');
+                if raw.starts_with('/') && !raw.starts_with("//") && raw.to_ascii_lowercase().ends_with(".woff2") {
+                    if !out.iter().any(|x| x == raw) {
+                        out.push(raw.to_string());
+                    }
+                }
+                upos = ustart + uend_rel + 1;
+            } else {
+                break;
+            }
+        }
+        pos = close_abs + 1;
+    }
+    out
+}

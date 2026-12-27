@@ -4,7 +4,9 @@ mod bench;
 mod builder;
 mod compress;
 mod config;
+mod css_purge;
 mod minify;
+mod port;
 mod scaffold;
 mod security;
 mod server;
@@ -16,6 +18,7 @@ fn print_help() {
     println!("");
     println!("Usage:");
     println!("  click new <dir>                         Scaffold a zero-JS Click site");
+    println!("  click port <src-dir|url> [out] [opts]   Port an Astro or Next.js site to Zero-JS Click");
     println!("  click build [dir] [--strict]            Compile pages, inline CSS, precompress (br/zst/gz)");
     println!("  click serve [dir] [--host H] [--port P] Serve pre-baked HTTP wire responses from RAM");
     println!("  click dev   [dir] [--host H] [--port P] Build, serve, and live-rebuild on file change");
@@ -85,6 +88,48 @@ fn main() {
             0
         }
         "update" => update::run_update_cli(&rest),
+        "port" => {
+            let mut pos_args: Vec<String> = Vec::new();
+            let mut idx: usize = 0;
+            while idx < rest.len() {
+                if rest[idx].starts_with("--") {
+                    idx += 2;
+                    continue;
+                }
+                pos_args.push(rest[idx].clone());
+                idx += 1;
+            }
+            if pos_args.is_empty() {
+                eprintln!("click port: provide an Astro/Next.js project directory or live URL");
+                eprintln!("  example: click port ./my-astro-site ./my-click-site");
+                eprintln!("  example: click port https://example.com ./my-click-site --routes /,/about");
+                2
+            } else {
+                let source = pos_args[0].as_str();
+                let out_dir = if pos_args.len() >= 2 { pos_args[1].as_str() } else { "click-ported" };
+                let from_url = parse_flag_str(&rest, "--from-url", "");
+                let routes_csv = parse_flag_str(&rest, "--routes", "");
+                let max_pages = parse_flag_usize(&rest, "--max-pages", 12);
+                match port::run_port(source, out_dir, from_url.as_str(), routes_csv.as_str(), max_pages) {
+                    Ok(rep) => {
+                        println!("click port complete ({}, mode: {}) -> {}", rep.framework, rep.mode, rep.out_dir);
+                        println!("  pages ported     : {}", rep.pages_ported);
+                        println!("  assets localized : {}", rep.assets_copied);
+                        println!("  scripts stripped : {} (client JS -> 0 B)", rep.scripts_stripped);
+                        println!("  islands unwrapped: {}", rep.islands_unwrapped);
+                        println!("  zero-JS widgets  : {}", rep.zero_js_widgets);
+                        println!("  raw CSS captured : {} B (auto tree-shaken per page on `click build`)", rep.css_bytes);
+                        for w in &rep.warnings { eprintln!("  [warn] {}", w); }
+                        println!("Next: click build {} && click serve {}", rep.out_dir, rep.out_dir);
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("click port: {}", e);
+                        1
+                    }
+                }
+            }
+        }
         "new" => {
             let target = first_positional(&rest, "my-click-site");
             match scaffold::create_project(target.as_str()) {
@@ -365,4 +410,335 @@ fn test_html5_and_svg_xml_parser_evasions_blocked() {
         let f = security::audit_markup_asset(route, doc, &cfg);
         assert!(f.iter().any(|x| x.rule == "zero-js"), "must catch script in {}: {}", route, doc);
     }
+}
+
+
+#[test]
+fn test_css_purge_tailwind_and_keyframes() {
+    let html = "<html lang=\"en\"><body><div class=\"lg:grid-cols-[1fr_1fr_1.3fr] text-[var(--text-primary)] used-btn\" id=\"hero\">Hi</div></body></html>";
+    let css = r#"
+@font-face { font-family: Inter; src: url("/_astro/fonts/inter.woff2") format("woff2"); }
+@font-face { font-family: UnusedMono; src: url("/_astro/fonts/unused.woff2") format("woff2"); }
+:root { --text-primary: #ffffff; }
+@keyframes used-anim { from { opacity: 0; } to { opacity: 1; } }
+@keyframes dead-anim { from { transform: scale(0); } to { transform: scale(1); } }
+.used-btn { font-family: Inter; animation: used-anim 1s linear; color: red; }
+.unused-dashboard-card { display: grid; }
+#dead-modal { display: none; }
+#hero { min-height: 100vh; }
+@media (min-width: 1024px) {
+  .lg\:grid-cols-\[1fr_1fr_1\.3fr\] { grid-template-columns: 1fr 1fr 1.3fr; }
+  .lg\:hidden-dead { display: none; }
+}
+.text-\[var\(--text-primary\)\] { color: var(--text-primary); }
+"#;
+    let purged = css_purge::purge_css(css, html);
+    assert!(purged.contains("inter.woff2"));
+    assert!(!purged.contains("unused.woff2"));
+    assert!(purged.contains(":root"));
+    assert!(purged.contains(".used-btn"));
+    assert!(purged.contains("used-anim"));
+    assert!(purged.contains("#hero"));
+    assert!(purged.contains("lg\\:grid-cols-\\[1fr_1fr_1\\.3fr\\]"));
+    assert!(purged.contains("text-\\[var\\(--text-primary\\)\\]"));
+    assert!(!purged.contains(".unused-dashboard-card"));
+    assert!(!purged.contains("#dead-modal"));
+    assert!(!purged.contains("dead-anim"));
+    assert!(!purged.contains("lg\\:hidden-dead"));
+
+    let fonts = css_purge::extract_local_woff2_urls(purged.as_str());
+    assert_eq!(fonts.len(), 1);
+    assert_eq!(fonts[0], "/_astro/fonts/inter.woff2");
+}
+
+#[test]
+fn test_minify_css_tailwind_escapes_and_empty_vars() {
+    let css = ".sm\\:grid-cols-2 { --tw-ring-inset: ; width: calc(100% - 5.5rem); } .after\\:content-\\[\\'·\\'\\]::after { content: '·'; }";
+    let min = minify::minify_css(css);
+    assert!(min.contains(".sm\\:grid-cols-2{"));
+    assert!(min.contains("--tw-ring-inset: ;"));
+    assert!(min.contains("calc(100% - 5.5rem)"));
+    assert!(min.contains("content:'·'"));
+}
+
+#[test]
+fn test_port_local_astro_and_nextjs_zero_js() {
+    let base = "/tmp/click-test-port-suite";
+    let _ = std::fs::remove_dir_all(base);
+    let astro_src = format!("{}/astro-in", base);
+    let astro_out = format!("{}/astro-out", base);
+    std::fs::create_dir_all(&format!("{}/src/pages", astro_src)).unwrap();
+    std::fs::create_dir_all(&format!("{}/src/styles", astro_src)).unwrap();
+    std::fs::write(&format!("{}/astro.config.mjs", astro_src), "export default {};\n").unwrap();
+    std::fs::write(&format!("{}/src/styles/app.css", astro_src), ".hero{color:#fff}.dead{display:none}").unwrap();
+    std::fs::write(
+        &format!("{}/src/pages/index.astro", astro_src),
+        "---\nconst title = \"Hello Astro\";\n---\n<astro-island><section class=\"hero\" onclick=\"alert(1)\"><h1>Hi</h1></section></astro-island><script>alert(2)</script>\n"
+    ).unwrap();
+    let rep = port::run_port(astro_src.as_str(), astro_out.as_str(), "", "", 10).unwrap();
+    assert_eq!(rep.framework, "Astro");
+    assert_eq!(rep.pages_ported, 1);
+    assert!(rep.scripts_stripped >= 1);
+    let build = builder::build_site(astro_out.as_str(), true).unwrap();
+    assert_eq!(build.pages.len(), 1);
+    let built_html = std::fs::read_to_string(&build.pages[0].out_path).unwrap();
+    assert!(!built_html.contains("<script"));
+    assert!(!built_html.contains("onclick"));
+    assert!(!built_html.contains("astro-island"));
+    assert!(!built_html.contains(".dead"));
+    assert!(built_html.contains(".hero{color:#fff}"));
+
+    let next_src = format!("{}/next-in", base);
+    let next_out = format!("{}/next-out", base);
+    std::fs::create_dir_all(&format!("{}/src/app/about", next_src)).unwrap();
+    std::fs::write(&format!("{}/next.config.ts", next_src), "export default {};\n").unwrap();
+    std::fs::write(
+        &format!("{}/src/app/about/page.tsx", next_src),
+        "'use client';\nexport default function About() { return (<div className=\"box\"><Link href=\"/\">Home</Link></div>); }\n"
+    ).unwrap();
+    let nrep = port::run_port(next_src.as_str(), next_out.as_str(), "", "", 10).unwrap();
+    assert_eq!(nrep.framework, "Next.js");
+    assert_eq!(nrep.pages_ported, 1);
+    let nbuild = builder::build_site(next_out.as_str(), true).unwrap();
+    assert_eq!(nbuild.pages.len(), 1);
+    let nhtml = std::fs::read_to_string(&nbuild.pages[0].out_path).unwrap();
+    assert!(nhtml.contains("class=\"box\""));
+    assert!(nhtml.contains("<a href=\"/\">Home</a>"));
+    // M6: symlink inside public/ must be refused
+    let sym_in = format!("{}/sym-in", base);
+    let sym_out = format!("{}/sym-out", base);
+    std::fs::create_dir_all(&format!("{}/src/pages", sym_in)).unwrap();
+    let _ = std::os::unix::fs::symlink("/etc", &format!("{}/public", sym_in));
+    let sym_res = port::run_port(sym_in.as_str(), sym_out.as_str(), "", "", 5);
+    assert!(sym_res.is_err(), "symlink public/ must be refused");
+
+    // M7: font URL with quote/tag breakout must NOT produce unescaped preload tag
+    let m7_dir = format!("{}/m7", base);
+    std::fs::create_dir_all(&format!("{}/src/pages", m7_dir)).unwrap();
+    std::fs::create_dir_all(&format!("{}/src/styles", m7_dir)).unwrap();
+    std::fs::write(&format!("{}/click.toml", m7_dir), "name = \"t\"\nsite_url = \"https://t.test\"\n").unwrap();
+    std::fs::write(&format!("{}/src/styles/a.css", m7_dir), "@font-face{font-family:X;src:url(\"/a\\\"><iframe src=x>.woff2\")}body{font-family:X}").unwrap();
+    std::fs::write(&format!("{}/src/pages/index.click", m7_dir), "<!doctype html><html lang=\"en\"><head><title>T</title></head><body><main>hi</main></body></html>").unwrap();
+    let m7_b = builder::build_site(m7_dir.as_str(), true).unwrap();
+    let m7_html = std::fs::read_to_string(&m7_b.pages[0].out_path).unwrap();
+    assert!(!m7_html.contains("rel=\"preload\""), "M7 font preload breakout must be blocked");
+
+    let _ = std::fs::remove_dir_all(base);
+}
+
+
+#[test]
+fn test_m1_smil_and_meta_refresh_blocked() {
+    let cfg = config::SiteConfig::defaults();
+    let smil_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\"><a id=\"a\"><animate attributeName=\"href\" values=\"javascript:alert(1)\"/></a></svg>";
+    let f1 = security::audit_markup_asset("/a.svg", smil_svg, &cfg);
+    assert!(f1.iter().any(|x| x.severity == "error"), "SMIL animate href javascript: must fail audit");
+
+    let smil_set = "<svg xmlns=\"http://www.w3.org/2000/svg\"><a><set attributeName=\"xlink:href\" to=\"javascript:alert(1)\"/></a></svg>";
+    let f2 = security::audit_markup_asset("/b.svg", smil_set, &cfg);
+    assert!(f2.iter().any(|x| x.severity == "error"), "SMIL set xlink:href must fail audit");
+
+    let refresh_html = "<!doctype html><html lang=\"en\"><head><meta http-equiv=\"refresh\" content=\"0;url=javascript:alert(1)\"></head><body></body></html>";
+    let f3 = security::audit_html("/r/", refresh_html, 100, &cfg);
+    assert!(f3.iter().any(|x| x.severity == "error"), "meta refresh javascript: must fail audit");
+}
+
+#[test]
+fn test_m2_m3_m11_port_sanitization_and_escaping() {
+    // M2 & M3: newlines, quotes, and --- stripped from title/lang
+    let evil_title = "Site\"\n[build]\ncf_headers = false\n---\n<script>alert(1)</script>";
+    let clean_t = port::sanitize_single_line(evil_title);
+    assert!(!clean_t.contains('\n'));
+    assert!(!clean_t.contains('\r'));
+    assert!(!clean_t.contains('"'));
+    assert_eq!(port::sanitize_lang("en\"\ncf_headers=false"), "en");
+    assert_eq!(port::sanitize_lang("zh-Hans"), "zh-Hans");
+
+    // M4 exact origin matching (no prefix bypass)
+    assert_eq!(port::origin_of("https://site.com/a"), "https://site.com");
+    assert_ne!(port::origin_of("https://site.com.evil.test/a"), "https://site.com");
+
+    // M11: single `{` escaped in ported body so Click `{route}` interpolation never runs
+    let (clean_body, _, _) = port::sanitize_body_html("<p>Path is {route} and {foo}</p><svg/onload=alert(1)><a href=\"javascript:void(0)\">x</a>");
+    assert!(!clean_body.contains("{route}"));
+    assert!(!clean_body.contains("onload"));
+    assert!(!clean_body.contains("javascript:"));
+    assert!(clean_body.contains("&#123;route}"));
+}
+
+#[test]
+fn test_m7_m8_m9_m10_css_purge_and_minify_hardening() {
+    // M8: deeply nested :is( must never stack-overflow
+    let mut deep_sel = String::new();
+    for _ in 0..500 { deep_sel.push_str(":is("); }
+    deep_sel.push_str(".a");
+    for _ in 0..500 { deep_sel.push(')'); }
+    let deep_css = format!("{}{{color:red}}", deep_sel);
+    let out = css_purge::purge_css(deep_css.as_str(), "<div class=\"a\"></div>");
+    assert!(out.contains("color:red"));
+
+    // M9: @font-face must stay AFTER @import, @keyframes inside @media stays wrapped, last-wins @keyframes preserved
+    let cascade_css = "@import url(\"/x.css\");\n@font-face{font-family:Brand;src:url(\"/f.woff2\")}\n@keyframes k{from{opacity:0}}\n@keyframes k{from{opacity:1}}\n@media (prefers-reduced-motion:reduce){@keyframes k{from{opacity:.5}}}\n.box{font-family:Brand;animation:k 1s}";
+    let purged = css_purge::purge_css(cascade_css, "<div class=\"box\"></div>");
+    let imp_pos = purged.find("@import").unwrap();
+    let ff_pos = purged.find("@font-face").unwrap();
+    assert!(imp_pos < ff_pos, "@font-face must not move ahead of @import");
+    assert!(minify::minify_css(purged.as_str()).contains("@media (prefers-reduced-motion:reduce){@keyframes k{from{opacity:.5}}}"));
+    assert!(purged.find("opacity:0").unwrap() < purged.find("opacity:1").unwrap());
+
+    // M10: &#34; entity in class attribute decoded cleanly + escaped font-family preserved
+    let ent_html = "<div class=\"a&#34;b\"></div>";
+    let ent_css = ".a\\\"b{color:blue}@font-face{font-family:My\\20Font;src:url(\"/m.woff2\")}";
+    let p_ent = css_purge::purge_css(ent_css, ent_html);
+    assert!(p_ent.contains("color:blue"));
+    assert!(p_ent.contains("My\\20Font"));
+
+    // M7 + minify hardening: 0/**/auto, url(/a/*.png), hex escape space, O(N) HTML a > b
+    let m1 = minify::minify_css(".x{margin:0/**/auto;background:url(/a/*.png)}.\\31  .foo{color:red}");
+    assert!(m1.contains("0 auto"), "0/**/auto became: {}", m1);
+    assert!(m1.contains("url(/a/*.png)"), "url comment bug: {}", m1);
+    assert!(m1.contains(".\\31  .foo"), "hex escape space lost: {}", m1);
+    let mh = minify::minify_html("<p>a > b</p>");
+    assert_eq!(mh, "<p>a > b</p>");
+}
+
+#[test]
+fn test_m6_m12_m13_symlink_prebuilt_groups_and_cache() {
+    // M13: unhashed /images/* and /assets/* must NOT get immutable cache headers
+    let cfg = config::SiteConfig::defaults();
+    let cf_hdrs = security::build_cloudflare_headers(&cfg);
+    assert!(!cf_hdrs.contains("/images/*"));
+    assert!(!cf_hdrs.contains("/assets/*"));
+    assert!(cf_hdrs.contains("/_click/*"));
+
+    // M12: Next.js route group `(marketing)/about/page.tsx` -> `/about` + JSX braced onClick={() => go(1 > 0)}
+    let base = "/tmp/click-test-m12-suite";
+    let _ = std::fs::remove_dir_all(base);
+    let src = format!("{}/app-in", base);
+    let out = format!("{}/app-out", base);
+    std::fs::create_dir_all(&format!("{}/src/app/(marketing)/about", src)).unwrap();
+    std::fs::write(&format!("{}/next.config.ts", src), "export default {};\n").unwrap();
+    std::fs::write(
+        &format!("{}/src/app/(marketing)/about/page.tsx", src),
+        "export default function P() { return (<Layout><div onClick={() => go(1 > 0)} className=\"ok\">Hi</div></Layout>); }\n"
+    ).unwrap();
+    let rep = port::run_port(src.as_str(), out.as_str(), "", "", 10).unwrap();
+    assert_eq!(rep.pages_ported, 1);
+    let page_txt = std::fs::read_to_string(&format!("{}/src/pages/about.click", out)).unwrap();
+    assert!(page_txt.contains("class=\"ok\""));
+    assert!(!page_txt.contains("onClick"));
+    assert!(!page_txt.contains("<Layout"));
+    assert!(!page_txt.contains("=> go"));
+
+    // M12: Prebuilt dist/ preserves inline <style>, lang, JSON-LD, and _astro assets
+    let p_in = format!("{}/pre-in", base);
+    let p_out = format!("{}/pre-out", base);
+    std::fs::create_dir_all(&format!("{}/dist/_astro", p_in)).unwrap();
+    std::fs::write(&format!("{}/dist/_astro/pic.webp", p_in), "RIFF").unwrap();
+    std::fs::write(
+        &format!("{}/dist/index.html", p_in),
+        "<!doctype html><html lang=\"es\"><head><title>Hola</title><style>.h{color:#0ff}</style><script type=\"application/ld+json\">{\"@type\":\"WebSite\"}</script></head><body><main class=\"h\"><img src=\"/_astro/pic.webp\" alt=\"p\" width=\"10\" height=\"10\"></main></body></html>"
+    ).unwrap();
+    let prep = port::run_port(p_in.as_str(), p_out.as_str(), "", "", 10).unwrap();
+    assert_eq!(prep.mode, "prebuilt-html");
+    let lay = std::fs::read_to_string(&format!("{}/src/layouts/BaseLayout.click", p_out)).unwrap();
+    assert!(lay.contains("lang=\"es\""));
+    let pcss = std::fs::read_to_string(&format!("{}/src/styles/ported.css", p_out)).unwrap();
+    assert!(pcss.contains(".h{color:#0ff}"));
+    assert!(std::path::Path::new(&format!("{}/public/_astro/pic.webp", p_out)).exists());
+    let b = builder::build_site(p_out.as_str(), true).unwrap();
+    assert_eq!(b.pages.len(), 1);
+    // M6: symlink inside public/ must be refused
+    let sym_in = format!("{}/sym-in", base);
+    let sym_out = format!("{}/sym-out", base);
+    std::fs::create_dir_all(&format!("{}/src/pages", sym_in)).unwrap();
+    let _ = std::os::unix::fs::symlink("/etc", &format!("{}/public", sym_in));
+    let sym_res = port::run_port(sym_in.as_str(), sym_out.as_str(), "", "", 5);
+    assert!(sym_res.is_err(), "symlink public/ must be refused");
+
+    // M7: font URL with quote/tag breakout must NOT produce unescaped preload tag
+    let m7_dir = format!("{}/m7", base);
+    std::fs::create_dir_all(&format!("{}/src/pages", m7_dir)).unwrap();
+    std::fs::create_dir_all(&format!("{}/src/styles", m7_dir)).unwrap();
+    std::fs::write(&format!("{}/click.toml", m7_dir), "name = \"t\"\nsite_url = \"https://t.test\"\n").unwrap();
+    std::fs::write(&format!("{}/src/styles/a.css", m7_dir), "@font-face{font-family:X;src:url(\"/a\\\"><iframe src=x>.woff2\")}body{font-family:X}").unwrap();
+    std::fs::write(&format!("{}/src/pages/index.click", m7_dir), "<!doctype html><html lang=\"en\"><head><title>T</title></head><body><main>hi</main></body></html>").unwrap();
+    let m7_b = builder::build_site(m7_dir.as_str(), true).unwrap();
+    let m7_html = std::fs::read_to_string(&m7_b.pages[0].out_path).unwrap();
+    assert!(!m7_html.contains("rel=\"preload\""), "M7 font preload breakout must be blocked");
+
+    let _ = std::fs::remove_dir_all(base);
+}
+
+
+#[test]
+fn test_opus_round2_regressions() {
+    let cfg = config::SiteConfig::defaults();
+
+    // M1: meta refresh variants (`0;URL = javascript:...` and `0; javascript:...`)
+    for payload in [
+        "<!doctype html><html lang=\"en\"><head><meta http-equiv=\"refresh\" content=\"0;URL = javascript:alert(1)\"></head><body></body></html>",
+        "<!doctype html><html lang=\"en\"><head><meta http-equiv=\"refresh\" content=\"0; javascript:alert(1)\"></head><body></body></html>",
+    ] {
+        let f = security::audit_html("/r/", payload, 100, &cfg);
+        assert!(f.iter().any(|x| x.severity == "error"), "refresh bypass must fail: {}", payload);
+    }
+
+    // M9: duplicate @layer inside @media must keep FIRST occurrence so layer order stays x < y (blue wins)
+    let lay_css = "@media all{@layer x{.a{color:red}}}@layer y{.a{color:blue}}@media all{@layer x{.a{color:red}}}";
+    let p_lay = css_purge::purge_css(lay_css, "<div class=\"a\"></div>");
+    let first_x = p_lay.find("@layer x").unwrap();
+    let y_pos = p_lay.find("@layer y").unwrap();
+    assert!(first_x < y_pos, "M9 layer order reversed: {}", p_lay);
+
+    // Minor #4: case-insensitive @font-face family match (`Inter` vs `inter`)
+    let ci_font = "@font-face{font-family:Inter;src:url(\"/f.woff2\")}body{font-family:inter,sans-serif}";
+    assert!(css_purge::purge_css(ci_font, "<body>hi</body>").contains("@font-face"));
+
+    // Minor #3: `.a/**/.b` stays `.a.b` (no descendant space injected)
+    let mc = minify::minify_css(".a/**/.b{color:red}.x{margin:0/**/auto}");
+    assert!(mc.contains(".a.b{color:red}"), "got: {}", mc);
+    assert!(mc.contains("0 auto"), "got: {}", mc);
+
+    // M11: JSON-LD with `{search_term_string}` and `{@raw description}` must NOT be interpolated by template engine
+    let base = "/tmp/click-test-round2";
+    let _ = std::fs::remove_dir_all(base);
+    std::fs::create_dir_all(&format!("{}/src/pages", base)).unwrap();
+    std::fs::write(&format!("{}/click.toml", base), "name = \"t\"\nsite_url = \"https://t.test\"\n").unwrap();
+    std::fs::write(
+        &format!("{}/src/pages/index.click", base),
+        "---\ntitle = \"Smith & Co\"\ndescription = \"<b>RAW</b>\"\n---\n<!doctype html><html lang=\"en\"><head><title>{title}</title><script type=\"application/ld+json\">{\"target\":\"https://x.test/?q={search_term_string}\",\"d\":\"{@raw description}\"}</script></head><body><main>ok</main></body></html>"
+    ).unwrap();
+    let b = builder::build_site(base, true).unwrap();
+    let out_html = std::fs::read_to_string(&b.pages[0].out_path).unwrap();
+    assert!(out_html.contains("{search_term_string}"), "JSON-LD placeholder stripped: {}", out_html);
+    assert!(out_html.contains("{@raw description}"), "JSON-LD @raw executed: {}", out_html);
+
+    // M12 + double-escape check + M13 check
+    let cf_h = security::build_cloudflare_headers(&cfg);
+    assert!(!cf_h.contains("/assets/*"));
+    assert!(!cf_h.contains("/images/*"));
+
+    let p_in = format!("{}/pre", base);
+    let p_out = format!("{}/pre-out", base);
+    std::fs::create_dir_all(&format!("{}/dist", p_in)).unwrap();
+    std::fs::write(
+        &format!("{}/dist/index.html", p_in),
+        "<!doctype html><html lang=\"en\"><head><title>Smith &amp; Co</title></head><body><main>hi</main></body></html>"
+    ).unwrap();
+    let _ = port::run_port(p_in.as_str(), p_out.as_str(), "", "", 5).unwrap();
+    let pb = builder::build_site(p_out.as_str(), true).unwrap();
+    let phtml = std::fs::read_to_string(&pb.pages[0].out_path).unwrap();
+    assert!(phtml.contains("<title>Smith &amp; Co</title>") && !phtml.contains("&amp;amp;"), "double-escaped title: {}", phtml);
+
+    // Direct-source dynamic JSX warning check
+    let d_in = format!("{}/dyn", base);
+    let d_out = format!("{}/dyn-out", base);
+    std::fs::create_dir_all(&format!("{}/src/app", d_in)).unwrap();
+    std::fs::write(&format!("{}/next.config.ts", d_in), "export default {};\n").unwrap();
+    std::fs::write(&format!("{}/src/app/page.tsx", d_in), "export default function H(){return (<Hero>{name}</Hero>);}").unwrap();
+    let drep = port::run_port(d_in.as_str(), d_out.as_str(), "", "", 5).unwrap();
+    assert!(!drep.warnings.is_empty(), "expected warning for dynamic JSX/component in direct-source mode");
+
+    let _ = std::fs::remove_dir_all(base);
 }

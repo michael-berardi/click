@@ -340,6 +340,8 @@ pub fn build_cloudflare_headers(cfg: &SiteConfig) -> String {
     out.push_str("  X-DNS-Prefetch-Control: off\n");
     out.push_str("  Cache-Control: public, max-age=0, must-revalidate\n\n");
     out.push_str("/_click/*\n");
+    out.push_str("  Cache-Control: public, max-age=31536000, immutable\n\n");
+    out.push_str("/_astro/fonts/*\n");
     out.push_str("  Cache-Control: public, max-age=31536000, immutable\n");
     out
 }
@@ -729,6 +731,62 @@ pub fn audit_markup_asset(route: &str, markup: &str, cfg: &SiteConfig) -> Vec<Au
                         rule: "safe-urls".to_string(),
                         message: format!("{}: unsafe URL in {} on <{}>", route, k, tag),
                     });
+                }
+            }
+            if matches!(tag.as_str(), "animate" | "set" | "animatemotion" | "animatetransform" | "mpath") {
+                if k == "attributename" {
+                    let target = decode_html_entities(v.as_str()).trim().to_ascii_lowercase();
+                    if target == "href" || target == "xlink:href" || target == "src" || target == "action" || target == "formaction" || target.starts_with("on") {
+                        findings.push(AuditFinding {
+                            severity: "error".to_string(),
+                            rule: "zero-js".to_string(),
+                            message: format!("{}: SMIL <{}> targeting '{}' forbidden", route, tag, target),
+                        });
+                    }
+                }
+                if k == "to" || k == "from" || k == "by" || k == "values" {
+                    for part in v.split(';') {
+                        let p = part.trim();
+                        if !p.is_empty() && !is_safe_url(p) {
+                            findings.push(AuditFinding {
+                                severity: "error".to_string(),
+                                rule: "safe-urls".to_string(),
+                                message: format!("{}: unsafe URL in SMIL {} on <{}>", route, k, tag),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if tag == "meta" {
+            let mut is_refresh = false;
+            let mut content_val = String::new();
+            for (k, v) in attrs {
+                if k == "http-equiv" && decode_html_entities(v.as_str()).trim().eq_ignore_ascii_case("refresh") {
+                    is_refresh = true;
+                }
+                if k == "content" {
+                    content_val = decode_html_entities(v.as_str());
+                }
+            }
+            if is_refresh {
+                if let Some(sep_idx) = content_val.find(|c| c == ';' || c == ',') {
+                    let mut rest = content_val[sep_idx + 1..].trim();
+                    let rest_l = rest.to_ascii_lowercase();
+                    if rest_l.starts_with("url") {
+                        let after_url = rest[3..].trim_start();
+                        if let Some(after_eq) = after_url.strip_prefix('=') {
+                            rest = after_eq.trim();
+                        }
+                    }
+                    let raw_u = rest.trim_matches('"').trim_matches('\'').trim();
+                    if !raw_u.is_empty() && !is_safe_url(raw_u) {
+                        findings.push(AuditFinding {
+                            severity: "error".to_string(),
+                            rule: "safe-urls".to_string(),
+                            message: format!("{}: unsafe URL in <meta http-equiv=refresh>", route),
+                        });
+                    }
                 }
             }
         }

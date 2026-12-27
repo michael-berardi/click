@@ -85,7 +85,7 @@ fn content_type_for(path: &str) -> &'static str {
 }
 
 fn cache_control_for(url_path: &str) -> &'static str {
-    if url_path.starts_with("/_click/") {
+    if url_path.starts_with("/_click/") || url_path.starts_with("/_astro/fonts/") {
         "public, max-age=31536000, immutable"
     } else if url_path.ends_with(".webp") || url_path.ends_with(".avif") || url_path.ends_with(".woff2") || url_path.ends_with(".png") || url_path.ends_with(".jpg") || url_path.ends_with(".svg") {
         "public, max-age=86400"
@@ -511,7 +511,7 @@ fn handle_connection(mut stream: TcpStream, static_tbl: Option<Arc<RouteTable>>,
 }
 
 fn dir_fingerprint(project_dir: &str) -> String {
-    let cfg = load_config(project_dir);
+    let cfg = crate::config::load_config_checked(project_dir).unwrap_or_else(|_| crate::config::SiteConfig::defaults());
     let mut files: Vec<String> = Vec::new();
     collect_dist_files(&format!("{}/{}", project_dir, cfg.src_dir), &mut files);
     collect_dist_files(&format!("{}/{}", project_dir, cfg.public_dir), &mut files);
