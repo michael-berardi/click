@@ -1123,3 +1123,29 @@ fn test_v030_opus_round3_b1_b2_b3_and_lastmod() {
     let lms = port::parse_sitemap_lastmods(xml, "https://ex.test");
     assert_eq!(lms.get("/about").map(|x| x.as_str()), Some("2026-12-27"));
 }
+
+
+#[test]
+fn test_v030_widget_css_balanced_braces() {
+    let mut cap = port_render::RenderedCapture::default();
+    cap.scrolled_nav_selector = ".site-nav".to_string();
+    cap.scrolled_nav_added = vec!["site-nav--scrolled".to_string()];
+    cap.scrolled_cta_selector = ".site-nav a.btn-ghost".to_string();
+    cap.scrolled_cta_bg = "rgb(53, 208, 255)".to_string();
+    cap.scrolled_cta_color = "rgb(2, 12, 21)".to_string();
+    cap.scrolled_cta_border = "rgb(53, 208, 255)".to_string();
+    cap.scrolled_cta_shadow = "none".to_string();
+    cap.canvas_stage_class = "stage-bg".to_string();
+    let html = r#"<div class="stage-bg"></div><nav class="site-nav"><a class="btn-ghost" href="/contact">Go</a></nav><div class="scroll-progress"></div>"#;
+    let (_out, css, _n, _keep) = port::lower_interactive_widgets_ex_pub(html, Some(&cap), "/", "<video class=\"click-stage-video\"></video>");
+    let mut depth: i32 = 0;
+    for ch in css.chars() {
+        if ch == '{' { depth += 1; }
+        else if ch == '}' {
+            depth -= 1;
+            assert!(depth >= 0, "unbalanced extra closing brace in generated widget CSS:\n{}", css);
+        }
+    }
+    assert_eq!(depth, 0, "unclosed brace in generated widget CSS:\n{}", css);
+    assert!(css.contains(".click-stage-video{"), "stage video CSS missing");
+}

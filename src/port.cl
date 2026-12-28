@@ -1463,6 +1463,8 @@ fn lower_accordions_to_details(html: &str, cap: Option<&RenderedCapture>) -> (St
     (out, css, count)
 }
 
+pub fn lower_interactive_widgets_ex_pub(html: &str, cap_opt: Option<&RenderedCapture>, route: &str, canvas_video_html: &str) -> (String, String, usize, Vec<String>) { lower_interactive_widgets_ex(html, cap_opt, route, canvas_video_html) }
+
 fn lower_interactive_widgets_ex(
     html: &str,
     cap_opt: Option<&RenderedCapture>,
@@ -2007,7 +2009,7 @@ fn lower_interactive_widgets_ex(
                 let safe_sh = c.scrolled_cta_shadow.replace('}', "").replace(';', "");
                 let safe_bd = c.scrolled_cta_border.replace('}', "").replace(';', "");
                 extra_css.push_str(&format!(
-                    "@supports (animation-timeline:scroll()){{@keyframes click-nav-cta{{from{{}}to{{background:{};color:{};box-shadow:{};border-color:{}}}}}}{}{{animation:click-nav-cta linear both;animation-timeline:scroll(root);animation-range:20px 21px}}}}\n",
+                    "@supports (animation-timeline:scroll()){{@keyframes click-nav-cta{{from{{}}to{{background:{};color:{};box-shadow:{};border-color:{}}}}}{}{{animation:click-nav-cta linear both;animation-timeline:scroll(root);animation-range:20px 21px}}}}\n",
                     safe_bg,
                     if safe_col.is_empty() { "inherit" } else { safe_col.as_str() },
                     if safe_sh.is_empty() { "none" } else { safe_sh.as_str() },
@@ -2137,7 +2139,7 @@ fn lower_interactive_widgets_ex(
                 if let Some(gt) = out[pos..].find('>') {
                     let insert_at = pos + gt + 1;
                     out = format!("{}{}{}", &out[..insert_at], canvas_video_html, &out[insert_at..]);
-                    extra_css.push_str(".click-stage-video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;pointer-events:none;opacity:1}@media (prefers-reduced-motion:reduce){.click-stage-video{display:none}}\n");
+                    extra_css.push_str(".click-stage-video{position:absolute;inset:0;width:100%!important;height:100%!important;max-width:none!important;object-fit:cover!important;pointer-events:none;opacity:1}@media (prefers-reduced-motion:reduce){.click-stage-video{display:none}}\n");
                     count += 1;
                 }
             }
@@ -2761,7 +2763,7 @@ pub fn port_from_url_with_options(
     if opts.capture_canvas && any_canvas_stage {
         if let Some((mp4_rel, webp_rel)) = capture_webgl_canvas_loop(url, out_dir) {
             canvas_video_html = format!(
-                "<video class=\"click-stage-video\" autoplay muted loop playsinline preload=\"none\" poster=\"{}\" aria-hidden=\"true\"><source src=\"{}\" type=\"video/mp4\"></video>",
+                "<video class=\"click-stage-video\" autoplay muted loop playsinline preload=\"metadata\" poster=\"{}\" aria-hidden=\"true\"><source src=\"{}\" type=\"video/mp4\"></video>",
                 webp_rel, mp4_rel
             );
             has_stage_video = true;

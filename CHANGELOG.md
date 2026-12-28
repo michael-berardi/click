@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.0 (2026-12-27)
+
+### Added
+- **Rendered-DOM & interactive state capture in `click port`** (`--render`, auto-detected via `clackium`): captures post-hydration DOM, exact marquee repeat stride & velocity per breakpoint/locale, live tablist figures/captions/links/active-underline styles, inner-page mobile navigation drawers with active-row styling & localized current-page badges, scrolled header deltas, FAQ accordions, calculator preset states, and optional decorative `<canvas>` WebGL stage loops (`--capture-canvas`).
+- **`trailing_slash = "never" | "always"`** in `click.toml` (auto-detected from canonical URLs) + automatic real `404.html` porting (strict HTTP 404 check, fail-closed WAF/challenge rejection) and guaranteed default `404.html` emission.
+- **Full `<head>` metadata & sitemap parity**: preserves `og:*`, `twitter:*`, `hreflang`, `theme-color`, `viewport`, `manifest`, `robots.txt`, `llms.txt`, `og:image` localization, and sitemap `<lastmod>` + `<xhtml:link rel="alternate">`.
+- **Native HTML zero-JS controls**: `<button popovertarget commandfor command="show-modal">` + `<dialog popover="auto">` with site-owned `html[data-a11y-*]` CSS rewriting, native `<details>/<summary>` accordions, CSS Scroll-Driven scrolled headers & reveals, `[forms]` config lowering with automatic cross-origin CSP `form-action` allowance, and `click-port-report.json` + `--strict` gate.
+
+### Security & Fixes
+- Fail-closed `waf-block-leak` build check preventing Cloudflare challenge/block pages or outbound IPs from ever being published.
+- UTF-8 char-boundary safe slicing across accordion and marquee scanners (multi-byte CJK/Unicode safe).
+- Quote-aware HTML attribute parser in form rewriting (`title="a>b"`, exact `action` vs `data-action`, `enctype="multipart/form-data"`, derived input `name`).
+- Strict no-redirect size-capped script fetching (`--max-redirs 0 --max-filesize`) and deadlock-free subprocess wall-clock timeouts.
+- Removed all remaining site-specific selectors/heuristics from generic framework code; expanded test suite to 25 unit and adversarial tests.
+
 ## 0.2.1 (2026-12-27)
 
 - **Per-page content-addressed CSS chunks (`styles` frontmatter)**: `click port` writes deduplicated CSS chunks (`src/styles/c_<hash>.css` + `w_<hash>.css`) and declares each page's exact chunk list in frontmatter, eliminating cross-page font/style leaks and duplicate Tailwind `@layer base` bundles while speeding up multi-hundred-page builds.
@@ -38,18 +53,3 @@
 - Static security, WCAG 2.1 AA, SEO, and IW10 single-roundtrip budget auditor (`click check`).
 - Built-in native HTTP latency & throughput benchmarker (`click bench`).
 - Automatic Cloudflare Pages / Workers `_headers`, `sitemap.xml`, and `robots.txt` generation.
-## [0.3.0] - 2026-12-27
-
-### Added
-- **Rendered-DOM & interactive state capture in `click port`** (`--render`, auto-detected via `clackium`): captures post-hydration DOM, exact marquee repeat stride & velocity per breakpoint/locale, live tablist figures/captions/links/active-underline styles, inner-page mobile navigation drawers with active-row styling & localized current-page badges, scrolled header deltas, FAQ accordions, calculator preset states, and optional decorative `<canvas>` WebGL stage loops (`--capture-canvas`).
-- **`trailing_slash = "never" | "always"`** in `click.toml` (auto-detected from canonical URLs) + automatic real `404.html` porting (strict HTTP 404 check, fail-closed WAF/challenge rejection) and guaranteed default `404.html` emission.
-- **Full `<head>` metadata & sitemap parity**: preserves `og:*`, `twitter:*`, `hreflang`, `theme-color`, `viewport`, `manifest`, `robots.txt`, `llms.txt`, `og:image` localization, and sitemap `<lastmod>` + `<xhtml:link rel="alternate">`.
-- **Native HTML zero-JS controls**: `<button popovertarget commandfor command="show-modal">` + `<dialog popover="auto">` with site-owned `html[data-a11y-*]` CSS rewriting, native `<details>/<summary>` accordions, CSS Scroll-Driven scrolled headers & reveals, `[forms]` config lowering with automatic cross-origin CSP `form-action` allowance, and `click-port-report.json` + `--strict` gate.
-
-### Security & Fixes
-- Fail-closed `waf-block-leak` build check preventing Cloudflare challenge/block pages or outbound IPs from ever being published.
-- UTF-8 char-boundary safe slicing across accordion and marquee scanners (multi-byte CJK/Unicode safe).
-- Quote-aware HTML attribute parser in form rewriting (`title="a>b"`, exact `action` vs `data-action`, `enctype="multipart/form-data"`, derived input `name`).
-- Strict no-redirect size-capped script fetching (`--max-redirs 0 --max-filesize`) and deadlock-free subprocess wall-clock timeouts.
-- Removed all remaining site-specific selectors/heuristics from generic framework code; expanded test suite to 25 unit and adversarial tests.
-
