@@ -4,19 +4,19 @@
 
 ### Animations survive the CSS purge and the port
 - **CSS purge (`src/css_purge.cl`)**: `@keyframes` are never removed, used or not. Selectors are no longer dropped because of runtime state classes such as `.is-visible`, `.in-view`, `.visible`, `.active`, `.open`, and `.scrolled`. On sites that opt into scripts, classes and ids named in local `.js`, `.mjs`, `.wasm`, and inline scripts keep their rules. `@starting-style` inside `<style scoped>` is now scoped.
-- **Scroll reveals (`src/port_reveal.cl`)**: Ported content that waited for a script (`opacity: 0` until `.is-visible`, `[data-visible]`, `:not(.in-view)`, AOS, inline start states, Tailwind `opacity-0 translate-y-4`) is shown without JavaScript, with a scroll-driven entrance where the browser supports it. Closed menus, dialogs, tooltips, and slides stay hidden, also when they share a class with a reveal. A state inside `@media` or `@container` counts only there.
+- **Scroll reveals (`src/port_reveal.cl`)**: Ported content that waited for a script (`opacity: 0` until `.is-visible`, `[data-visible]`, `:not(.in-view)`, AOS, inline start states, Tailwind `opacity-0 translate-y-4`) is shown without JavaScript, with a scroll-driven entrance where the browser supports it. Closed menus, dialogs, tooltips, and slides stay hidden, also when they share a class with a reveal. A state inside `@media` or `@container` counts only there, AOS start states included. Links get their pointer events back, also when the fade and `pointer-events: none` are in separate rules.
 - **Hero stacking**: The entrance skips elements with layered children (matched by class, id, attribute, or element name), so hero text stays above its gradient. Captured canvas stages sit behind their siblings.
 - **Porter fixes**: Rendered capture first scrolls through the page, up to 40 viewport heights; content further down is captured without that pass. `(scripting: none)` stays valid inside longer media queries. A ported mobile menu replaces the source drawer instead of duplicating its id, which had stopped the menu button from opening it. Without a rendered capture, the menu lists the links of both the desktop bar and the drawer, including links with nested labels, phone and mail links, and links to other sites.
 
 ### Cache headers
-- **Only content-hashed `/_click/*` files are immutable**: `/_click/app.mjs` and `/_click/engine.wasm` now get `public, max-age=300, stale-while-revalidate=86400` in Cloudflare `_headers`, the AWS manifest, and `click serve`. They were cached for a year before, so updates did not reach returning visitors. The rules carry `base_path`. `Cache-Control` rules in your `public/_headers`, `/*` included, win over these defaults on all three. The merged file never has more than 100 rules, Cloudflare's limit: per-file rules make room for yours, and the build fails when yours alone exceed it.
+- **Only content-hashed `/_click/*` files are immutable**: `/_click/app.mjs` and `/_click/engine.wasm` now get `public, max-age=300, stale-while-revalidate=86400` in Cloudflare `_headers`, the AWS manifest, and `click serve`. They were cached for a year before, so updates did not reach returning visitors. The rules carry `base_path`. `Cache-Control` rules in your `public/_headers`, `/*` included, win over these defaults on all three. The merged file never has more than 100 rules, Cloudflare's limit: per-file rules make room for yours, and the build fails when yours alone exceed it. With `cf_headers = false`, repeated paths count too.
 
 ### `click check --strict`
 - `click check` accepts `--strict` (exit 1 on warnings) and `--target`. A missing or unknown `--target` value exits with code 2, also as `--target=...`. New warnings, which also fail `click build --strict`:
   - `wasm-csp`: WebAssembly in the output, but the effective CSP has no `'wasm-unsafe-eval'` (with `--target aws`, the CSP of the AWS manifest).
   - `duplicate-id`: an `id` used twice in one page (`<template>` and SVG `<defs>` are ignored).
   - `turnstile-ready`: `turnstile.ready(`, which fails when the Turnstile script loads async.
-  - `worker-redirect-error`: `redirect: "error"` in Worker code, which throws in Cloudflare `workerd`.
+  - `worker-redirect-error`: `redirect: "error"` in Worker code, which throws in Cloudflare `workerd`. TypeScript types do not count.
   - `forbid-ga`: Google Analytics or Tag Manager in the output, with `security.forbid_ga = true` (off by default).
 
 ## 0.6.0 (2026-12-28)

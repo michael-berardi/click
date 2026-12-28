@@ -236,6 +236,77 @@ pub fn turnstile_ready_line(src: &str) -> Option<usize> {
     None
 }
 
+/// Offset of the bracket that encloses `at`, or None at the top level.
+fn enclosing(b: &[u8], at: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = at;
+    while i > 0 {
+        i -= 1;
+        if matches!(b[i], b'}' | b')' | b']') { depth += 1; }
+        else if matches!(b[i], b'{' | b'(' | b'[') {
+            if depth == 0 { return Some(i); }
+            depth -= 1;
+        }
+    }
+    None
+}
+
+/// Start of the identifier that ends `head`; `head.len()` when it ends with anything else.
+fn last_word(head: &str) -> usize {
+    let b = head.as_bytes();
+    let mut i = b.len();
+    while i > 0 && is_ident(b[i - 1]) { i -= 1; }
+    i
+}
+
+/// Whether the `{` around `at` opens a TypeScript object type (`options: { ... }`, `as { ... }`, `A & { ... }`)
+/// and not an object value. A nested `key: { ... }` is what the object around it is.
+fn in_type_literal(code: &str, at: usize) -> bool {
+    let b = code.as_bytes();
+    let mut from = at;
+    while let Some(open) = enclosing(b, from) {
+        if b[open] != b'{' { return false; }
+        let head = code[..open].trim_end();
+        if matches!(&head[last_word(head)..], "as" | "satisfies" | "extends") || head.ends_with('<') { return true; }
+        if (head.ends_with('|') && !head.ends_with("||")) || (head.ends_with('&') && !head.ends_with("&&")) { return true; }
+        let Some(name) = head.strip_suffix(':').map(|h| h.trim_end()) else { return false; };
+        if name.ends_with('?') { return true; }
+
+        // What follows the closing brace: `= value`, `[]`, `| null`, or the body of a function with this return type
+        let mut depth = 0usize;
+        let mut end = open;
+        while end < b.len() {
+            if matches!(b[end], b'{' | b'(' | b'[') { depth += 1; }
+            else if matches!(b[end], b'}' | b')' | b']') { depth = depth.saturating_sub(1); }
+            end += 1;
+            if depth == 0 { break; }
+        }
+        let next = code[end..].trim_start();
+        let arrow = next.starts_with("=>");
+        if name.ends_with(')') && (arrow || next.starts_with('{')) { return true; }
+        if next.starts_with('=') && !arrow && !next.starts_with("==") { return true; }
+        if next.strip_prefix('[').map(|r| r.trim_start().starts_with(']')).unwrap_or(false) { return true; }
+        if (next.starts_with('|') && !next.starts_with("||")) || (next.starts_with('&') && !next.starts_with("&&")) { return true; }
+
+        // The name before the colon, or a destructured parameter
+        let start = if name.ends_with(|c| matches!(c, '}' | ']')) { enclosing(b, name.len() - 1).unwrap_or(0) } else { last_word(name) };
+        if start < name.len() {
+            let mut before = code[..start].trim_end().trim_end_matches("...").trim_end();
+            loop {
+                let word = last_word(before);
+                if matches!(&before[word..], "const" | "let" | "var") { return true; }
+                if !matches!(&before[word..], "public" | "private" | "protected" | "readonly" | "static" | "override" | "declare") { break; }
+                before = before[..word].trim_end();
+            }
+            let parameter = before.ends_with(|c| matches!(c, '(' | ',')) && enclosing(b, start).map(|p| b[p] == b'(').unwrap_or(false);
+            let field = next.starts_with(';') && before.ends_with(|c| matches!(c, '{' | ';' | '}'));
+            if parameter || field { return true; }
+        }
+        from = open;
+    }
+    false
+}
+
 /// First line that sets a fetch option `redirect: "error"`. Types and ternaries do not count.
 pub fn redirect_error_line(src: &str) -> Option<usize> {
     if !src.contains("redirect") || !src.contains("error") { return None; }
@@ -255,6 +326,7 @@ pub fn redirect_error_line(src: &str) -> Option<usize> {
         // `|` is a union; `;` after a property, or `}>`, only occurs in a type
         if i < b.len() && (b[i] == b'|' || (property && b[i] == b';')) { continue; }
         if property && i < b.len() && b[i] == b'}' && b.get(skip_ws(b, i + 1)).copied() == Some(b'>') { continue; }
+        if property && in_type_literal(&code, at) { continue; }
         return Some(line_of(&code, at));
     }
     None

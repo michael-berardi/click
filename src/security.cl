@@ -539,6 +539,11 @@ fn header_line_name(line: &str) -> String {
     name.trim().to_ascii_lowercase()
 }
 
+/// Whether a trimmed `_headers` line starts a rule: a path or an absolute URL.
+fn is_header_path(line: &str) -> bool {
+    line.starts_with('/') || line.find("://").map(|p| !line.starts_with('#') && !line[..p].contains(|c: char| c.is_whitespace() || c == ':')).unwrap_or(false)
+}
+
 /// Rules in file order, one per path; a comment belongs to the line after it. The second value lists header lines with no path.
 fn parse_header_rules(text: &str) -> (Vec<HeaderRule>, Vec<String>) {
     let mut rules: Vec<HeaderRule> = Vec::new();
@@ -549,8 +554,7 @@ fn parse_header_rules(text: &str) -> (Vec<HeaderRule>, Vec<String>) {
         let line = raw.trim();
         if line.is_empty() { continue; }
         if line.starts_with('#') { comments.push(line.to_string()); continue; }
-        let scheme = line.find("://").map(|p| !line[..p].contains(|c: char| c.is_whitespace() || c == ':')).unwrap_or(false);
-        if line.starts_with('/') || scheme {
+        if is_header_path(line) {
             let at = match rules.iter().position(|r| r.path == line) {
                 Some(at) => at,
                 None => { rules.push(HeaderRule { path: line.to_string(), lines: Vec::new() }); rules.len() - 1 }
@@ -599,14 +603,16 @@ fn sets_cache(rule: &HeaderRule) -> bool {
 }
 
 /// Error for a site file that alone breaks Cloudflare's limit: rules past it would be ignored without notice.
+/// The merged file joins repeated paths; a file that ships as written (`merged` false) counts every one.
 pub fn header_rules_finding(custom: &str, merged: bool) -> Option<AuditFinding> {
     let (rules, _) = parse_header_rules(custom);
     let extra = merged && !rules.iter().any(|r| r.path == "/*");
-    if rules.len() + extra as usize <= MAX_HEADER_RULES { return None; }
+    let count = if merged { rules.len() } else { custom.lines().filter(|l| is_header_path(l.trim())).count() };
+    if count + extra as usize <= MAX_HEADER_RULES { return None; }
     Some(AuditFinding {
         severity: "error".to_string(), rule: "headers-limit".to_string(),
         message: format!("public/_headers has {} rules{}, but Cloudflare reads at most {} and ignores the rest; combine paths with *",
-            rules.len(), if extra { " and Click adds one for /*" } else { "" }, MAX_HEADER_RULES),
+            count, if extra { " and Click adds one for /*" } else { "" }, MAX_HEADER_RULES),
     })
 }
 

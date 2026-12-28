@@ -290,6 +290,34 @@ fn entrance(selector: &str, layered: &str, still: &[String]) -> String {
 /// More layered selectors than this would bloat every entrance rule; such a site gets no entrances.
 const MAX_LAYERED: usize = 160;
 
+/// AOS spreads one element's start state over several attribute selectors, so all of `[data-aos]` is settled.
+/// Each property is settled only under the conditions that hide it: a phone-only start state says nothing
+/// about the look on a desktop.
+fn aos_css(rules: &[Rule]) -> String {
+    let mut found: Vec<(&[String], Vec<&str>)> = Vec::new();
+    for rule in rules {
+        if !rule.selector[last_compound(&rule.selector)..].contains("[data-aos") || rule.selector.contains(".aos-animate") { continue; }
+        for prop in ["opacity", "transform"] {
+            if !rule.decls.iter().any(|(k, v)| k == prop && hides(k, v)) { continue; }
+            match found.iter().position(|(context, _)| *context == rule.context.as_slice()) {
+                Some(at) => if !found[at].1.contains(&prop) { found[at].1.push(prop); },
+                None => found.push((rule.context.as_slice(), vec![prop])),
+            }
+        }
+    }
+    let mut out = String::new();
+    for (context, props) in &found {
+        let body: Vec<String> = ["opacity", "transform"].iter()
+            .filter(|p| props.contains(*p) && (context.is_empty() || !found.iter().any(|(c, all)| c.is_empty() && all.contains(*p))))
+            .map(|p| format!("{}:{}!important", p, settled(p))).collect();
+        if body.is_empty() { continue; }
+        let text = format!("{}{{{}}}", unless_closed("[data-aos]", false), body.join(";"));
+        out.push_str(&context.iter().rev().fold(text, |acc, at| format!("{}{{{}}}", at, acc)));
+        out.push('\n');
+    }
+    out
+}
+
 /// CSS that settles script-driven reveals of `css`, to be placed after it. `marked` says that the pages use `data-reveal`.
 pub fn reveal_css(css: &str, marked: bool) -> String {
     let mut rules: Vec<Rule> = Vec::new();
@@ -356,6 +384,16 @@ pub fn reveal_css(css: &str, marked: bool) -> String {
             let mut body = String::new();
             let mut fades = false;
             let mut unveiled = false;
+            // The fade may be in another rule for the same selector: `.go{opacity:0}.go{pointer-events:none}`
+            let shows = waiting || always.iter().chain(sometimes.iter()).any(|r| r.decls.iter().any(|(k, v)|
+                k == "animation" || k == "animation-name" || (matches!(k.as_str(), "opacity" | "visibility") && !is_gone(k, v))));
+            let mut fade_contexts: Vec<Vec<String>> = Vec::new();
+            if shows && !veiled {
+                for other in by_selector.get(&rule.selector).cloned().unwrap_or_default() {
+                    if !other.decls.iter().any(|(k, v)| matches!(k.as_str(), "opacity" | "visibility") && hides(k, v)) { continue; }
+                    if covers(&other.context, &rule.context) { unveiled = true; } else { fade_contexts.push(other.context.clone()); }
+                }
+            }
             for (prop, value) in &hidden {
                 let end = always.iter().rev().find_map(|r| r.decls.iter().rev().find(|(k, _)| k == prop).map(|(_, v)| v.clone()));
                 let settles = if prop == "pointer-events" { unveiled } else { waiting || animated || (veiled && sometimes.iter().any(|r| sets(r, prop))) };
@@ -368,6 +406,11 @@ pub fn reveal_css(css: &str, marked: bool) -> String {
             let passes_on = |body: &str| body.contains("visibility:") || body.contains("pointer-events:");
             let mut lines: Vec<String> = Vec::new();
             if !body.is_empty() { lines.push(wrap(format!("{}{{{}}}", unless_closed(target, passes_on(&body)), body), &[])); }
+            // Faded only inside a query of its own: the pointer comes back there
+            if let Some((_, value)) = hidden.iter().find(|(k, _)| k == "pointer-events").filter(|_| !body.contains("pointer-events:")) {
+                let text = format!("pointer-events:auto{}", if is_important(value) { "!important" } else { "" });
+                for context in &fade_contexts { lines.push(wrap(format!("{}{{{}}}", unless_closed(target, true), text), context)); }
+            }
             for reveal in &sometimes {
                 let mut kept: Vec<String> = Vec::new();
                 for (prop, value) in &hidden {
@@ -392,8 +435,7 @@ pub fn reveal_css(css: &str, marked: bool) -> String {
             }
         }
     }
-    // AOS spreads one element's start state over several attribute selectors
-    if css.contains("[data-aos") { fixed.push_str(&format!("{}{{opacity:1!important;transform:none!important}}\n", unless_closed("[data-aos]", false))); }
+    fixed.push_str(&aos_css(&rules));
     if marked { moving.push_str(&entrance("[data-reveal]", &layered, &still)); }
     if entrances && !moving.is_empty() {
         fixed.push_str(&format!(

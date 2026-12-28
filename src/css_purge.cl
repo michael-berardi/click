@@ -21,10 +21,10 @@ pub struct DomTokens {
 
 /// Classes that mark a runtime state. They are missing from static HTML by design, so a selector is never
 /// dropped because of them; the rest of the selector still has to match.
-const STATE_CLASSES: [&str; 24] = [
+const STATE_CLASSES: [&str; 25] = [
     "is-visible", "in-view", "visible", "active", "open", "scrolled", "is-active", "is-open", "is-scrolled", "is-in-view",
     "inview", "is-inview", "in-viewport", "revealed", "is-revealed", "is-shown", "animated", "is-animated", "aos-init", "aos-animate",
-    "rv-in", "reveal-in", "has-entered", "is-in-viewport",
+    "rv-in", "reveal-in", "has-entered", "is-in-viewport", "animate-in",
 ];
 
 /// Text of the site's local scripts, for sites that opt into JavaScript or WebAssembly. A class or id that a

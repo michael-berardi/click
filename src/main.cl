@@ -2434,7 +2434,7 @@ fn test_v070_reveal_css_settles_script_driven_states() {
     assert!(css("@media (min-width:1px){.m{opacity:0}.m.revealed{animation:up 1s forwards}}").starts_with("@media (min-width:1px){.m{opacity:1}}\n"));
     assert!(css(".i{opacity:0!important}.i.is-visible{opacity:1}").starts_with(".i{opacity:1!important}\n"));
     assert!(css(".p{animation:up 1s;animation-play-state:paused}.p.in-view{animation-play-state:running}").starts_with(".p{animation-play-state:running}\n"));
-    assert!(css("[data-aos^=fade]{opacity:0}").contains("[data-aos]{opacity:1!important;transform:none!important}"));
+    assert!(css("[data-aos^=fade]{opacity:0}[data-aos=fade-up]{transform:translate3d(0,100px,0)}").contains("[data-aos]{opacity:1!important;transform:none!important}"));
     // Closed interface parts, menus, and plain hover effects are not reveals
     for keep in [".menu{opacity:0}.menu.visible{opacity:1}", ".tip{opacity:0;pointer-events:none}.tip.visible{opacity:1}", ".nav{opacity:0}.nav.open{opacity:1}", ".a{opacity:0}.a:hover{opacity:1}", ".t{opacity:0;position:fixed}.t.visible{opacity:1}", "@keyframes k{from{opacity:0}}.k{animation:k 1s}"] {
         assert_eq!(css(keep), "", "{}", keep);
@@ -3037,4 +3037,86 @@ fn test_v070_target_flag_is_validated() {
         assert!(parse(args).unwrap_err().contains("missing value for --target"));
     }
     for args in [&["--target", "azure"][..], &["--target=azure"][..], &["--target=aws", "--target=azure"][..]] { assert!(parse(args).unwrap_err().contains("unknown --target 'azure'")); }
+}
+
+#[test]
+fn test_v070_aos_settlement_stays_in_its_media_query() {
+    // The desktop look is the author's: a start state for tiny screens is settled there only
+    let desktop = "[data-aos]{opacity:1}.card{opacity:.5;transform:rotate(3deg)}";
+    let css = reveal(&format!("{}@media (max-width:1px){{[data-aos=fade-up]{{opacity:0;transform:translateY(9px)}}}}", desktop));
+    assert_eq!(css, "@media (max-width:1px){[data-aos]{opacity:1!important;transform:none!important}}\n");
+    // Nested conditions are all kept, and each property keeps its own
+    assert_eq!(reveal("@supports (scale:1){@media screen{[data-aos]{opacity:0}}}"), "@supports (scale:1){@media screen{[data-aos]{opacity:1!important}}}\n");
+    assert_eq!(reveal("[data-aos^=fade]{opacity:0}@media (max-width:1px){[data-aos^=fade]{opacity:0;transform:scale(.9)}}"),
+        "[data-aos]{opacity:1!important}\n@media (max-width:1px){[data-aos]{transform:none!important}}\n");
+    // Slides are start states too; end states, timing, and children are not
+    assert_eq!(reveal("[data-aos=slide-up]{transform:translate3d(0,100%,0)}"), "[data-aos]{transform:none!important}\n");
+    for none in ["[data-aos].aos-animate{transform:translateZ(0)}", "[data-aos-delay=\"50\"]{transition-delay:50ms}", "[data-aos] .x{transform:rotate(3deg)}",
+        "@media (prefers-reduced-motion:reduce){[data-aos]{opacity:1!important;transform:none!important}}"] { assert_eq!(reveal(none), "", "{}", none); }
+}
+
+#[test]
+fn test_v070_split_reveal_rules_restore_pointer_events() {
+    for css in [
+        ".go{opacity:0}.go{pointer-events:none}.go.in-view{opacity:1}", ".go{pointer-events:none}.go{opacity:0}.go.in-view{opacity:1}",
+        ".go{visibility:hidden}.go{pointer-events:none}.go.in-view{visibility:visible}", ".go{opacity:0}.go{pointer-events:none}.go.in-view{animation:up 1s}",
+        ".go{opacity:0}.go{pointer-events:none}@media (min-width:9px){.go.in-view{opacity:1}}",
+    ] { assert!(reveal(css).contains(".go{pointer-events:auto}\n"), "{}: {}", css, reveal(css)); }
+    assert!(reveal(".go{opacity:0}.go{pointer-events:none!important}.go.in-view{opacity:1}").contains(".go{pointer-events:auto!important}\n"));
+    assert!(reveal(".a:not(.in-view){opacity:0}.a:not(.in-view){pointer-events:none}").contains(".a:not(.in-view){pointer-events:auto}\n"));
+    // Either half inside a query: the pointer comes back in that query only
+    for css in [".go{opacity:0}@media (min-width:9px){.go{pointer-events:none}}.go.in-view{opacity:1}", ".go{pointer-events:none}@media (min-width:9px){.go{opacity:0}}.go.in-view{opacity:1}"] {
+        let out = reveal(css);
+        assert!(out.contains("@media (min-width:9px){.go{pointer-events:auto}}\n") && !out.contains("\n.go{pointer-events") && !out.starts_with(".go{pointer-events"), "{}: {}", css, out);
+    }
+    // Decoration that never faded, and closed panels, keep theirs
+    for css in [".go{pointer-events:none}.go.in-view{opacity:1}", ".go{opacity:0}.go{pointer-events:none}.go.in-view{color:red}", ".go{position:absolute}.go{opacity:0}.go{pointer-events:none}.go.in-view{opacity:1}"] {
+        assert!(!reveal(css).contains("pointer-events"), "{}: {}", css, reveal(css));
+    }
+}
+
+#[test]
+fn test_v070_header_limit_counts_repeated_paths_when_not_merged() {
+    let file = |unique: usize, repeats: usize| -> String {
+        (0..unique + repeats).map(|i| format!("/p{}\n  X-A: {}\n", i % unique, i)).collect::<Vec<String>>().join("# note https://a.test/\n")
+    };
+    let found = security::header_rules_finding(&file(100, 1), false).unwrap();
+    assert!(found.severity == "error" && found.message.contains("has 101 rules"), "{}", found.message);
+    assert!(security::header_rules_finding(&file(99, 1), false).is_none());
+    // The merge joins repeated paths, so only distinct ones count there
+    assert!(security::header_rules_finding(&file(99, 9), true).is_none());
+    assert!(security::header_rules_finding(&file(100, 0), true).is_some());
+
+    let dir = guard_site("click-v070-raw-limit", "", "");
+    put(&format!("{}/click.toml", dir), "site_url = \"https://site.test\"\n[build]\nprecompress = false\ncf_headers = false\n");
+    put(&format!("{}/public/_headers", dir), &file(100, 1));
+    let err = strict_error(&dir, "cloudflare");
+    assert!(err.contains("[headers-limit]") && err.contains("has 101 rules"), "{}", err);
+    put(&format!("{}/public/_headers", dir), &file(99, 1));
+    assert!(!strict_error(&dir, "cloudflare").contains("[headers-limit]"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v070_purge_keeps_animate_in() {
+    let css = css_purge::purge_css(".card.animate-in{opacity:1}.gone.animate-in{opacity:1}", "<p class=\"card\">x</p>");
+    assert!(css.contains(".card.animate-in{opacity:1}") && !css.contains(".gone"), "{}", css);
+}
+
+#[test]
+fn test_v070_redirect_guard_ignores_type_annotations() {
+    for ok in [
+        "function run(options: { redirect: 'error' }) { return 1; }", "function run(a: string, options?: { redirect: 'error' }) {}", "const f = (o: { redirect: 'error' }) => 1",
+        "function run({ redirect }: { redirect: 'error' }) {}", "function run(...o: { redirect: 'error' }[]) {}", "class A { constructor(private readonly o: { redirect: 'error' }) {} }",
+        "function run(o: { init: { redirect: 'error' } }) {}", "function run(o: A & { redirect: 'error' }) {}", "function run(o: { redirect: 'error' } | null) {}",
+        "function run(): { redirect: 'error' } { return x; }", "const f = (): { redirect: 'error' } => x", "let o: { redirect: 'error' }", "const o: { redirect: 'error' } = x",
+        "class A { o: { redirect: 'error' }; }", "const o = x as { redirect: 'error' }", "function run<T extends { redirect: 'error' }, U>(o: T) {}",
+    ] { assert!(guards::redirect_error_line(ok).is_none(), "{}", ok); }
+    for bad in [
+        "function run(o: RequestInit = { redirect: 'error' }) {}", "const o: RequestInit = { redirect: 'error' }", "fetch(u, { redirect: 'error' } as RequestInit)",
+        "fetch(u, a ? b : { redirect: 'error' })", "fetch(u, a ? b() : { redirect: 'error' })", "fetch(u, a ? { b } : { redirect: 'error' })", "const o = a ? b : { redirect: 'error' };",
+        "call({ init: { redirect: 'error' } })", "call({ a, init: { redirect: 'error' } })", "const o = { init: { redirect: 'error' } };", "fetch(u, a && { redirect: 'error' })", "fetch(u, a || { redirect: 'error' })",
+        "function run(o: { a: 1 }) { return fetch(u, { redirect: 'error' }); }", "switch (a) { case b: { fetch(u, { redirect: 'error' }); } }",
+    ] { assert!(guards::redirect_error_line(bad).is_some(), "{}", bad); }
+    assert_eq!(guards::redirect_error_line("function run(o: { redirect: 'error' }) {\n  return fetch(u, { redirect: 'error' });\n}"), Some(2));
 }
