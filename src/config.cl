@@ -23,6 +23,8 @@ pub struct SiteConfig {
     pub wasm_scripts: Vec<String>,
     /// Leave `payment` out of Permissions-Policy so embedded checkouts can use the Payment Request API.
     pub allow_payment: bool,
+    /// Report Google Analytics or Tag Manager anywhere in the output (`--strict` fails).
+    pub forbid_ga: bool,
     pub inline_css: bool,
     pub purge_css: bool,
     pub preload_fonts: bool,
@@ -66,6 +68,7 @@ impl SiteConfig {
             wasm: false,
             wasm_scripts: Vec::new(),
             allow_payment: false,
+            forbid_ga: false,
             inline_css: true,
             purge_css: true,
             preload_fonts: true,
@@ -407,6 +410,7 @@ pub fn load_config_checked(project_dir: &str) -> Result<SiteConfig, String> {
                     .map_err(|e| format!("click.toml:{}: {}", ln + 1, e))?;
             }
             "security.allow_payment" => cfg.allow_payment = parse_bool(val.as_str())?,
+            "security.forbid_ga" => cfg.forbid_ga = parse_bool(val.as_str())?,
             "security.hsts" => cfg.hsts = parse_bool(val.as_str())?,
             "security.hsts_preload" => cfg.hsts_preload = parse_bool(val.as_str())?,
             "security.csp_extra_img" => { validate_csp_token("csp_extra_img", val.as_str())?; cfg.csp_extra_img = val; }

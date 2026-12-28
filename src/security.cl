@@ -434,8 +434,94 @@ pub fn build_security_headers_http(cfg: &SiteConfig, _is_html: bool, https_mode:
     h
 }
 
-/// Generate Cloudflare Pages / Workers `_headers` (immutable caching for hashed Click and Astro assets).
-pub fn build_cloudflare_headers(cfg: &SiteConfig) -> String {
+pub const IMMUTABLE_CACHE: &str = "public, max-age=31536000, immutable";
+pub const REVALIDATE_CACHE: &str = "public, max-age=300, stale-while-revalidate=86400";
+/// Cloudflare reads at most this many rules from one `_headers` file.
+const MAX_HEADER_RULES: usize = 100;
+
+/// True when the last part of a file's name is a content hash: `style.3f2a9c1d04be.css`, `stage-3f2a9c1d.webp`.
+/// Eight or more hex digits with both a letter and a number, so a date or a word is never taken for one.
+pub fn is_content_hashed(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let Some((stem, _)) = name.rsplit_once('.') else { return false; };
+    let hash = stem.rsplit(|c| matches!(c, '.' | '-' | '_')).next().unwrap_or("");
+    hash.len() >= 8 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        && hash.bytes().any(|b| b.is_ascii_digit()) && hash.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
+/// Cache policy for a `/_click/` or `/_astro/` URL, None for any other. Only a name that changes with its
+/// content may be immutable: an unhashed `/_click/app.mjs` would stay stale in browsers for a year.
+pub fn framework_cache_control(url: &str) -> Option<&'static str> {
+    if url.starts_with("/_astro/") { Some(IMMUTABLE_CACHE) }
+    else if url.starts_with("/_click/") { Some(if is_content_hashed(url) { IMMUTABLE_CACHE } else { REVALIDATE_CACHE }) }
+    else { None }
+}
+
+/// `_headers` paths for the hashed files among `assets` (output paths such as `_click/style.<hash>.css`).
+/// A family such as `/_click/style.*` shares one rule when all of its files are hashed.
+fn hashed_asset_rules(assets: &[String]) -> Vec<String> {
+    let mut urls: Vec<String> = assets.iter().map(|a| format!("/{}", a.trim_start_matches('/')))
+        .filter(|u| u.starts_with("/_click/") && !(u.ends_with(".br") || u.ends_with(".zst") || u.ends_with(".gz"))).collect();
+    urls.sort();
+    let mut rules: Vec<String> = Vec::new();
+    for url in urls.iter().filter(|u| is_content_hashed(u)) {
+        if !url.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_' | b'~')) { continue; }
+        let stem = url.rsplit_once('.').map(|(s, _)| s).unwrap_or(url);
+        let family = &url[..stem.rfind(|c| matches!(c, '/' | '.' | '-' | '_')).map(|p| p + 1).unwrap_or(0)];
+        let members: Vec<&String> = urls.iter().filter(|u| u.starts_with(family)).collect();
+        let shared = !family.ends_with('/') && members.len() > 1 && members.iter().all(|u| is_content_hashed(u));
+        let rule = if shared { format!("{}*", family) } else { url.clone() };
+        if !rules.contains(&rule) { rules.push(rule); }
+    }
+    rules
+}
+
+/// Whether a `_headers` path (`*` splat, `:name` placeholder, optional origin) covers `url` on `site_url`.
+fn header_path_matches(pattern: &str, site_url: &str, url: &str) -> bool {
+    fn matches(p: &[u8], u: &[u8]) -> bool {
+        match p.first() {
+            None => u.is_empty(),
+            Some(b'*') => (0..=u.len()).any(|k| matches(&p[1..], &u[k..])),
+            Some(b':') if p.len() > 1 && p[1].is_ascii_alphabetic() => {
+                let end = p[1..].iter().position(|c| !(c.is_ascii_alphanumeric() || *c == b'_')).map(|e| e + 1).unwrap_or(p.len());
+                let seg = u.iter().position(|c| *c == b'/').unwrap_or(u.len());
+                seg > 0 && matches(&p[end..], &u[seg..])
+            }
+            Some(c) => u.first() == Some(c) && matches(&p[1..], &u[1..]),
+        }
+    }
+    match pattern.split_once("://") {
+        Some((_, rest)) => {
+            let (host, path) = match rest.find('/') { Some(p) => (&rest[..p], &rest[p..]), None => (rest, "/") };
+            let site = site_url.split_once("://").map(|(_, r)| r.split('/').next().unwrap_or("")).unwrap_or("");
+            host.eq_ignore_ascii_case(site) && matches(path.as_bytes(), url.as_bytes())
+        }
+        None => matches(pattern.as_bytes(), url.as_bytes()),
+    }
+}
+
+/// Values of one header that Cloudflare sends for `url`: matching rules add up in file order, `! Name` clears.
+pub fn effective_header(headers: &str, site_url: &str, url: &str, name: &str) -> Vec<String> {
+    let mut values: Vec<String> = Vec::new();
+    for rule in parse_header_rules(headers).0 {
+        if !header_path_matches(&rule.path, site_url, url) { continue; }
+        for line in &rule.lines {
+            if header_line_name(line) != name { continue; }
+            if line.starts_with('!') { values.clear(); }
+            else if let Some((_, v)) = line.split_once(':') { values.push(v.trim().to_string()); }
+        }
+    }
+    values
+}
+
+/// Generate Cloudflare Pages / Workers `_headers`. `assets` lists the built files: hashed ones under
+/// `/_click/` get one immutable rule each, everything else there revalidates.
+pub fn build_cloudflare_headers(cfg: &SiteConfig, assets: &[String]) -> String {
+    generated_headers(cfg, assets, 0).0
+}
+
+/// The generated file, and how many hashed files had to go without a rule to leave room for `site_rules` more.
+fn generated_headers(cfg: &SiteConfig, assets: &[String], site_rules: usize) -> (String, usize) {
     let mut out = String::new();
     out.push_str("# Generated by Click framework (Zero-JS strict security policy)\n");
     out.push_str("/*\n");
@@ -452,10 +538,35 @@ pub fn build_cloudflare_headers(cfg: &SiteConfig) -> String {
     out.push_str("  X-DNS-Prefetch-Control: off\n");
     out.push_str("  Cache-Control: public, max-age=0, must-revalidate\n\n");
     out.push_str("/_click/*\n  ! Cache-Control\n");
-    out.push_str("  Cache-Control: public, max-age=31536000, immutable\n\n");
-    out.push_str("/_astro/*\n  ! Cache-Control\n");
-    out.push_str("  Cache-Control: public, max-age=31536000, immutable\n");
-    out
+    out.push_str(&format!("  Cache-Control: {}\n\n", REVALIDATE_CACHE));
+    let mut hashed = hashed_asset_rules(assets);
+    let total = hashed.len();
+    hashed.truncate(MAX_HEADER_RULES.saturating_sub(3 + site_rules));
+    for path in &hashed {
+        out.push_str(&format!("{}\n  ! Cache-Control\n  Cache-Control: {}\n\n", path, IMMUTABLE_CACHE));
+    }
+    out.push_str(&format!("/_astro/*\n  ! Cache-Control\n  Cache-Control: {}\n", IMMUTABLE_CACHE));
+    (out, total - hashed.len())
+}
+
+/// Note for hashed files left out of `_headers`. They still work; browsers just revalidate them.
+fn header_limit_finding(dropped: usize) -> Option<AuditFinding> {
+    if dropped == 0 { return None; }
+    Some(AuditFinding {
+        severity: "info".to_string(), rule: "headers-limit".to_string(),
+        message: format!("_headers holds at most {} rules: {} hashed /_click/ file(s) revalidate instead of caching for a year", MAX_HEADER_RULES, dropped),
+    })
+}
+
+/// The complete `_headers` file for a build, with the site's `public/_headers` merged in when it has one.
+pub fn cloudflare_headers_file(cfg: &SiteConfig, assets: &[String], custom: Option<&str>) -> (String, Vec<AuditFinding>) {
+    match custom {
+        Some(text) if !text.trim().is_empty() => merge_cloudflare_headers(cfg, text, assets),
+        _ => {
+            let (text, dropped) = generated_headers(cfg, assets, 0);
+            (text, header_limit_finding(dropped).into_iter().collect())
+        }
+    }
 }
 
 /// One path rule of a Cloudflare `_headers` file; `lines` keeps comments and `! Name` resets as written.
@@ -506,12 +617,14 @@ fn parse_header_rules(text: &str) -> (Vec<HeaderRule>, Vec<String>) {
 /// Merge a site's `public/_headers` into Click's by path and header name. Cloudflare joins a header that
 /// several matching rules set, so the site's value replaces Click's in the same rule, and any other rule
 /// resets the header with `! Name` first. The browser then always gets one value: the site's.
-pub fn merge_cloudflare_headers(cfg: &SiteConfig, custom: &str) -> (String, Vec<AuditFinding>) {
-    let generated = build_cloudflare_headers(cfg);
+pub fn merge_cloudflare_headers(cfg: &SiteConfig, custom: &str, assets: &[String]) -> (String, Vec<AuditFinding>) {
+    let (site_rules, orphans) = parse_header_rules(custom);
+    // A site that sets its own cache policy for all of /_click/ gets it for hashed files too
+    let own_click_cache = site_rules.iter().any(|r| r.path == "/_click/*" && r.lines.iter().any(|l| header_line_name(l) == "cache-control"));
+    let (generated, dropped) = generated_headers(cfg, if own_click_cache { &[] } else { assets }, site_rules.len());
     let body: Vec<&str> = generated.lines().filter(|l| !l.starts_with('#')).collect();
     let (mut rules, _) = parse_header_rules(body.join("\n").as_str());
-    let (site_rules, orphans) = parse_header_rules(custom);
-    let mut findings: Vec<AuditFinding> = Vec::new();
+    let mut findings: Vec<AuditFinding> = header_limit_finding(dropped).into_iter().collect();
     for line in &orphans {
         findings.push(AuditFinding {
             severity: "warn".to_string(), rule: "headers-syntax".to_string(),
@@ -657,6 +770,13 @@ fn parse_tag_attrs(doc: &str, bytes: &[u8], start: usize) -> (usize, Vec<(String
 
 /// Tokenize HTML5 or XML(SVG) opening tags into (lowercase local tag name, Vec<(lowercase attr name, raw attr value)>, foreign).
 pub fn tokenize_open_tags(doc: &str, is_xml: bool) -> Vec<(String, Vec<(String, String)>, bool)> {
+    tokenize_with_inert(doc, is_xml).0
+}
+
+/// `tokenize_open_tags`, plus whether each tag sits inside a `<template>` or an SVG `<defs>`.
+pub fn tokenize_with_inert(doc: &str, is_xml: bool) -> (Vec<(String, Vec<(String, String)>, bool)>, Vec<bool>) {
+    let mut inert: Vec<bool> = Vec::new();
+    let mut inert_depth: usize = 0;
     let bytes = doc.as_bytes();
     let n = bytes.len();
     let mut tags: Vec<(String, Vec<(String, String)>, bool)> = Vec::new();
@@ -722,6 +842,7 @@ pub fn tokenize_open_tags(doc: &str, is_xml: bool) -> Vec<(String, Vec<(String, 
                     i += 1;
                 }
                 let end_name = doc[end_start..i].to_ascii_lowercase();
+                if end_name == "template" || end_name == "defs" { inert_depth = inert_depth.saturating_sub(1); }
                 if !is_xml && (end_name == "svg" || end_name == "math") && foreign_depth > 0 {
                     foreign_depth -= 1;
                 }
@@ -793,6 +914,8 @@ pub fn tokenize_open_tags(doc: &str, is_xml: bool) -> Vec<(String, Vec<(String, 
         } else {
             None
         };
+        inert.push(inert_depth > 0);
+        if tag_name == "template" || (tag_name == "defs" && foreign_depth > 0 && !self_closing) { inert_depth += 1; }
         tags.push((tag_name, attrs, is_xml || foreign_depth > 0));
         if let Some(close_tok) = raw_close {
             let close_b = close_tok.as_bytes();
@@ -818,7 +941,22 @@ pub fn tokenize_open_tags(doc: &str, is_xml: bool) -> Vec<(String, Vec<(String, 
             }
         }
     }
-    tags
+    (tags, inert)
+}
+
+/// Bodies of the inline scripts in `html` that a browser would run (JSON data blocks are left out).
+pub fn inline_scripts(html: &str) -> Vec<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut out: Vec<String> = Vec::new();
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find("<script") {
+        let (body, attrs) = parse_tag_attrs(html, html.as_bytes(), pos + rel + 7);
+        let end = lower[body..].find("</script").map(|e| body + e).unwrap_or(html.len());
+        let data = attrs.iter().any(|(k, v)| k == "type" && v.to_ascii_lowercase().contains("json"));
+        if !data && !attrs.iter().any(|(k, _)| k == "src") && !html[body..end].trim().is_empty() { out.push(html[body..end].to_string()); }
+        pos = end;
+    }
+    out
 }
 
 /// True when a robots meta tag keeps the page out of search results.

@@ -304,6 +304,13 @@ const DESKTOP_PROBE_JS: &str = r##"
   const initNavLinks = initNav ? Array.from(initNav.querySelectorAll("a[class]")) : [];
   const initLinkCls = initNavLinks.map(a => a.className);
 
+  // Walk the whole page once, so content that scripts reveal on scroll is captured in its final state
+  const steps = Math.min(40, Math.ceil(document.documentElement.scrollHeight / Math.max(1, window.innerHeight)));
+  for (let s = 0; s <= steps; s++) {
+    window.scrollTo({ top: s * window.innerHeight, behavior: "instant" });
+    await new Promise(r => requestAnimationFrame(() => setTimeout(r, 40)));
+  }
+
   // 1. Trigger any visibility-gated islands (e.g. client:visible) cleanly
   const lazyEls = Array.from(document.querySelectorAll("astro-island[client=\"visible\"], [role=\"tablist\"], [role=\"status\"], [data-armed], [data-in]"));
   for (const el of lazyEls) {

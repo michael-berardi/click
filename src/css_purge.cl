@@ -7,12 +7,63 @@
 // - Generic & provider-neutral (zero site-specific rules).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use crate::security;
 
 pub struct DomTokens {
     pub classes: HashSet<String>,
     pub ids: HashSet<String>,
     pub tags: HashSet<String>,
+    /// Names that the site's own scripts can add at runtime.
+    pub scripts: Option<Arc<ScriptRefs>>,
+    pub inline_script: String,
+}
+
+/// Classes that mark a runtime state. They are missing from static HTML by design, so a selector is never
+/// dropped because of them; the rest of the selector still has to match.
+const STATE_CLASSES: [&str; 20] = [
+    "is-visible", "in-view", "visible", "active", "open", "scrolled", "is-active", "is-open", "is-scrolled", "is-in-view",
+    "inview", "is-inview", "in-viewport", "revealed", "is-revealed", "is-shown", "animated", "is-animated", "aos-init", "aos-animate",
+];
+
+/// Text of the site's local scripts, for sites that opt into JavaScript or WebAssembly. A class or id that a
+/// script names must keep its CSS although no static page has it.
+pub struct ScriptRefs {
+    text: String,
+    binary: String,
+    known: Mutex<HashMap<String, bool>>,
+}
+
+impl ScriptRefs {
+    pub fn new(text: String, binary: String) -> ScriptRefs {
+        ScriptRefs { text, binary, known: Mutex::new(HashMap::new()) }
+    }
+
+    fn names(&self, name: &str) -> bool {
+        let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = known.get(name) { return *hit; }
+        // Strings in a .wasm data section can touch each other, so only text has word boundaries
+        let hit = contains_ident_token(&self.text, name) || self.binary.contains(name);
+        known.insert(name.to_string(), hit);
+        hit
+    }
+}
+
+impl DomTokens {
+    fn script_names(&self, name: &str) -> bool {
+        match &self.scripts {
+            Some(s) => (!self.inline_script.is_empty() && contains_ident_token(&self.inline_script, name)) || s.names(name),
+            None => false,
+        }
+    }
+
+    fn may_have_class(&self, name: &str) -> bool {
+        self.classes.contains(name) || STATE_CLASSES.contains(&name) || self.script_names(name)
+    }
+
+    fn may_have_id(&self, name: &str) -> bool {
+        self.ids.contains(name) || self.script_names(name)
+    }
 }
 
 fn is_ascii_ws(b: u8) -> bool {
@@ -146,7 +197,7 @@ pub fn extract_dom_tokens(html: &str) -> DomTokens {
         i = j;
     }
 
-    DomTokens { classes, ids, tags }
+    DomTokens { classes, ids, tags, scripts: None, inline_script: String::new() }
 }
 
 fn hex_digit(b: u8) -> Option<u32> {
@@ -207,7 +258,7 @@ fn parse_css_ident(s: &str, mut pos: usize) -> (String, usize) {
     (out, pos)
 }
 
-fn split_selectors(list: &str) -> Vec<&str> {
+pub fn split_selectors(list: &str) -> Vec<&str> {
     let bytes = list.as_bytes();
     let n = bytes.len();
     let mut out: Vec<&str> = Vec::new();
@@ -249,7 +300,7 @@ fn split_selectors(list: &str) -> Vec<&str> {
     out
 }
 
-fn strip_css_comments(s: &str) -> String {
+pub fn strip_css_comments(s: &str) -> String {
     let bytes = s.as_bytes();
     let n = bytes.len();
     let mut out: Vec<u8> = Vec::with_capacity(n);
@@ -354,7 +405,7 @@ fn selector_may_match(raw_sel: &str, dom: &DomTokens, depth: usize) -> bool {
 
         if b == b'.' {
             let (cls, next) = parse_css_ident(trimmed, i + 1);
-            if !cls.is_empty() && !dom.classes.contains(&cls) {
+            if !cls.is_empty() && !dom.may_have_class(&cls) {
                 return false;
             }
             i = next;
@@ -362,7 +413,7 @@ fn selector_may_match(raw_sel: &str, dom: &DomTokens, depth: usize) -> bool {
         }
         if b == b'#' {
             let (id, next) = parse_css_ident(trimmed, i + 1);
-            if !id.is_empty() && !dom.ids.contains(&id) {
+            if !id.is_empty() && !dom.may_have_id(&id) {
                 return false;
             }
             i = next;
@@ -374,7 +425,7 @@ fn selector_may_match(raw_sel: &str, dom: &DomTokens, depth: usize) -> bool {
     true
 }
 
-fn find_matching_brace(bytes: &[u8], open_pos: usize) -> Option<usize> {
+pub fn find_matching_brace(bytes: &[u8], open_pos: usize) -> Option<usize> {
     let n = bytes.len();
     let mut i = open_pos + 1;
     let mut depth: usize = 1;
@@ -420,15 +471,6 @@ fn extract_at_rule_name(prelude: &str) -> String {
     name
 }
 
-fn extract_keyframe_name(prelude: &str) -> String {
-    let parts: Vec<&str> = prelude.split_whitespace().collect();
-    if parts.len() >= 2 {
-        parts[1].trim_matches('"').trim_matches('\'').to_string()
-    } else {
-        String::new()
-    }
-}
-
 fn extract_font_family_raw(inner: &str) -> (String, bool) {
     let low_in = inner.to_ascii_lowercase();
     if let Some(fp) = low_in.find("font-family:") {
@@ -461,52 +503,22 @@ fn contains_ident_token(haystack: &str, ident: &str) -> bool {
     false
 }
 
-/// Page text that decides which @keyframes and @font-face rules survive.
+/// Page text that decides which @font-face rules survive.
 /// Built once per page: the text is lowercased once, and names are looked up instead of re-scanned.
 struct RefIndex {
-    raw: String,
     lower: String,
-    animation_names: HashSet<String>,
     font_families: HashMap<String, bool>,
-}
-
-fn is_plain_ident(name: &str) -> bool {
-    !name.is_empty() && name.bytes().all(is_ident_char)
 }
 
 impl RefIndex {
     fn build(items: &[CssItem], raw: String) -> RefIndex {
-        let mut wanted: HashSet<String> = HashSet::new();
         let mut families: HashSet<String> = HashSet::new();
         for it in items {
             match it {
-                CssItem::Keyframes { name, .. } => {
-                    if is_plain_ident(name.as_str()) { wanted.insert(name.clone()); }
-                }
                 CssItem::FontFace { family, has_escape, .. } => {
                     if !*has_escape && !family.is_empty() { families.insert(family.to_ascii_lowercase()); }
                 }
-                CssItem::Rule { .. } => {}
-            }
-        }
-
-        // One pass over the identifiers of the page finds every referenced animation name.
-        let mut animation_names: HashSet<String> = HashSet::new();
-        if !wanted.is_empty() {
-            let bytes = raw.as_bytes();
-            let n = bytes.len();
-            let mut i: usize = 0;
-            while i < n && animation_names.len() < wanted.len() {
-                if !is_ident_char(bytes[i]) {
-                    i += 1;
-                    continue;
-                }
-                let start = i;
-                while i < n && is_ident_char(bytes[i]) { i += 1; }
-                let tok = &raw[start..i];
-                if wanted.contains(tok) {
-                    animation_names.insert(tok.to_string());
-                }
+                CssItem::Keyframes { .. } | CssItem::Rule { .. } => {}
             }
         }
 
@@ -516,15 +528,7 @@ impl RefIndex {
             let used = lower.contains(fam.as_str());
             font_families.insert(fam, used);
         }
-        RefIndex { raw, lower, animation_names, font_families }
-    }
-
-    fn uses_animation(&self, name: &str) -> bool {
-        if is_plain_ident(name) {
-            self.animation_names.contains(name)
-        } else {
-            contains_ident_token(self.raw.as_str(), name)
-        }
+        RefIndex { lower, font_families }
     }
 
     fn uses_font(&self, family: &str) -> bool {
@@ -540,8 +544,8 @@ impl RefIndex {
 enum CssItem {
     /// Verbatim statement/rule (dedup key empty = never dedup, or non-empty for exact same-block dedup)
     Rule { key: String, first_wins: bool, text: String },
-    /// @keyframes rule kept in-place (pruned only if unreferenced in surviving CSS; last-wins dedup by exact text)
-    Keyframes { name: String, text: String },
+    /// @keyframes rule, always kept in-place (last-wins dedup by exact text)
+    Keyframes { text: String },
     /// @font-face rule kept in-place (never moved ahead of @import; pruned only if unescaped family unreferenced)
     FontFace { family: String, has_escape: bool, text: String },
 }
@@ -628,9 +632,7 @@ fn parse_and_purge_items(css: &str, dom: &DomTokens, depth: usize) -> Result<Vec
         if prelude.starts_with('@') {
             let at_name = extract_at_rule_name(prelude);
             if at_name == "keyframes" || at_name == "-webkit-keyframes" {
-                let kf_name = extract_keyframe_name(prelude);
                 items.push(CssItem::Keyframes {
-                    name: kf_name,
                     text: format!("{}{{{}}}\n", prelude, inner),
                 });
             } else if at_name == "font-face" {
@@ -701,8 +703,8 @@ fn parse_and_purge_items(css: &str, dom: &DomTokens, depth: usize) -> Result<Vec
     Ok(items)
 }
 
-/// Render items strictly in-place. When `refs` is Some, prunes unreferenced top-level
-/// @keyframes (keeping last-wins order!) and unreferenced unescaped @font-face rules in-place.
+/// Render items strictly in-place. When `refs` is Some, prunes
+/// unreferenced unescaped @font-face rules in-place. @keyframes always survive (last-wins order).
 fn render_items_in_place(items: &[CssItem], refs: Option<&RefIndex>) -> String {
     let mut last_rule_idx: HashMap<String, usize> = HashMap::new();
     let mut last_kf_idx: HashMap<String, usize> = HashMap::new();
@@ -739,15 +741,10 @@ fn render_items_in_place(items: &[CssItem], refs: Option<&RefIndex>) -> String {
                     out.push_str(text.as_str());
                 }
             }
-            CssItem::Keyframes { name, text } => {
+            CssItem::Keyframes { text } => {
                 // Keep last-wins duplicate in-place!
                 if last_kf_idx.get(text).copied() != Some(idx) {
                     continue;
-                }
-                if let Some(index) = refs {
-                    if !name.is_empty() && !index.uses_animation(name.as_str()) {
-                        continue;
-                    }
                 }
                 out.push_str(text.as_str());
             }
@@ -774,10 +771,19 @@ pub fn purge_css(css: &str, html: &str) -> String {
 
 /// Tree-shake CSS while keeping specified dynamic state class tokens (e.g. scroll-driven states).
 pub fn purge_css_with_keep(css: &str, html: &str, keep_classes: &[String]) -> String {
+    purge_css_with_scripts(css, html, keep_classes, None)
+}
+
+/// `purge_css_with_keep` for sites with local scripts: names that a script uses keep their rules.
+pub fn purge_css_with_scripts(css: &str, html: &str, keep_classes: &[String], scripts: Option<&Arc<ScriptRefs>>) -> String {
     if css.trim().is_empty() {
         return String::new();
     }
     let mut dom = extract_dom_tokens(html);
+    if let Some(refs) = scripts {
+        dom.inline_script = security::inline_scripts(html).join("\n");
+        dom.scripts = Some(Arc::clone(refs));
+    }
     for kc in keep_classes {
         let t = kc.trim().trim_start_matches('.');
         if !t.is_empty() {

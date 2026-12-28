@@ -23,6 +23,7 @@
 use std::collections::{HashMap, HashSet};
 use std::process::Command;
 use crate::port_render::{self, RenderedCapture};
+use crate::port_reveal;
 use crate::port_shader;
 use crate::security;
 
@@ -597,7 +598,7 @@ fn extract_meta_description(html: &str) -> String {
 
 /// Value of an attribute in one opening tag. Matches the whole attribute name (`lang` never matches
 /// `hreflang`) and reads double-quoted, single-quoted, and unquoted values. Missing or unterminated: "".
-fn extract_attr_value(tag: &str, attr_name: &str) -> String {
+pub fn extract_attr_value(tag: &str, attr_name: &str) -> String {
     let b = tag.as_bytes();
     let n = b.len();
     let is_ws = |c: u8| -> bool { matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0c) };
@@ -638,7 +639,7 @@ fn extract_attr_value(tag: &str, attr_name: &str) -> String {
 }
 
 /// Opening tag starting at `start`, up to the first `>` outside quotes.
-fn open_tag_at(html: &str, start: usize) -> Option<&str> {
+pub fn open_tag_at(html: &str, start: usize) -> Option<&str> {
     let b = html.as_bytes();
     let mut q: u8 = 0;
     let mut i = start;
@@ -1045,8 +1046,8 @@ pub fn rewrite_a11y_css_for_zero_js(css: &str) -> String {
 fn resolve_scripting_media_for_zero_js(css: &str) -> String {
     css.replace("(scripting:enabled)", "(max-width:0px)")
         .replace("(scripting: enabled)", "(max-width:0px)")
-        .replace("(scripting:none)", "all")
-        .replace("(scripting: none)", "all")
+        .replace("(scripting:none)", "(min-width:0px)")
+        .replace("(scripting: none)", "(min-width:0px)")
 }
 
 /// Detect whether the source site redirects trailing slashes away (`trailing_slash = "never"`).
@@ -2040,6 +2041,44 @@ pub fn set_mobile_drawer_current(drawer_html: &str, route: &str) -> String {
     out
 }
 
+/// Cut the element with this id out of `html`. Returns the rest and the element ("" when there is none).
+fn take_element_by_id(html: &str, id: &str) -> (String, String) {
+    let none = (html.to_string(), String::new());
+    if id.is_empty() || !html.contains(id) { return none; }
+    let mut pos = 0usize;
+    while let Some(rel) = html[pos..].find('<') {
+        let s = pos + rel;
+        if html[s..].starts_with("<!--") {
+            pos = html[s..].find("-->").map(|e| s + e + 3).unwrap_or(html.len());
+            continue;
+        }
+        pos = s + 1;
+        if !html.as_bytes().get(s + 1).map(|c| c.is_ascii_alphabetic()).unwrap_or(false) { continue; }
+        let Some(tag) = open_tag_at(html, s) else { return none; };
+        pos = s + tag.len();
+        if extract_attr_value(tag, "id") != id { continue; }
+        let name = tag[1..].split(|c: char| !c.is_ascii_alphanumeric() && c != '-').next().unwrap_or("").to_ascii_lowercase();
+        let low = html[pos..].to_ascii_lowercase();
+        let (open, close) = (format!("<{}", name), format!("</{}", name));
+        let mut depth = 1usize;
+        let mut i = 0usize;
+        while let Some(r) = low[i..].find('<') {
+            let at = i + r;
+            let is = |t: &str| low[at..].starts_with(t) && low.as_bytes().get(at + t.len()).map(|c| !c.is_ascii_alphanumeric() && *c != b'-').unwrap_or(false);
+            if is(&close) {
+                depth -= 1;
+                if depth == 0 {
+                    let end = low[at..].find('>').map(|g| pos + at + g + 1).unwrap_or(html.len());
+                    return (format!("{}{}", &html[..s], &html[end..]), html[s..end].to_string());
+                }
+            } else if is(&open) { depth += 1; }
+            i = at + 1;
+        }
+        return none;
+    }
+    none
+}
+
 fn inject_popover_on_drawer(drawer_html: &str, drawer_id: &str) -> String {
     // Convert root opening tag of captured mobile drawer to native `popover="auto"` and wire its close button.
     let mut out = drawer_html.to_string();
@@ -2631,13 +2670,20 @@ fn lower_interactive_widgets_ex(
                     let route_d = set_mobile_drawer_current(clean_d.as_str(), route);
                     let pop_d = inject_popover_on_drawer(route_d.as_str(), drawer_id.as_str());
                     out = format!("{}{}{}", &out[..btn_s], trigger_btn, &out[btn_e..]);
+                    let drawer_root = extract_attr_value(open_tag_at(&pop_d, 0).unwrap_or(""), "id");
+                    out = take_element_by_id(&out, &drawer_root).0;
                     out.push_str(pop_d.as_str());
                     extra_css.push_str(MOBILE_NAV_POPOVER_CSS);
                 } else {
                     // Clean fallback popover drawer when --no-render
+                    // The source's own drawer goes: its id would be a duplicate, and `popovertarget` would open it instead
+                    out = format!("{}{}{}", &out[..btn_s], trigger_btn, &out[btn_e..]);
+                    let nav = out[..btn_s].rfind("<nav").or_else(|| out[..btn_s].rfind("<header")).map(|s| out[s..btn_s].to_string()).unwrap_or_default();
+                    let (rest, own_drawer) = take_element_by_id(&out, &drawer_id);
+                    out = rest;
                     let mut links: Vec<(String, String)> = Vec::new();
-                    if let Some(nav_s) = out[..btn_s].rfind("<nav").or_else(|| out[..btn_s].rfind("<header")) {
-                        let nav_chunk = &out[nav_s..btn_s];
+                    for nav_chunk in [nav.as_str(), own_drawer.as_str()] {
+                        let mut found: Vec<(String, String)> = Vec::new();
                         let mut lp = 0;
                         while let Some(a_rel) = nav_chunk[lp..].find("<a ") {
                             let as_ = lp + a_rel;
@@ -2648,10 +2694,11 @@ fn lower_interactive_widgets_ex(
                             let href = extract_attr_value(atag, "href");
                             let raw_txt = nav_chunk[ab..ab + ae_rel].trim();
                             if href.starts_with('/') && !href.starts_with("//") && security::is_safe_url(href.as_str()) && !raw_txt.is_empty() && !raw_txt.contains('<') {
-                                links.push((href, escape_click_text(raw_txt)));
+                                found.push((href, escape_click_text(raw_txt)));
                             }
                             lp = ab + ae_rel + 4;
                         }
+                        if found.len() > links.len() { links = found; }
                     }
                     let mut list_html = String::new();
                     for (href, txt) in &links {
@@ -2665,7 +2712,6 @@ fn lower_interactive_widgets_ex(
                         "<div id=\"{}\" popover=\"auto\" class=\"click-mnav-pop click-mnav-fallback lg:hidden\" role=\"dialog\" aria-label=\"{}\"><div class=\"click-mnav-sheet\"><div class=\"click-mnav-top\"><a href=\"/\" class=\"click-mnav-home\">Home</a><button type=\"button\" popovertarget=\"{}\" popovertargetaction=\"hide\" class=\"click-mnav-x\" aria-label=\"Close\">&times;</button></div><div class=\"click-mnav-list\">{}</div></div></div>",
                         drawer_id, safe_al, drawer_id, list_html
                     );
-                    out = format!("{}{}{}", &out[..btn_s], trigger_btn, &out[btn_e..]);
                     out.push_str(pop_d.as_str());
                     extra_css.push_str(MOBILE_NAV_POPOVER_CSS);
                     extra_css.push_str(MOBILE_NAV_FALLBACK_CSS);
@@ -2883,7 +2929,7 @@ fn lower_interactive_widgets_ex(
                         extra_css.push('\n');
                     }
                 } else {
-                    extra_css.push_str(".click-stage-pic,.click-stage-video{position:absolute;inset:0;width:100%!important;height:100%!important;max-width:none!important;object-fit:cover!important;pointer-events:none;opacity:1}@media (prefers-reduced-motion:reduce){video.click-stage-video{display:none}}\n");
+                    extra_css.push_str(".click-stage-pic,.click-stage-video{position:absolute;inset:0;width:100%!important;height:100%!important;max-width:none!important;object-fit:cover!important;pointer-events:none;opacity:1;z-index:-1}@media (prefers-reduced-motion:reduce){video.click-stage-video{display:none}}\n");
                 }
                 count += 1;
             }
@@ -2899,10 +2945,8 @@ fn lower_interactive_widgets_ex(
         count += 1;
     }
 
-    // 11. Scroll reveals (`data-reveal`) -> pure CSS `animation-timeline: view()` (M3)
-    if out.contains("data-reveal") {
-        extra_css.push_str("@media (prefers-reduced-motion:no-preference){@supports (animation-timeline:view()){@keyframes click-reveal-in{from{opacity:.6;transform:translateY(12px)}to{opacity:1;transform:translateY(0)}}[data-reveal]{animation:click-reveal-in linear both;animation-timeline:view();animation-range:entry 0% entry 24%}}}\n");
-    }
+    // 11. Content hidden by its own markup until a script runs -> shown (`port_reveal::reveal_css` does the stylesheet part)
+    out = port_reveal::settle_hidden_markup(out.as_str());
 
     // 12. Mobile card fan -> set `data-open` so cards settle flat with visible labels & clickable links on mobile
     // (zero impact on desktop where `[data-open]` rules are scoped to mobile media queries), and drive smooth
@@ -3902,6 +3946,7 @@ fn port_url_pages(
         break;
     }
     let mut forms = FormGaps::default();
+    let mut reveal_cache: HashMap<String, String> = HashMap::new();
     let mut total_copy_buttons: usize = 0;
     let mut total_controlled_inputs: usize = 0;
 
@@ -4065,7 +4110,7 @@ fn port_url_pages(
             ""
         };
         let page_canvas_css = if !page_canvas_video.is_empty() { canvas_stage_css.as_str() } else { "" };
-        let (lowered_body, widget_css, wcount, css_keep) = lower_interactive_widgets_ex(
+        let (lowered_body, mut widget_css, wcount, css_keep) = lower_interactive_widgets_ex(
             clean_body.as_str(),
             page_cap_opt,
             route.as_str(),
@@ -4075,6 +4120,18 @@ fn port_url_pages(
         total_widgets += wcount;
         total_inert += note_page_gaps(route.as_str(), lowered_body.as_str(), isl, &mut gaps);
         forms.note(&route, &lowered_body, &base_origin, &opts.form_action, &mut gaps);
+        let marked = lowered_body.contains("data-reveal");
+        let reveal_key = format!("{}\n{}", marked, page_style_chunks.join(","));
+        if !reveal_cache.contains_key(&reveal_key) {
+            let mut site_css = String::new();
+            for chunk in &page_style_chunks {
+                let path = format!("{}/src/styles/{}", out_dir, chunk);
+                site_css.push_str(&std::fs::read_to_string(path.as_str()).map_err(|e| format!("read {}: {}", path, e))?);
+                site_css.push('\n');
+            }
+            reveal_cache.insert(reveal_key.clone(), port_reveal::reveal_css(&site_css, marked));
+        }
+        if let Some(reveal) = reveal_cache.get(&reveal_key) { widget_css.push_str(reveal); }
         if !widget_css.is_empty() {
             write_css_chunk(out_dir, "w", widget_css.as_str(), &mut css_chunks_written, &mut page_style_chunks)?;
         }
@@ -4604,6 +4661,7 @@ pub fn port_local_project_with_options(source_dir: &str, out_dir: &str, opts: &P
 
     let mut css_seen: HashSet<String> = HashSet::new();
     let mut css_blocks: Vec<String> = Vec::new();
+    let mut marked = false;
     let mut pages_ported: usize = 0;
     let mut scripts_stripped: usize = 0;
     let mut islands_unwrapped: usize = 0;
@@ -4688,6 +4746,7 @@ pub fn port_local_project_with_options(source_dir: &str, out_dir: &str, opts: &P
             let body_inner = extract_tag_inner(html.as_str(), "<body", "</body>");
             let (clean, sc, isl) = sanitize_body_html(body_inner.as_str());
             let (lowered, wcss, wc) = lower_interactive_widgets(clean.as_str());
+            if lowered.contains("data-reveal") { marked = true; }
             scripts_stripped += sc;
             islands_unwrapped += isl;
             zero_js_widgets += wc;
@@ -4824,7 +4883,12 @@ pub fn port_local_project_with_options(source_dir: &str, out_dir: &str, opts: &P
         }
     }
 
-    let css_combined = css_blocks.join("\n");
+    let mut css_combined = css_blocks.join("\n");
+    let reveal = port_reveal::reveal_css(&css_combined, marked);
+    if !reveal.is_empty() {
+        css_combined.push('\n');
+        css_combined.push_str(&reveal);
+    }
     let css_bytes = css_combined.len();
     if !css_combined.is_empty() {
         std::fs::write(&format!("{}/src/styles/ported.css", out_dir), css_combined.as_str())

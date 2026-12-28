@@ -113,8 +113,8 @@ fn content_type_for(path: &str) -> &'static str {
 }
 
 fn cache_control_for(url: &str) -> &'static str {
-    if url.starts_with("/_click/") || url.starts_with("/_astro/") {
-        "public, max-age=31536000, immutable"
+    if let Some(policy) = security::framework_cache_control(url) {
+        policy
     } else if matches!(url.rsplit('.').next().unwrap_or(""), "webp" | "avif" | "woff2" | "png" | "jpg" | "svg") {
         "public, max-age=86400"
     } else {

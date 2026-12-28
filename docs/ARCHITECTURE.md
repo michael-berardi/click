@@ -9,6 +9,22 @@
 5. **Parallel multi-codec precompression** (`src/compress.cl`): Generates `.br` (Brotli-11), `.zst` (Zstd-19), and `.gz` (Gzip-9) sidecars cached by content SHA-256 in `.click-cache/`.
 6. **Atomic audit & publish** (`src/security.cl`, `src/builder.cl`): Tokenizes and audits every compiled HTML page and public `.html`/`.svg` asset. Builds into a staging directory and swaps into `dist/` only after all security and WCAG checks pass. Emits `sitemap.xml`, `robots.txt`, and Cloudflare Pages/Workers `_headers`.
 
+### Release guards (`src/guards.cl`)
+
+Every build and check inspects the staged output and Worker source. Findings are warnings; `--strict` turns them into failures.
+
+| Rule | Reported when |
+| :--- | :--- |
+| `wasm-csp` | The output has `.wasm` files or `security.wasm_scripts` is set, and the effective CSP lacks `'wasm-unsafe-eval'` |
+| `duplicate-id` | One page uses an `id` more than once, outside `<template>` and SVG `<defs>` |
+| `turnstile-ready` | A script calls `turnstile.ready(`, which fails when `api.js` loads with `async` or `defer` |
+| `worker-redirect-error` | `src/worker.*`, `src/worker/`, `src/edge/`, `worker/`, `functions/`, or `_worker.js` sets `redirect: "error"` |
+| `forbid-ga` | `security.forbid_ga = true` and the output mentions Google Analytics or Tag Manager |
+
+### Cache policy
+
+Files under `/_click/` are immutable for a year only when the name ends in a content hash (`style.3f2a9c1d04be.css`: eight or more hex digits with a letter and a number). Other `/_click/` files get `public, max-age=300, stale-while-revalidate=86400`. Rules in `public/_headers` override both.
+
 ## Pre-Baked Wire Server (`click serve`)
 
 At startup, `src/server.cl` reads `dist/` into an immutable `Arc<RouteTable>` backed by Clack's OS-entropy SipHash-2-4 `HashMap`. For each route and encoding (`br`, `zstd`, `gzip`, `identity`), the complete HTTP/1.1 response (status line, content headers, `Vary`, content-hash weak ETag, strict security headers, and compressed payload) is concatenated into a single contiguous `Vec<u8>`. Each `GET` request executes with lock-free lookup and a single `write_all()` syscall over `TCP_NODELAY` keep-alive connections, bounded by a total header deadline, per-IP connection cap, and strict request framing checks.

@@ -811,7 +811,7 @@ pub fn build_scroll_shader_stage(
 
     // 3. Base stage container + Layer 1 (exact 5-stop vertical gradient + accent-derived top sheen)
     css.push_str(
-        ".click-sh{position:absolute;inset:0;overflow:hidden;pointer-events:none;contain:strict;isolation:isolate}\n\
+        ".click-sh{position:absolute;inset:0;z-index:-1;overflow:hidden;pointer-events:none;contain:strict;isolation:isolate}\n\
          .click-sh-depth{position:absolute;inset:0;background:linear-gradient(180deg,var(--cs-0) 0%,var(--cs-1) 25%,var(--cs-2) 50%,var(--cs-3) 75%,var(--cs-4) 100%)}\n\
          .click-sh-surface{position:absolute;inset:0;background:radial-gradient(ellipse 96% 48% at 50% -6%,color-mix(in srgb,var(--cs-ac) 42%,transparent) 0%,transparent 72%);opacity:calc(var(--cs-sf) * 0.045);mix-blend-mode:screen}\n\
          @supports (animation-timeline:scroll()){\n\

@@ -114,7 +114,7 @@ fn check_rel_ancestors_no_symlink(base: &str, rel: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn collect_files_no_symlinks(dir: &str, required: bool, out: &mut Vec<String>) -> Result<(), String> {
+pub fn collect_files_no_symlinks(dir: &str, required: bool, out: &mut Vec<String>) -> Result<(), String> {
     check_no_symlink_path(dir)?;
     let entries = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
@@ -588,6 +588,7 @@ fn compile_single_page(
     global_css: &str,
     style_map: &HashMap<String, String>,
     written_css_chunks: &Mutex<HashSet<String>>,
+    script_refs: Option<&Arc<css_purge::ScriptRefs>>,
     emit_sidecars: bool,
     use_br: bool,
     use_zst: bool,
@@ -727,7 +728,7 @@ fn compile_single_page(
     }
     let combined_css_raw = ctx.collected_styles.join("\n");
     let combined_css_purged = if cfg.purge_css {
-        css_purge::purge_css_with_keep(combined_css_raw.as_str(), final_html.as_str(), &keep_classes)
+        css_purge::purge_css_with_scripts(combined_css_raw.as_str(), final_html.as_str(), &keep_classes, script_refs)
     } else {
         combined_css_raw
     };
@@ -860,6 +861,23 @@ fn compile_single_page(
         },
         findings,
     })
+}
+
+/// Local script text for the CSS purge, or None when the site runs no scripts of its own.
+fn load_script_refs(staging_dir: &str, cfg: &SiteConfig) -> Result<Option<Arc<css_purge::ScriptRefs>>, String> {
+    if !cfg.purge_css || !(cfg.wasm || cfg.allow_unsafe_scripts) { return Ok(None); }
+    let mut files: Vec<String> = Vec::new();
+    collect_files_no_symlinks(staging_dir, true, &mut files)?;
+    let mut text = String::new();
+    let mut binary = String::new();
+    for f in &files {
+        let low = f.to_ascii_lowercase();
+        let target = if low.ends_with(".js") || low.ends_with(".mjs") { &mut text } else if low.ends_with(".wasm") { &mut binary } else { continue; };
+        let bytes = std::fs::read(f.as_str()).map_err(|e| format!("read {}: {}", f, e))?;
+        target.push_str(&String::from_utf8_lossy(&bytes));
+        target.push('\n');
+    }
+    Ok(Some(Arc::new(css_purge::ScriptRefs::new(text, binary))))
 }
 
 fn rename_with_retry(src: &str, dst: &str) -> Result<(), String> {
@@ -1027,6 +1045,12 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
         }
     }
 
+    // Classes that local scripts add at runtime must survive the CSS purge
+    let script_refs = match load_script_refs(staging_dir.as_str(), &cfg) {
+        Ok(v) => v,
+        Err(e) => { let _ = std::fs::remove_dir_all(staging_dir.as_str()); return Err(e); }
+    };
+
     // Require readable pages directory (never silently replace a site with an empty build, P0.5)
     let mut page_files: Vec<String> = Vec::new();
     if let Err(e) = collect_files_no_symlinks(pages_dir.as_str(), true, &mut page_files) {
@@ -1066,7 +1090,7 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
             results.push(compile_single_page(
                 project_dir, src_dir.as_str(), staging_dir.as_str(), cache_dir.as_str(),
                 &cfg, pf.as_str(), route.as_str(), components.as_ref(), layouts.as_ref(),
-                shared_css.as_str(), shared_style_map.as_ref(), written_css_chunks.as_ref(),
+                shared_css.as_str(), shared_style_map.as_ref(), written_css_chunks.as_ref(), script_refs.as_ref(),
                 emit_sidecars, use_br, use_zst, use_gz, fast_compress,
             ));
         }
@@ -1089,6 +1113,7 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
             let css_arc = Arc::clone(&shared_css);
             let smap_arc = Arc::clone(&shared_style_map);
             let wcss_arc = Arc::clone(&written_css_chunks);
+            let refs_arc = script_refs.clone();
             handles.push(thread::spawn(move || {
                 let mut local_res: Vec<Result<PageBuildResult, String>> = Vec::with_capacity(bucket.len());
                 for (pf, route) in bucket {
@@ -1096,7 +1121,7 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
                         p_dir.as_str(), s_dir.as_str(), st_dir.as_str(), c_dir.as_str(),
                         cfg_arc.as_ref(), pf.as_str(), route.as_str(),
                         comp_arc.as_ref(), lay_arc.as_ref(), css_arc.as_str(),
-                        smap_arc.as_ref(), wcss_arc.as_ref(),
+                        smap_arc.as_ref(), wcss_arc.as_ref(), refs_arc.as_ref(),
                         emit_sidecars, use_br, use_zst, use_gz, fast_compress,
                     ));
                 }
@@ -1230,16 +1255,18 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
     }
 
     if cfg.generate_cf_headers && deploy_target != "aws" {
-        let mut cf_headers = security::build_cloudflare_headers(&cfg);
-        if let Some(user_h) = custom_headers {
-            if !user_h.trim().is_empty() {
-                let (merged, mut header_findings) = security::merge_cloudflare_headers(&cfg, user_h.as_str());
-                cf_headers = merged;
-                all_findings.append(&mut header_findings);
-            }
-        }
+        let mut click_files: Vec<String> = Vec::new();
+        collect_files_no_symlinks(format!("{}/_click", staging_dir).as_str(), false, &mut click_files)?;
+        let assets: Vec<String> = click_files.iter().filter_map(|f| f.strip_prefix(staging_dir.as_str())).map(|f| f.to_string()).collect();
+        let (cf_headers, mut header_findings) = security::cloudflare_headers_file(&cfg, &assets, custom_headers.as_deref());
+        all_findings.append(&mut header_findings);
         let h_path = format!("{}/_headers", staging_dir);
         std::fs::write(h_path.as_str(), cf_headers.as_bytes()).map_err(|e| format!("write _headers: {}", e))?;
+    }
+
+    match crate::guards::run(project_dir, staging_dir.as_str(), &cfg) {
+        Ok(mut found) => all_findings.append(&mut found),
+        Err(e) => { let _ = std::fs::remove_dir_all(staging_dir.as_str()); return Err(e); }
     }
 
     // Emit AWS S3 + CloudFront deployment manifest when targeting AWS (M3, E10)
@@ -1253,12 +1280,7 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
             if rel.ends_with(".br") || rel.ends_with(".zst") || rel.ends_with(".gz") {
                 continue;
             }
-            let immutable = rel.starts_with("_click/") || rel.starts_with("_astro/");
-            let cache_ctrl = if immutable {
-                "public, max-age=31536000, immutable"
-            } else {
-                "public, max-age=0, must-revalidate"
-            };
+            let cache_ctrl = security::framework_cache_control(&format!("/{}", rel)).unwrap_or("public, max-age=0, must-revalidate");
             objects.push(serde_json::json!({
                 "key": rel,
                 "content_type": mime_for_aws(rel),

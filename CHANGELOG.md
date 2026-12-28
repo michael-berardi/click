@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.7.0 (2026-12-28)
+
+### Animations survive the CSS purge and the port
+- **CSS purge (`src/css_purge.cl`)**: `@keyframes` are never removed, used or not. Selectors are no longer dropped because of runtime state classes such as `.is-visible`, `.in-view`, `.visible`, `.active`, `.open`, and `.scrolled`. On sites that opt into scripts, classes and ids named in local `.js`, `.mjs`, `.wasm`, and inline scripts keep their rules. `@starting-style` inside `<style scoped>` is now scoped.
+- **Scroll reveals (`src/port_reveal.cl`)**: Ported content that waited for a script (`opacity: 0` until `.is-visible`, `[data-visible]`, `:not(.in-view)`, AOS, inline start states, Tailwind `opacity-0 translate-y-4`) is shown without JavaScript, with a scroll-driven entrance where the browser supports it. Closed menus, dialogs, tooltips, and slides stay hidden.
+- **Hero stacking**: The entrance skips elements with layered children, so hero text stays above its gradient. Captured canvas stages sit behind their siblings.
+- **Porter fixes**: Rendered capture scrolls the whole page first. `(scripting: none)` stays valid inside longer media queries. A ported mobile menu replaces the source drawer instead of duplicating its id, which had stopped the menu button from opening it.
+
+### Cache headers
+- **Only content-hashed `/_click/*` files are immutable**: `/_click/app.mjs` and `/_click/engine.wasm` now get `public, max-age=300, stale-while-revalidate=86400` in Cloudflare `_headers`, the AWS manifest, and `click serve`. They were cached for a year before, so updates did not reach returning visitors. Your own `public/_headers` rules still win, and the file stays within Cloudflare's 100-rule limit.
+
+### `click check --strict`
+- `click check` accepts `--strict` (exit 1 on warnings) and `--target`. New warnings, which also fail `click build --strict`:
+  - `wasm-csp`: WebAssembly in the output, but the effective CSP has no `'wasm-unsafe-eval'`.
+  - `duplicate-id`: an `id` used twice in one page (`<template>` and SVG `<defs>` are ignored).
+  - `turnstile-ready`: `turnstile.ready(`, which fails when the Turnstile script loads async.
+  - `worker-redirect-error`: `redirect: "error"` in Worker code, which throws in Cloudflare `workerd`.
+  - `forbid-ga`: Google Analytics or Tag Manager in the output, with `security.forbid_ga = true` (off by default).
+
 ## 0.6.0 (2026-12-28)
 
 ### Fleet Migration & Production Hardening

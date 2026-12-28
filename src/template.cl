@@ -319,7 +319,7 @@ fn strip_css_comments(css: &str) -> String {
     out
 }
 
-/// Scope CSS selectors (including inside @media, @supports, @layer, @container) to `[data-ck-<id>]`.
+/// Scope CSS selectors (including inside @media, @supports, @layer, @container, @starting-style) to `[data-ck-<id>]`.
 fn scope_css(css_raw: &str, scope_attr: &str) -> String {
     let cleaned = strip_css_comments(css_raw);
     let css = cleaned.as_str();
@@ -382,7 +382,7 @@ fn scope_css(css_raw: &str, scope_attr: &str) -> String {
             }
             let body = &css[body_start..j];
             let p_low = prelude.to_ascii_lowercase();
-            if p_low.starts_with("@media") || p_low.starts_with("@supports") || p_low.starts_with("@layer") || p_low.starts_with("@container") {
+            if p_low.starts_with("@media") || p_low.starts_with("@supports") || p_low.starts_with("@layer") || p_low.starts_with("@container") || p_low.starts_with("@starting-style") {
                 out.push_str(prelude);
                 out.push('{');
                 out.push_str(scope_css(body, scope_attr).as_str());
