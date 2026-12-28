@@ -1,76 +1,62 @@
 # Click
 
-Click is a zero-JavaScript web framework in [Clack](https://github.com/michael-berardi/clack) that builds 19× faster than Astro, serves at 54,666 req/sec using 46× less RAM, and ports Astro or Next.js sites in one command.
+Click is a zero-JavaScript web framework. On an Apple M5 Max, Click rebuilt five pages in **30 ms**. Stock Astro v7.5.3 took **566 ms** for the same pages.
 
-Click delivers Astro's authoring ergonomics — single-file pages, Markdown, layouts, named slots, frontmatter, JSON data, scoped CSS, and file-based routing — without Node.js, npm, V8, or a single byte of client-side JavaScript. Every build runs cascade-preserving CSS tree-shaking, deterministic precompression (with a built-in pure-Clack Gzip encoder for zero-dependency Windows and minimal Linux builds), and scriptless CSP enforcement before serving from a pre-baked wire buffer in a single write syscall.
+What still works with JavaScript off? On a production agency site we ported from Astro, visitors could switch tabs, open the mobile menu and change accessibility settings. Mobile Lighthouse measured **0 B of JavaScript** and **2.3 s** to paint the largest element, down from 496.5 KiB and 7.9 s.
 
-## Benchmarks against stock Astro
+[Try it on a copy of your site](#quick-start). Click writes the port to a new directory. Keep your current build and deployment in place while you compare them.
 
-Measured on an Apple M5 Max (18 CPU cores, macOS) comparing current stock Astro v7.5.3 (default config) against stock Click v0.5.0 on identical 5-page markup with alternating runs (5 cold builds, 5 warm builds, 5,000 keep-alive requests at 16 concurrency, 1,000 single-client requests). Full methodology and cross-platform numbers in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and [bench/astro-vs-click.sh](bench/astro-vs-click.sh).
+## Click v0.5.0 vs stock Astro v7.5.3
 
-| Metric | Stock Astro v7.5.3 | Click v0.5.0 | Advantage |
+Both frameworks built the same five pages with the same layout, stylesheet and card grid. We alternated five cold builds and five warm builds on one 18-core Apple M5 Max running macOS. For serving, we compared `click serve` with `astro preview` over local HTTP/1.1 keep-alive: 5,000 requests with 16 clients and 1,000 with one.
+
+| Metric | Click v0.5.0 | Stock Astro v7.5.3 | Difference |
 | --- | ---: | ---: | ---: |
-| Cold build (median of 5) | 562 ms | 64 ms | **8.8× faster** |
-| Warm rebuild (median of 5) | 566 ms | 30 ms | **18.9× faster** |
-| Throughput (16 concurrent) | 7,844 req/sec | 54,666 req/sec | **7.0× higher** |
-| p99 latency (16 concurrent) | 4.76 ms | 0.70 ms | **6.9× lower** |
-| p50 latency (single client) | 325 µs | 51 µs | **6.4× lower** |
-| p99 latency (single client) | 896 µs | 151 µs | **5.9× lower** |
-| Server memory (RSS) | 243.4 MiB | 5.3 MiB | **45.5× less RAM** |
-| Install footprint | 176 MiB | 1.43 MiB | **123× smaller** |
-| Client JavaScript shipped | Optional islands | **0 B (enforced)** | **Zero JS** |
-| Default security headers | 0 headers | **8 strict headers + scriptless CSP** | **Hardened by default** |
+| Warm rebuild (median) | **30 ms** | 566 ms | 18.9× faster |
+| Cold build (median) | **64 ms** | 562 ms | 8.8× faster |
+| Throughput (16 clients) | **54,666 req/sec** | 7,844 req/sec | 7.0× higher |
+| p99 latency (16 clients) | **0.70 ms** | 4.76 ms | 6.9× lower |
+| Server memory (RSS) | **5.3 MiB** | 243.4 MiB | 45.5× less RAM |
+| Install footprint | **1.43 MiB** | 176 MiB | 123× smaller |
+| Throughput (1 client) | **17,617 req/sec** | 2,859 req/sec | 6.2× higher |
+| p50 latency (1 client) | **51 µs** | 325 µs | 6.4× lower |
+| p99 latency (1 client) | **151 µs** | 896 µs | 5.9× lower |
 
-### Full-fidelity production port (Google Lighthouse)
-
-Porting a live 13-page production Astro agency site with `click port` — preserving identical layout, fonts, imagery, glass styling, interactive tabs, marquee, mobile drawer, and WCAG accessibility dialog while eliminating all 38–45 client scripts:
-
-| Lighthouse Audit (Mobile / Desktop) | Live Astro Site | Click Port | Delta |
-| --- | ---: | ---: | ---: |
-| Mobile Performance / A11y / BP / SEO | 42 / 100 / 100 / 100 | **99 / 100 / 100 / 100** | **+57 Performance** |
-| Mobile Largest Contentful Paint (LCP) | 7.9 s | **2.3 s** | **3.4× faster** |
-| Mobile Total Blocking Time (TBT) | 5,840 ms | **0 ms** | **Eliminated** |
-| Mobile Speed Index (SI) | 5.0 s | **0.9 s** | **5.6× faster** |
-| Mobile JavaScript transferred | 496.5 KiB (38 scripts) | **0 B (0 scripts)** | **Eliminated** |
-| Mobile Total page weight | 857.7 KiB | **428.5 KiB** | **2.0× lighter** |
-| Desktop Performance / A11y / BP / SEO | 85 / 100 / 100 / 100 | **100 / 100 / 100 / 100** | **+15 Performance** |
-| Desktop LCP / TBT / Speed Index | 1.0 s / 240 ms / 2.3 s | **0.5 s / 0 ms / 0.3 s** | **2.0×–7.7× faster** |
-| Desktop JavaScript transferred | 538.4 KiB (45 scripts) | **0 B (0 scripts)** | **Eliminated** |
-
-## Cross-platform by default (macOS, Linux, Windows, and all browsers)
-
-- **Native binaries on every developer OS**: Ships verified native executables for macOS (arm64, x86_64), Linux (arm64, x86_64), and Windows (x86_64). Built-in pure-Clack RFC 1952 Gzip compression runs with zero external tools on stock Windows (22 ms builds) and minimal Linux containers (5 ms arm64 builds).
-- **Universal browser and WCAG 2.1 AA resilience**: Progressive CSS fallbacks prevent stuck popovers on older Safari, Firefox, and Chrome; feature-query guards protect older browsers from hidden panels; Safari backdrop-filter prefixes, HTTP Range 206 media streaming for iOS Safari, Windows High Contrast outlines, and 44px touch targets ship by default.
-- **Cloud-efficient deploy targets**: `--target cloudflare` skips redundant sidecars (4× fewer files under Cloudflare Pages' 20,000-file cap) and emits immutable Cache-Control overrides; `--target aws` emits an S3 and CloudFront deploy manifest; `click serve` streams assets over 2 MiB from disk, exposes `/healthz`, and handles reverse proxies cleanly with 503 Retry-After backpressure.
-
-## Port Astro or Next.js sites in one command
-
-`click port` migrates Astro and Next.js (App Router and Pages Router) projects to zero-JS Click sites without sacrificing visual fidelity:
+RSS measures the serving process after requests. Install size compares the stripped Click binary with Astro’s `node_modules` directory. Ratios use unrounded measurements. [Inspect the raw runs](docs/BENCHMARKS.md) or run [the benchmark](bench/astro-vs-click.sh) from this repository:
 
 ```sh
-# Port from a live or local SSR URL (full visual & asset parity)
-click port https://your-site.example ./my-click-site --sitemap
-
-# Port a local Astro or Next.js repository (auto-detects dist/, out/, or source)
-click port ./my-astro-or-next-site ./my-click-site
-click build --strict --target cloudflare ./my-click-site
-click serve ./my-click-site --port 4321
+bash bench/astro-vs-click.sh
 ```
 
-During porting and compilation, Click:
-- Strips executable client scripts, Astro island wrappers, hydration markers, inline event handlers, and unsafe URLs while validating and preserving JSON-LD structured data, per-page language and RTL direction, OpenGraph and hreflang metadata, and print stylesheets.
-- Localizes referenced fonts, images, video, audio, and relative CSS asset URLs under strict SSRF, same-origin redirect, and symlink-rejection guards.
-- Lowers detected tablists, marquees, mobile navigation menus, and accessibility dialogs to pure CSS and HTML zero-JS widgets.
-- Adapts decorative WebGL and 2D canvas backdrops (`--capture-canvas`) into zero-JS GPU-composited scroll-driven shaders or tail-to-head crossfaded forward loops with content-hashed assets and static reduced-motion fallbacks.
-- Runs cascade-preserving per-page CSS tree-shaking (Tailwind v3 and v4 escaped selectors, cascade layers, media queries, keyframes, and font faces) and preloads the primary WOFF2 font with high fetch priority.
+## What changed in the browser
 
-## Security by construction
+This separate Lighthouse audit compares the live agency site with its Click port. Astro also supports pages with no JavaScript. The scripts below came from this particular site.
 
-Shipping zero JavaScript by default lets Click enforce browser defenses that hydrating frameworks like Next.js and Astro cannot enable without breaking pages (full matrix in [SECURITY.md](SECURITY.md)):
+| Lighthouse | Click port | Live Astro site |
+| --- | ---: | ---: |
+| Mobile Largest Contentful Paint | **2.3 s** | 7.9 s |
+| Mobile Total Blocking Time | **0 ms** | 5,840 ms |
+| Mobile Speed Index | **0.9 s** | 5.0 s |
+| Mobile JavaScript | **0 B** | 496.5 KiB (38 scripts) |
+| Mobile page weight | **428.5 KiB** | 857.7 KiB |
+| Mobile performance | **99/100** | 42/100 |
+| Desktop Largest Contentful Paint | **0.5 s** | 1.0 s |
+| Desktop JavaScript | **0 B** | 538.4 KiB (45 scripts) |
+| Desktop performance | **100/100** | 85/100 |
 
-- **Scriptless CSP on every response**: HTML, SVG, XML, and static assets ship with default-src set to none and zero script-src allowance, structurally blocking browser script execution. Opt-in Cloudflare Turnstile support allows only the Turnstile challenge origin with zero unsafe-inline or unsafe-eval scripts.
-- **Compile-time XSS elimination**: Every template expression is context-escaped and sealed against second-pass and reserved-marker injection. Dangerous base, object, embed, srcdoc, SVG/SMIL script vectors, XHTML DTD handlers, meta set-cookie directives, Trojan-Source bidi characters, and executable URL schemes fail the build before publishing.
-- **Hardened RFC 9112 native HTTP/1.1 server**: Built in memory-safe Clack with no unsafe code, OS-entropy SipHash-2-4 hash maps, byte-level request smuggling rejection (400/431), Windows and POSIX path-traversal and reserved-device rejection, RAII connection limits, and fail-closed CSRF verification.
+Both sites scored 100 in accessibility, best practices and SEO on mobile and desktop.
+
+## Which sites fit
+
+Click compiles marketing sites, docs and portfolios to static HTML and CSS. Write single-file pages or Markdown with layouts, named slots, frontmatter, JSON data and scoped CSS. File paths define routes. The compiler removes unused CSS per page and precompresses the output. One native binary builds and serves the site without Node.js or npm.
+
+For existing Astro or Next.js projects, `click port` copies assets, keeps metadata and converts recognized tabs, menus and dialogs to HTML and CSS. For decorative canvases, `--capture-canvas` turns rendered frames into scroll effects or loops with a reduced-motion fallback. Keep live WebGL, client-side application state and per-request rendering in your existing framework.
+
+## Security defaults
+
+Next.js hydration and Astro islands need permission to execute scripts. Click rejects executable scripts and inline event handlers at build time. Its default Content Security Policy sets `default-src 'none'` without a script allowance. Opting into Turnstile allows the Cloudflare challenge origin without enabling inline scripts or eval.
+
+Click escapes template values by context and validates JSON-LD. The native HTTP/1.1 server accepts GET and HEAD, rejects ambiguous request framing under RFC 9112 and caps headers at 8 KiB. [Compare the controls with Next.js and Astro](SECURITY.md).
 
 ## Install
 
@@ -99,30 +85,33 @@ install -m 0755 .clack-out/click "$HOME/.local/bin/click"
 
 ## Quick start
 
-```sh
-click new my-site
-click dev my-site
-```
-
-Build for Cloudflare Pages/Workers, AWS S3 + CloudFront, or native wire serving:
+From the parent directory of an Astro or Next.js project named **my-site**, create a separate preview:
 
 ```sh
-click build --strict --target cloudflare my-site
-click build --strict --target aws my-site
-click serve my-site --port 4321
-click bench http://127.0.0.1:4321/ -n 5000 -c 16
+click port ./my-site ./click-preview
+click build --strict click-preview
+click check click-preview
+click serve click-preview --port 4321
 ```
 
-Component syntax, Markdown pages, named slots, scoped CSS, built-in zero-JS primitives, and porting details live in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Open <http://127.0.0.1:4321/>. Disable JavaScript, reload and test the menu and keyboard navigation against the original. Check the audit for zero bytes of JavaScript. To discard the preview, stop the server with Ctrl+C and delete only the new **click-preview** directory.
+
+Starting from a URL? Replace the first command with `click port https://your-site.example ./click-preview --sitemap`. For a new site, use `click new click-preview` instead. Run `click dev click-preview` for live rebuilds. [See the page syntax and porting guide](docs/ARCHITECTURE.md).
+
+## Build and deploy
+
+The five native binaries cover macOS and Linux on arm64 and x86_64, plus Windows on x86_64. The built-in pure-Clack Gzip encoder needs no external tools. A strict three-page build took 5 ms on Linux arm64 and 22 ms on Windows x86_64.
+
+- **Cloudflare Pages:** `click build --strict --target cloudflare click-preview` writes cache headers and skips redundant compressed files.
+- **AWS:** `click build --strict --target aws click-preview` emits a deployment manifest for S3 and CloudFront.
+- **Self-hosted:** The quick start serves precompressed responses from memory, streams files over 2 MiB from disk and exposes a health check at `/healthz`.
 
 ## Privacy
 
-Click runs locally with zero telemetry, zero analytics, and zero outbound network requests during build, check, serve, dev, or bench.
-`click port` makes outbound HTTP requests only to the URL you explicitly supply (and embedded third-party assets when `--render` is active; pass `--no-render` for strict origin-only fetching), refusing cross-origin redirects and private or cloud metadata targets.
-When run interactively in a TTY outside CI, Click checks GitHub Releases at most once per day with no cookies, identifiers, or host data.
-Disable update checks permanently with `CLICK_NO_UPDATE_CHECK=1`, `DO_NOT_TRACK=1`, or `click update --disable`.
-Local build caches stay inside the project directory with bounded pruning, and update state is stored with 0600 permissions on POSIX in your OS user cache folder.
-Full details are in [PRIVACY.md](PRIVACY.md).
+Click collects no telemetry. Builds, checks and serving run locally. The benchmark sends requests to the URL you specify.
+Porting fetches the supplied site. Rendering can load third-party assets. Use `--no-render` to fetch only from the supplied origin.
+Interactive sessions outside CI check GitHub Releases at most once a day without cookies, identifiers or host data.
+Set `CLICK_NO_UPDATE_CHECK=1` or `DO_NOT_TRACK=1` to turn off update checks. See [PRIVACY.md](PRIVACY.md) for storage and network details.
 
 ## License
 
