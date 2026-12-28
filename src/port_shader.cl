@@ -641,14 +641,15 @@ fn build_spatial_residual_rgba(rgb: &[u8], w: usize, h: usize, m: &FrameMetrics)
             let mag = dr.max(dg).max(db);
 
             // Preserve floor zone (bottom 22%) and localized blooms cleanly while zeroing flat areas
-            let floor_boost = if yn >= 0.78 { 1.15 } else { 1.0 };
-            let thresh = if yn >= 0.78 { 1.1 } else { 1.8 };
-            let edge_x = if yn >= 0.78 {
-                clamp_f64(((xn.min(1.0 - xn)) - 0.01) / 0.04, 0.0, 1.0)
+            let is_floor = yn >= 0.76;
+            let thresh = if is_floor { 0.7 } else { 1.3 };
+            let denom = if is_floor { 3.8 } else { 5.8 };
+            let edge_x = if is_floor {
+                clamp_f64(((xn.min(1.0 - xn)) - 0.005) / 0.03, 0.0, 1.0)
             } else {
-                clamp_f64(((xn.min(1.0 - xn)) - 0.04) / 0.08, 0.0, 1.0)
+                clamp_f64(((xn.min(1.0 - xn)) - 0.03) / 0.07, 0.0, 1.0)
             };
-            let alpha = clamp_f64(((mag - thresh) / 7.5) * floor_boost, 0.0, 0.92) * edge_x * edge_top;
+            let alpha = clamp_f64((mag - thresh) / denom, 0.0, 0.98) * edge_x * edge_top;
             let q = (y * w + x) * 4;
             rgba[q] = smooth[p];
             rgba[q + 1] = smooth[p + 1];
@@ -712,6 +713,12 @@ pub fn detect_organic_caustics(metrics: &[FrameMetrics], temporal_delta: f64) ->
     max_hard < 0.008 && avg_luma < 110.0 && (max_hf >= 0.40 && max_hf <= 7.5) && (temporal_delta >= 0.05 || max_hf >= 0.55)
 }
 
+/// Verify that measured color change across scroll depths is genuinely scroll-driven
+/// (returns close to initial state when scrolled back to y=0), never pure time-based motion.
+pub fn is_true_scroll_reactive(scroll_delta: f64, return_delta: f64) -> bool {
+    scroll_delta >= 2.2 && return_delta < scroll_delta * 0.55 && scroll_delta > return_delta * 1.8 + 1.2
+}
+
 /// Pure, browser-free generator that compiles probed `ShaderBand` measurements into
 /// zero-JS, GPU-composited (`translate3d`) HTML + CSS (`@property` + `animation-timeline: scroll(root)`).
 /// Every color, tint, caustic scale, and optional ambient layer is derived strictly from the captured bands.
@@ -739,10 +746,9 @@ pub fn build_scroll_shader_stage(
     let b0 = &bands[0];
     let max_ca = bands.iter().map(|b| b.caustic_energy).fold(0.01f64, |a, b| a.max(b));
     // Calibrated restrained caustic opacity so broad ribbons match WebGL fine-detail std closely
-    let norm_ca = |e: f64, pct: usize| -> f64 {
-        let rel = clamp_f64(e / max_ca, 0.25, 1.0);
-        let base = if pct == 0 { 0.036 } else if pct >= 90 { 0.040 } else { 0.072 };
-        clamp_f64(base * (0.60 + 0.40 * rel), 0.025, 0.085)
+    let norm_ca = |e: f64, _pct: usize| -> f64 {
+        let rel = clamp_f64(e / max_ca, 0.28, 1.0);
+        clamp_f64(0.052 + 0.058 * rel, 0.048, 0.115)
     };
 
     // Derive additive caustic luminance compensation dynamically from the band's OWN accent ratios (zero hardcoded hues!)
@@ -826,9 +832,9 @@ pub fn build_scroll_shader_stage(
         css.push_str(
             ".click-sh-caustics{position:absolute;inset:0;overflow:hidden;mix-blend-mode:screen;opacity:var(--cs-ca);-webkit-mask-image:linear-gradient(180deg,rgba(0,0,0,0.16) 0%,rgba(0,0,0,0.68) 28%,#000 60%,rgba(0,0,0,0.45) 100%);mask-image:linear-gradient(180deg,rgba(0,0,0,0.16) 0%,rgba(0,0,0,0.68) 28%,#000 60%,rgba(0,0,0,0.45) 100%)}\n\
              .click-sh-caustic-tint{position:absolute;inset:0;background:var(--cs-ac);mix-blend-mode:multiply;opacity:0.88}\n\
-             .click-sh-caustic{position:absolute;top:-50%;left:-50%;width:220%;height:220%;background-repeat:repeat;mix-blend-mode:screen;will-change:transform}\n\
-             .click-sh-caustic--a{background-image:url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='1024' height='1024'%3E%3Cfilter id='f' x='0' y='0' width='100%25' height='100%25'%3E%3CfeTurbulence type='turbulence' baseFrequency='0.0028' numOctaves='2' seed='7' stitchTiles='stitch'/%3E%3CfeColorMatrix values='-2.1 0 0 0 .82 -2.1 0 0 0 .82 -2.1 0 0 0 .82 0 0 0 0 1'/%3E%3CfeComponentTransfer%3E%3CfeFuncR type='gamma' exponent='2.2'/%3E%3CfeFuncG type='gamma' exponent='2.2'/%3E%3CfeFuncB type='gamma' exponent='2.2'/%3E%3C/feComponentTransfer%3E%3CfeGaussianBlur stdDeviation='5'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23f)'/%3E%3C/svg%3E\");background-size:1024px 1024px;animation:click-sh-ca-a 115s linear infinite}\n\
-             .click-sh-caustic--b{background-image:url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='896' height='896'%3E%3Cfilter id='f' x='0' y='0' width='100%25' height='100%25'%3E%3CfeTurbulence type='turbulence' baseFrequency='0.0036' numOctaves='2' seed='19' stitchTiles='stitch'/%3E%3CfeColorMatrix values='-2.1 0 0 0 .82 -2.1 0 0 0 .82 -2.1 0 0 0 .82 0 0 0 0 1'/%3E%3CfeComponentTransfer%3E%3CfeFuncR type='gamma' exponent='2.2'/%3E%3CfeFuncG type='gamma' exponent='2.2'/%3E%3CfeFuncB type='gamma' exponent='2.2'/%3E%3C/feComponentTransfer%3E%3CfeGaussianBlur stdDeviation='4'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23f)'/%3E%3C/svg%3E\");background-size:896px 896px;opacity:0.52;animation:click-sh-ca-b 86s linear infinite}\n\
+             .click-sh-caustic{position:absolute;top:calc(-50vmax - 1024px);left:calc(-50vmax - 1024px);width:calc(200vmax + 2048px);height:calc(200vmax + 2048px);background-repeat:repeat;mix-blend-mode:screen;will-change:transform}\n\
+             .click-sh-caustic--a{background-image:url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='1024' height='1024'%3E%3Cfilter id='f' x='0' y='0' width='100%25' height='100%25'%3E%3CfeTurbulence type='turbulence' baseFrequency='0.0052' numOctaves='2' seed='7' stitchTiles='stitch'/%3E%3CfeColorMatrix values='-2.2 0 0 0 .84 -2.2 0 0 0 .84 -2.2 0 0 0 .84 0 0 0 0 1'/%3E%3CfeComponentTransfer%3E%3CfeFuncR type='gamma' exponent='2.4'/%3E%3CfeFuncG type='gamma' exponent='2.4'/%3E%3CfeFuncB type='gamma' exponent='2.4'/%3E%3C/feComponentTransfer%3E%3CfeGaussianBlur stdDeviation='1.8'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23f)'/%3E%3C/svg%3E\");background-size:1024px 1024px;animation:click-sh-ca-a 115s linear infinite}\n\
+             .click-sh-caustic--b{background-image:url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='896' height='896'%3E%3Cfilter id='f' x='0' y='0' width='100%25' height='100%25'%3E%3CfeTurbulence type='turbulence' baseFrequency='0.0068' numOctaves='2' seed='19' stitchTiles='stitch'/%3E%3CfeColorMatrix values='-2.2 0 0 0 .84 -2.2 0 0 0 .84 -2.2 0 0 0 .84 0 0 0 0 1'/%3E%3CfeComponentTransfer%3E%3CfeFuncR type='gamma' exponent='2.4'/%3E%3CfeFuncG type='gamma' exponent='2.4'/%3E%3CfeFuncB type='gamma' exponent='2.4'/%3E%3C/feComponentTransfer%3E%3CfeGaussianBlur stdDeviation='1.5'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23f)'/%3E%3C/svg%3E\");background-size:896px 896px;opacity:0.54;animation:click-sh-ca-b 86s linear infinite}\n\
              @keyframes click-sh-ca-a{from{transform:rotate(-14deg) translate3d(0,0,0)}to{transform:rotate(-14deg) translate3d(1024px,0,0)}}\n\
              @keyframes click-sh-ca-b{from{transform:rotate(22deg) translate3d(0,0,0)}to{transform:rotate(22deg) translate3d(-896px,0,0)}}\n"
         );
@@ -846,7 +852,7 @@ pub fn build_scroll_shader_stage(
         let p = band.pct;
         let lo = p.saturating_sub(16);
         let hi = (p + 16).min(100);
-        let op = clamp_f64(band.residual_strength, 0.72, 0.96);
+        let op = clamp_f64(band.residual_strength, 0.88, 1.00);
         html.push_str(&format!(
             "<img class=\"click-sh-band click-sh-band-{}\" src=\"{}\" alt=\"\" width=\"640\" height=\"360\" loading=\"lazy\" decoding=\"async\" fetchpriority=\"low\"/>",
             bi, band.residual_rel
@@ -1052,17 +1058,16 @@ for (let t=0;t<4;t++) {{\n\
   await page.screenshot({{path:path.join({:?},`t_${{t}}.png`),type:'png'}});\n\
   await page.waitForTimeout(260);\n\
 }}\n\
-// Check if single-scene (tiny scroll range): capture 36 frames at ~15fps for true forward xfade loop\n\
-if (stageInfo.maxScroll < 300) {{\n\
-  await page.evaluate(() => window.scrollTo(0, 0));\n\
-  await page.waitForTimeout(300);\n\
-  for (let f=0;f<36;f++) {{\n\
-    await page.screenshot({{path:path.join({:?},`lp_${{String(f).padStart(3,'0')}}.png`),type:'png'}});\n\
-    await page.waitForTimeout(66);\n\
-  }}\n\
+// Return to y=0 to measure pure time-drift baseline vs true scroll reactivity, then capture 30 forward-loop frames\n\
+await page.evaluate(() => window.scrollTo(0, 0));\n\
+await page.waitForTimeout(900);\n\
+await page.screenshot({{path:path.join({:?},`b_check0.png`),type:'png'}});\n\
+for (let f=0;f<30;f++) {{\n\
+  await page.screenshot({{path:path.join({:?},`lp_${{String(f).padStart(3,'0')}}.png`),type:'png'}});\n\
+  await page.waitForTimeout(66);\n\
 }}\n\
 await b.close(); }})().catch(e=>{{console.error(e);process.exit(1);}});\n",
-        stage_cls, url, tmp_dir, tmp_dir, tmp_dir
+        stage_cls, url, tmp_dir, tmp_dir, tmp_dir, tmp_dir
     );
 
     let js_path = format!("{}/probe.js", tmp_dir);
@@ -1143,8 +1148,22 @@ await b.close(); }})().catch(e=>{{console.error(e);process.exit(1);}});\n",
     let avg_luma = metrics.iter().map(|m| m.avg_luma).sum::<f64>() / (metrics.len() as f64).max(1.0);
     let avg_vig = metrics.iter().map(|m| m.vignette).sum::<f64>() / (metrics.len() as f64).max(1.0);
 
-    // Emit Scroll-Driven Zero-JS GPU Shader Stage when canvas reacts to scroll OR exhibits organic wave caustics
-    if scroll_delta >= 2.2 || has_caustics {
+    // Measure round-trip return delta at y=0 so time-animated canvases are NEVER mistaken for scroll-reactive shaders!
+    let return_delta = if let Some(chk_rgb) = decode_png_rgb24(&format!("{}/b_check0.png", tmp_dir), w, h) {
+        let cm = analyze_rgb24_frame(&chk_rgb, w, h);
+        let mut rd = 0.0f64;
+        for s_idx in 0..5 {
+            let a = metrics[0].stops[s_idx];
+            let b = cm.stops[s_idx];
+            let d = ((a.0 as f64 - b.0 as f64).abs() + (a.1 as f64 - b.1 as f64).abs() + (a.2 as f64 - b.2 as f64).abs()) / 3.0;
+            if d > rd { rd = d; }
+        }
+        rd
+    } else {
+        scroll_delta
+    };
+    // Emit Scroll-Driven Zero-JS GPU Shader Stage ONLY when genuinely scroll-reactive (verified by y=0 return check!)
+    if is_true_scroll_reactive(scroll_delta, return_delta) {
         let mut bands: Vec<ShaderBand> = Vec::new();
         for i in 0..7usize {
             let m = &metrics[i];
@@ -1159,7 +1178,7 @@ await b.close(); }})().catch(e=>{{console.error(e);process.exit(1);}});\n",
                     let tmp_raw = format!("{}/res_{}.rgba", tmp_dir, i);
                     if encode_rgba_to_webp(&rgba, w, h, tmp_raw.as_str(), out_webp.as_str(), 86) {
                         residual_rel = format!("/_click/stage-band-{}.webp", pcts[i]);
-                        residual_strength = clamp_f64(0.80 + (m.grid_residual_rms - 1.25) * 0.08, 0.80, 0.96);
+                        residual_strength = clamp_f64(0.92 + (m.grid_residual_rms - 1.25) * 0.04, 0.92, 1.00);
                     }
                 }
             }
@@ -1194,7 +1213,7 @@ await b.close(); }})().catch(e=>{{console.error(e);process.exit(1);}});\n",
     let lw: usize = 960;
     let lh: usize = 540;
     let mut loop_rgbs: Vec<Vec<u8>> = Vec::new();
-    for f in 0..36usize {
+    for f in 0..30usize {
         let p = format!("{}/lp_{:03}.png", tmp_dir, f);
         if std::path::Path::new(p.as_str()).is_file() {
             if let Some(buf) = decode_png_rgb24(p.as_str(), lw, lh) {

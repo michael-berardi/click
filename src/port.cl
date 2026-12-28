@@ -3100,7 +3100,11 @@ pub fn port_from_url_with_options(
         warnings.push(format!("{} form(s) have no action endpoint; pass --form-action URL or configure [forms] in click.toml", total_unmapped_forms));
     }
     if any_canvas_stage && !has_stage_video {
-        warnings.push("decorative <canvas> stage detected (WebGL requires JS); pass --capture-canvas to embed a zero-JS video loop".to_string());
+        if opts.capture_canvas {
+            warnings.push("decorative <canvas> stage capture failed (verify Playwright, Chromium, ffmpeg, and cwebp are available)".to_string());
+        } else {
+            warnings.push("decorative <canvas> stage detected (re-run with --capture-canvas to adapt it into a zero-JS shader stage)".to_string());
+        }
     }
     if total_controlled_inputs > 0 {
         warnings.push(format!("{} free-input calculator field(s) detected (preset states lowered to zero-JS CSS radios; live free-input requires a server route)", total_controlled_inputs));

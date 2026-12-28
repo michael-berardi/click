@@ -1,23 +1,23 @@
 # Click
 
-Click is a zero-JavaScript web framework in [Clack](https://github.com/michael-berardi/clack) that builds 21× faster than Astro, serves at 49,620 req/sec using 52× less RAM, and ports Astro or Next.js sites in one command.
+Click is a zero-JavaScript web framework in [Clack](https://github.com/michael-berardi/clack) that builds 18× faster than Astro, serves at 46,327 req/sec using 51× less RAM, and ports Astro or Next.js sites in one command.
 
 Click delivers Astro's authoring ergonomics — single-file pages, layouts, slots, frontmatter, JSON data, scoped CSS, and file-based routing — without Node.js, npm, V8, or a single byte of client-side JavaScript. Every page undergoes cascade-preserving CSS tree-shaking, parallel Brotli-11/Zstd-19/Gzip-9 precompression, and scriptless CSP enforcement before serving from a pre-baked wire buffer in a single write syscall.
 
 ## Benchmarks against stock Astro
 
-Measured on an Apple M5 Max (18 CPU cores, macOS) comparing current stock Astro v7.5.3 (default config) against stock Click v0.3.0 on identical 5-page markup with alternating runs (5 cold builds, 5 warm builds, 5,000 keep-alive requests at 16 concurrency, 1,000 single-client requests). Full methodology and harness in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and [bench/astro-vs-click.sh](bench/astro-vs-click.sh).
+Measured on an Apple M5 Max (18 CPU cores, macOS) comparing current stock Astro v7.5.3 (default config) against stock Click v0.4.0 on identical 5-page markup with alternating runs (5 cold builds, 5 warm builds, 5,000 keep-alive requests at 16 concurrency, 1,000 single-client requests). Full methodology and harness in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and [bench/astro-vs-click.sh](bench/astro-vs-click.sh).
 
-| Metric | Stock Astro v7.5.3 | Click v0.3.0 | Advantage |
+| Metric | Stock Astro v7.5.3 | Click v0.4.0 | Advantage |
 | --- | ---: | ---: | ---: |
-| Cold build (median of 5) | 558 ms | 60 ms | **9.3× faster** |
-| Warm rebuild (median of 5) | 566 ms | 29 ms | **19.5× faster** |
-| Throughput (16 concurrent) | 8,213 req/sec | 49,620 req/sec | **6.0× higher** |
-| p99 latency (16 concurrent) | 4.31 ms | 0.66 ms | **6.6× lower** |
-| p50 latency (single client) | 286 µs | 33 µs | **7.5× lower** |
-| p99 latency (single client) | 820 µs | 118 µs | **7.0× lower** |
-| Server memory (RSS) | 248.0 MiB | 4.7 MiB | **53.4× less RAM** |
-| Install footprint | 176 MiB | 1.22 MiB | **201× smaller** |
+| Cold build (median of 5) | 643 ms | 63 ms | **10.2× faster** |
+| Warm rebuild (median of 5) | 599 ms | 33 ms | **18.2× faster** |
+| Throughput (16 concurrent) | 8,308 req/sec | 46,327 req/sec | **5.6× higher** |
+| p99 latency (16 concurrent) | 4.62 ms | 0.67 ms | **6.9× lower** |
+| p50 latency (single client) | 214 µs | 28 µs | **7.6× lower** |
+| p99 latency (single client) | 655 µs | 107 µs | **6.1× lower** |
+| Server memory (RSS) | 242.1 MiB | 4.7 MiB | **51.1× less RAM** |
+| Install footprint | 176 MiB | 1.28 MiB | **137× smaller** |
 | Client JavaScript shipped | Optional islands | **0 B (enforced)** | **Zero JS** |
 | Default security headers | 0 headers | **8 strict headers + scriptless CSP** | **Hardened by default** |
 
@@ -25,7 +25,7 @@ Measured on an Apple M5 Max (18 CPU cores, macOS) comparing current stock Astro 
 
 Porting a live 13-page production Astro agency site with `click port` — preserving identical layout, fonts, imagery, glass styling, interactive tabs, marquee, mobile drawer, and WCAG accessibility dialog while eliminating all 38–45 client scripts:
 
-| Lighthouse Audit (Mobile / Desktop) | Live Astro Site | Click v0.3.0 Port | Delta |
+| Lighthouse Audit (Mobile / Desktop) | Live Astro Site | Click v0.4.0 Port | Delta |
 | --- | ---: | ---: | ---: |
 | Mobile Performance / A11y / BP / SEO | 42 / 100 / 100 / 100 | **99 / 100 / 100 / 100** | **+57 Performance** |
 | Mobile Largest Contentful Paint (LCP) | 7.9 s | **2.1 s** | **3.8× faster** |
@@ -55,6 +55,7 @@ During porting and compilation, Click:
 - Strips executable client scripts, Astro island wrappers, hydration markers, inline event handlers, and unsafe URLs while preserving JSON-LD structured data.
 - Localizes referenced fonts, images, and icons under strict same-origin redirect and symlink-rejection guards.
 - Lowers detected tablists, marquees, mobile navigation menus, and accessibility dialogs to pure CSS and HTML zero-JS widgets.
+- Adapts decorative WebGL/2D `<canvas>` backdrops (`--capture-canvas`) into zero-JS GPU-composited scroll-driven shaders (`@property` + `animation-timeline: scroll(root)`) or tail-to-head crossfaded forward loops with full static `prefers-reduced-motion` fallback.
 - Runs cascade-preserving per-page CSS tree-shaking (Tailwind v3 and v4 escaped selectors, cascade layers, media queries, keyframes, and font faces) and preloads the primary WOFF2 font with high fetch priority.
 
 ## Security by construction

@@ -1255,6 +1255,13 @@ fn test_zero_js_shader_stage_adapter() {
     let res = port_shader::build_scroll_shader_stage(&bands, 0.22, true, true, true);
     assert_eq!(res.mode, "scroll-shader");
     assert!(!res.needs_media_csp);
+    // Blocker 2: round-trip scroll reactivity rejects time-animated non-scroll canvases
+    assert!(port_shader::is_true_scroll_reactive(14.0, 0.8), "true scroll dive returning cleanly to y=0 must pass");
+    assert!(!port_shader::is_true_scroll_reactive(8.0, 7.5), "time-animated canvas that does not return at y=0 must route to forward-loop");
+    assert!(!port_shader::is_true_scroll_reactive(1.5, 0.1), "static canvas must not route to scroll-shader");
+
+    // Blocker 4: caustic plane sizing covers any viewport (incl. 375px mobile) + 1024px travel without seam
+    assert!(res.css.contains("width:calc(200vmax + 2048px)"), "caustic plane must be sized for seamless mobile + desktop loop");
     assert!(res.css.contains("translate3d(1024px,0,0)"), "caustics must animate via GPU compositor translate3d");
     assert!(!res.css.contains("background-position:"), "caustics must not repaint background-position");
     assert!(res.css.contains("@media (prefers-reduced-motion:reduce){.click-sh,.click-sh-caustic,.click-sh-band"), "reduced motion must stop scroll-driven stage & band animations too");
