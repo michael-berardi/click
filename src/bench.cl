@@ -21,85 +21,131 @@ fn parse_url(url: &str) -> Result<(String, u16, String), String> {
     Ok((host, port, path.to_string()))
 }
 
-fn read_http_response(stream: &mut TcpStream, buf: &mut [u8]) -> Result<usize, String> {
-    let mut total: usize = 0;
-    let mut header_end: Option<usize> = None;
-    let mut content_len: usize = 0;
-
-    while header_end.is_none() {
-        let n = stream.read(&mut buf[total..]).map_err(|e| format!("read: {}", e))?;
-        if n == 0 {
-            return Err("eof".to_string());
-        }
-        total += n;
-        let mut i: usize = 0;
-        while i + 3 < total {
-            if buf[i] == b'\r' && buf[i + 1] == b'\n' && buf[i + 2] == b'\r' && buf[i + 3] == b'\n' {
-                header_end = Some(i + 4);
-                break;
-            }
-            i += 1;
-        }
-        if total >= buf.len() {
-            return Err("response header too large".to_string());
-        }
-    }
-
-    let hend = header_end.unwrap();
-    let head = std::str::from_utf8(&buf[..hend]).unwrap_or("");
-    let mut chunked = false;
-    for line in head.split("\r\n") {
-        let lower = line.to_ascii_lowercase();
-        if let Some(v) = lower.strip_prefix("content-length:") {
-            content_len = v.trim().parse::<usize>().unwrap_or(0);
-        } else if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
-            chunked = true;
-        }
-    }
-
-    if chunked {
-        // Read until trailing 0\r\n\r\n
-        let mut body_bytes = total - hend;
-        let mut tail: Vec<u8> = buf[hend..total].to_vec();
-        let mut tmp = [0u8; 8192];
-        while !ends_with_zero_chunk(&tail) {
-            let n = stream.read(&mut tmp).map_err(|e| format!("read chunk: {}", e))?;
-            if n == 0 {
-                break;
-            }
-            body_bytes += n;
-            tail.extend_from_slice(&tmp[..n]);
-            if tail.len() > 16 {
-                let keep = tail.len() - 16;
-                tail = tail[keep..].to_vec();
-            }
-        }
-        return Ok(hend + body_bytes);
-    }
-
-    let mut have_body = total - hend;
-    let mut tmp = [0u8; 16384];
-    while have_body < content_len {
-        let need = content_len - have_body;
-        let take = if need < tmp.len() { need } else { tmp.len() };
-        let n = stream.read(&mut tmp[..take]).map_err(|e| format!("read body: {}", e))?;
-        if n == 0 {
-            break;
-        }
-        have_body += n;
-    }
-    Ok(hend + have_body)
+// No pipelining: the buffer can only contain the current response. Retain
+// bytes read past each delimiter, including an initially full receive buffer.
+struct ResponseReader<'a> {
+    stream: &'a mut TcpStream,
+    buf: &'a mut [u8],
+    pos: usize,
+    end: usize,
+    consumed: usize,
 }
 
-fn ends_with_zero_chunk(b: &[u8]) -> bool {
-    if b.len() < 5 {
-        return false;
+impl<'a> ResponseReader<'a> {
+    fn refill(&mut self) -> Result<(), String> {
+        if self.pos != 0 {
+            self.buf.copy_within(self.pos..self.end, 0);
+            self.end -= self.pos;
+            self.pos = 0;
+        }
+        if self.end == self.buf.len() { return Err("response line too large".to_string()); }
+        let n = self.stream.read(&mut self.buf[self.end..]).map_err(|e| format!("read: {}", e))?;
+        if n == 0 { return Err("premature end of response".to_string()); }
+        self.end += n;
+        Ok(())
     }
-    let tail = &b[b.len() - 5..];
-    tail == b"0\r\n\r\n"
+
+    fn line(&mut self) -> Result<&[u8], String> {
+        let mut scanned = 0;
+        loop {
+            let mut i = self.pos + scanned;
+            while i + 1 < self.end {
+                if self.buf[i] == b'\r' && self.buf[i + 1] == b'\n' {
+                    let start = self.pos;
+                    self.pos = i + 2;
+                    self.consumed += self.pos - start;
+                    return Ok(&self.buf[start..i]);
+                }
+                i += 1;
+            }
+            scanned = i - self.pos;
+            self.refill()?;
+        }
+    }
+
+    fn skip(&mut self, mut remaining: usize) -> Result<(), String> {
+        while remaining != 0 {
+            if self.end == self.pos { self.refill()?; }
+            let n = remaining.min(self.end - self.pos);
+            self.pos += n;
+            self.consumed += n;
+            remaining -= n;
+        }
+        Ok(())
+    }
+
+    fn chunks(&mut self) -> Result<(), String> {
+        loop {
+            let line = std::str::from_utf8(self.line()?).map_err(|_| "bad chunk header".to_string())?;
+            let hex = line.split(';').next().unwrap_or("").trim();
+            if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) { return Err("bad chunk size".to_string()); }
+            let size = usize::from_str_radix(hex, 16).map_err(|_| "chunk too large".to_string())?;
+            if size == 0 {
+                let start = self.consumed;
+                loop {
+                    let trailer = self.line()?;
+                    if trailer.is_empty() { return Ok(()); }
+                    if !trailer.contains(&b':') || self.consumed - start > self.buf.len() {
+                        return Err("invalid or excessive trailers".to_string());
+                    }
+                }
+            }
+            self.skip(size)?;
+            if !self.line()?.is_empty() { return Err("missing chunk terminator".to_string()); }
+        }
+    }
+}
+
+fn read_http_response(stream: &mut TcpStream, buf: &mut [u8]) -> Result<(usize, bool), String> {
+    let limit = buf.len();
+    let mut reader = ResponseReader { stream, buf, pos: 0, end: 0, consumed: 0 };
+    loop {
+        let status = std::str::from_utf8(reader.line()?).map_err(|_| "bad HTTP status".to_string())?;
+        let mut parts = status.split_whitespace();
+        let mut close = parts.next() == Some("HTTP/1.0");
+        let code = parts.next().unwrap_or("").parse::<u16>().map_err(|_| "bad HTTP status".to_string())?;
+        let mut length = None;
+        let mut chunked = false;
+        let mut transfer = false;
+        loop {
+            let bytes = reader.line()?;
+            if bytes.is_empty() { break; }
+            let line = String::from_utf8_lossy(bytes);
+            let Some((name, val)) = line.split_once(':') else { return Err("malformed response header".to_string()); };
+            if name.eq_ignore_ascii_case("content-length") {
+                let n = val.trim().parse::<usize>().map_err(|_| "bad response length".to_string())?;
+                if length.is_some() && length != Some(n) { return Err("conflicting response lengths".to_string()); }
+                length = Some(n);
+            } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                transfer = true;
+                chunked = val.rsplit(',').next().unwrap_or("").trim().eq_ignore_ascii_case("chunked");
+            } else if name.eq_ignore_ascii_case("connection") {
+                if val.split(',').any(|item| item.trim().eq_ignore_ascii_case("close")) { close = true; }
+            }
+            if reader.consumed > limit { return Err("response header too large".to_string()); }
+        }
+        if reader.consumed > limit { return Err("response header too large".to_string()); }
+        if (100..200).contains(&code) { continue; }
+        if code != 204 && code != 304 {
+            if chunked { reader.chunks()?; }
+            else if !transfer && length.is_some() { reader.skip(length.unwrap())?; }
+            else {
+                // Close-delimited response. Only here is EOF the successful delimiter.
+                reader.consumed += reader.end - reader.pos;
+                loop {
+                    let n = reader.stream.read(reader.buf).map_err(|e| format!("read body: {}", e))?;
+                    if n == 0 { break; }
+                    reader.consumed += n;
+                }
+                close = true;
+            }
+        }
+        return Ok((reader.consumed, close));
+    }
 }
 
 pub fn run_bench(url: &str, total_requests: usize, concurrency: usize, accept_encoding: &str) -> Result<(), String> {
+    if concurrency == 0 { return Err("concurrency must be positive".to_string()); }
     let (host, port, path) = parse_url(url)?;
     let addr = format!("{}:{}", host, port);
     let req_bytes = format!(
@@ -107,7 +153,8 @@ pub fn run_bench(url: &str, total_requests: usize, concurrency: usize, accept_en
         path, host, port, accept_encoding
     ).into_bytes();
 
-    let per_worker = (total_requests + concurrency - 1) / concurrency;
+    let base = total_requests / concurrency;
+    let rem = total_requests % concurrency;
     let latencies_us: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::with_capacity(total_requests)));
     let total_bytes: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
     let errors: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
@@ -115,7 +162,8 @@ pub fn run_bench(url: &str, total_requests: usize, concurrency: usize, accept_en
     let wall_start = Instant::now();
     let mut handles = Vec::new();
 
-    for _ in 0..concurrency {
+    for i in 0..concurrency.min(total_requests) {
+        let per_worker = base + if i < rem { 1 } else { 0 };
         let a = addr.clone();
         let rb = req_bytes.clone();
         let lats = Arc::clone(&latencies_us);
@@ -142,19 +190,19 @@ pub fn run_bench(url: &str, total_requests: usize, concurrency: usize, accept_en
                 }
                 let t0 = Instant::now();
                 let mut ok = false;
+                let mut close = false;
                 if let Some(ref mut s) = conn {
                     if s.write_all(&rb).is_ok() {
-                        if let Ok(n) = read_http_response(s, &mut buf) {
+                        if let Ok((n, should_close)) = read_http_response(s, &mut buf) {
+                            close = should_close;
                             local_lats.push(t0.elapsed().as_micros() as u64);
                             local_bytes += n;
                             ok = true;
                         }
                     }
                 }
-                if !ok {
-                    conn = None;
-                    local_errs += 1;
-                }
+                if close || !ok { conn = None; }
+                if !ok { local_errs += 1; }
             }
 
             lats.lock().unwrap().extend_from_slice(&local_lats);
@@ -165,11 +213,11 @@ pub fn run_bench(url: &str, total_requests: usize, concurrency: usize, accept_en
     }
 
     for h in handles {
-        let _ = h.join();
+        h.join().map_err(|_| "benchmark worker failed".to_string())?;
     }
 
     let wall_s = wall_start.elapsed().as_secs_f64();
-    let mut all_lats = latencies_us.lock().unwrap().clone();
+    let mut all_lats = latencies_us.lock().unwrap();
     all_lats.sort();
     let ok_count = all_lats.len();
     let err_count = *errors.lock().unwrap();

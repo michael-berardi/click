@@ -455,9 +455,85 @@ fn contains_ident_token(haystack: &str, ident: &str) -> bool {
         if before_ok && after_ok {
             return true;
         }
-        pos = abs + 1;
+        // Advance by one whole character so the next slice never lands inside a UTF-8 sequence.
+        pos = abs + ident.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
     }
     false
+}
+
+/// Page text that decides which @keyframes and @font-face rules survive.
+/// Built once per page: the text is lowercased once, and names are looked up instead of re-scanned.
+struct RefIndex {
+    raw: String,
+    lower: String,
+    animation_names: HashSet<String>,
+    font_families: HashMap<String, bool>,
+}
+
+fn is_plain_ident(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(is_ident_char)
+}
+
+impl RefIndex {
+    fn build(items: &[CssItem], raw: String) -> RefIndex {
+        let mut wanted: HashSet<String> = HashSet::new();
+        let mut families: HashSet<String> = HashSet::new();
+        for it in items {
+            match it {
+                CssItem::Keyframes { name, .. } => {
+                    if is_plain_ident(name.as_str()) { wanted.insert(name.clone()); }
+                }
+                CssItem::FontFace { family, has_escape, .. } => {
+                    if !*has_escape && !family.is_empty() { families.insert(family.to_ascii_lowercase()); }
+                }
+                CssItem::Rule { .. } => {}
+            }
+        }
+
+        // One pass over the identifiers of the page finds every referenced animation name.
+        let mut animation_names: HashSet<String> = HashSet::new();
+        if !wanted.is_empty() {
+            let bytes = raw.as_bytes();
+            let n = bytes.len();
+            let mut i: usize = 0;
+            while i < n && animation_names.len() < wanted.len() {
+                if !is_ident_char(bytes[i]) {
+                    i += 1;
+                    continue;
+                }
+                let start = i;
+                while i < n && is_ident_char(bytes[i]) { i += 1; }
+                let tok = &raw[start..i];
+                if wanted.contains(tok) {
+                    animation_names.insert(tok.to_string());
+                }
+            }
+        }
+
+        let lower = if families.is_empty() { String::new() } else { raw.to_ascii_lowercase() };
+        let mut font_families: HashMap<String, bool> = HashMap::new();
+        for fam in families {
+            let used = lower.contains(fam.as_str());
+            font_families.insert(fam, used);
+        }
+        RefIndex { raw, lower, animation_names, font_families }
+    }
+
+    fn uses_animation(&self, name: &str) -> bool {
+        if is_plain_ident(name) {
+            self.animation_names.contains(name)
+        } else {
+            contains_ident_token(self.raw.as_str(), name)
+        }
+    }
+
+    fn uses_font(&self, family: &str) -> bool {
+        let key = family.to_ascii_lowercase();
+        match self.font_families.get(&key) {
+            Some(used) => *used,
+            None => self.lower.contains(key.as_str()),
+        }
+    }
 }
 
 /// Kind of item emitted inside a CSS block so cascade order is preserved strictly in-place.
@@ -625,9 +701,9 @@ fn parse_and_purge_items(css: &str, dom: &DomTokens, depth: usize) -> Result<Vec
     Ok(items)
 }
 
-/// Render items strictly in-place. When `ref_corpus` is Some(s), prunes unreferenced top-level
+/// Render items strictly in-place. When `refs` is Some, prunes unreferenced top-level
 /// @keyframes (keeping last-wins order!) and unreferenced unescaped @font-face rules in-place.
-fn render_items_in_place(items: &[CssItem], ref_corpus: Option<&str>) -> String {
+fn render_items_in_place(items: &[CssItem], refs: Option<&RefIndex>) -> String {
     let mut last_rule_idx: HashMap<String, usize> = HashMap::new();
     let mut last_kf_idx: HashMap<String, usize> = HashMap::new();
     let mut last_ff_idx: HashMap<String, usize> = HashMap::new();
@@ -668,8 +744,8 @@ fn render_items_in_place(items: &[CssItem], ref_corpus: Option<&str>) -> String 
                 if last_kf_idx.get(text).copied() != Some(idx) {
                     continue;
                 }
-                if let Some(corpus) = ref_corpus {
-                    if !name.is_empty() && !contains_ident_token(corpus, name.as_str()) {
+                if let Some(index) = refs {
+                    if !name.is_empty() && !index.uses_animation(name.as_str()) {
                         continue;
                     }
                 }
@@ -679,8 +755,8 @@ fn render_items_in_place(items: &[CssItem], ref_corpus: Option<&str>) -> String 
                 if last_ff_idx.get(text).copied() != Some(idx) {
                     continue;
                 }
-                if let Some(corpus) = ref_corpus {
-                    if !*has_escape && !family.is_empty() && !corpus.to_ascii_lowercase().contains(&family.to_ascii_lowercase()) {
+                if let Some(index) = refs {
+                    if !*has_escape && !family.is_empty() && !index.uses_font(family.as_str()) {
                         continue;
                     }
                 }
@@ -719,10 +795,10 @@ pub fn purge_css_with_keep(css: &str, html: &str, keep_classes: &[String]) -> St
             non_kf_css.push_str(text.as_str());
         }
     }
-    let ref_corpus = format!("{}\n{}", non_kf_css, html);
+    let refs = RefIndex::build(&items, format!("{}\n{}", non_kf_css, html));
 
     // Emit everything strictly in-place (preserving @import, @layer, @media, @font-face, and last-wins @keyframes!)
-    render_items_in_place(&items, Some(ref_corpus.as_str()))
+    render_items_in_place(&items, Some(&refs))
 }
 
 /// Extract local .woff2 URLs from `@font-face` rules so Click can emit `<link rel="preload" as="font">`.

@@ -827,14 +827,17 @@ pub fn build_scroll_shader_stage(
     //    - 4-5x larger cells (`baseFrequency=0.0028/0.0036`, 1024px tile, soft Gaussian blur) matching flowing ribbons
     //    - Pure neutral grayscale SVG tinted strictly by captured `--cs-ac` (zero hardcoded hues!)
     //    - Vertical mask fades caustics smoothly out toward the upper surface (hero & resurfacing stay serene!)
-    //    - Animates strictly via `transform: translate3d(...)` on oversized 200% planes -> 100% GPU compositor, zero repaints!
+    //    - Animates strictly via `transform: translate3d(...)` -> 100% GPU compositor, zero repaints!
+    //    - `.click-sh-caustic` alone is large enough for any angle. Each layer then narrows to the area its own angle and
+    //      travel sweep: viewport box rotated by -14deg (cos .9703, sin .2419) or 22deg (cos .9272, sin .3746), plus one tile.
+    //      At 1920x1080 that is 3154x1518 instead of 5888x5888, about 1/7 of the layer memory.
     if has_caustics {
         css.push_str(
             ".click-sh-caustics{position:absolute;inset:0;overflow:hidden;mix-blend-mode:screen;opacity:var(--cs-ca);-webkit-mask-image:linear-gradient(180deg,rgba(0,0,0,0.16) 0%,rgba(0,0,0,0.68) 28%,#000 60%,rgba(0,0,0,0.45) 100%);mask-image:linear-gradient(180deg,rgba(0,0,0,0.16) 0%,rgba(0,0,0,0.68) 28%,#000 60%,rgba(0,0,0,0.45) 100%)}\n\
              .click-sh-caustic-tint{position:absolute;inset:0;background:var(--cs-ac);mix-blend-mode:multiply;opacity:0.88}\n\
              .click-sh-caustic{position:absolute;top:calc(-50vmax - 1024px);left:calc(-50vmax - 1024px);width:calc(200vmax + 2048px);height:calc(200vmax + 2048px);background-repeat:repeat;mix-blend-mode:screen;will-change:transform}\n\
-             .click-sh-caustic--a{background-image:url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='1024' height='1024'%3E%3Cfilter id='f' x='0' y='0' width='100%25' height='100%25'%3E%3CfeTurbulence type='turbulence' baseFrequency='0.0052' numOctaves='2' seed='7' stitchTiles='stitch'/%3E%3CfeColorMatrix values='-2.2 0 0 0 .84 -2.2 0 0 0 .84 -2.2 0 0 0 .84 0 0 0 0 1'/%3E%3CfeComponentTransfer%3E%3CfeFuncR type='gamma' exponent='2.4'/%3E%3CfeFuncG type='gamma' exponent='2.4'/%3E%3CfeFuncB type='gamma' exponent='2.4'/%3E%3C/feComponentTransfer%3E%3CfeGaussianBlur stdDeviation='0.6'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23f)'/%3E%3C/svg%3E\");background-size:1024px 1024px;animation:click-sh-ca-a 115s linear infinite}\n\
-             .click-sh-caustic--b{background-image:url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='896' height='896'%3E%3Cfilter id='f' x='0' y='0' width='100%25' height='100%25'%3E%3CfeTurbulence type='turbulence' baseFrequency='0.0068' numOctaves='2' seed='19' stitchTiles='stitch'/%3E%3CfeColorMatrix values='-2.2 0 0 0 .84 -2.2 0 0 0 .84 -2.2 0 0 0 .84 0 0 0 0 1'/%3E%3CfeComponentTransfer%3E%3CfeFuncR type='gamma' exponent='2.4'/%3E%3CfeFuncG type='gamma' exponent='2.4'/%3E%3CfeFuncB type='gamma' exponent='2.4'/%3E%3C/feComponentTransfer%3E%3CfeGaussianBlur stdDeviation='0.5'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23f)'/%3E%3C/svg%3E\");background-size:896px 896px;opacity:0.54;animation:click-sh-ca-b 86s linear infinite}\n\
+             .click-sh-caustic--a{background-image:url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='1024' height='1024'%3E%3Cfilter id='f' x='0' y='0' width='100%25' height='100%25'%3E%3CfeTurbulence type='turbulence' baseFrequency='0.0052' numOctaves='2' seed='7' stitchTiles='stitch'/%3E%3CfeColorMatrix values='-2.2 0 0 0 .84 -2.2 0 0 0 .84 -2.2 0 0 0 .84 0 0 0 0 1'/%3E%3CfeComponentTransfer%3E%3CfeFuncR type='gamma' exponent='2.4'/%3E%3CfeFuncG type='gamma' exponent='2.4'/%3E%3CfeFuncB type='gamma' exponent='2.4'/%3E%3C/feComponentTransfer%3E%3CfeGaussianBlur stdDeviation='0.6'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23f)'/%3E%3C/svg%3E\");background-size:1024px 1024px;width:calc(97.2vw + 24.4vh + 1024px);height:calc(24.4vw + 97.2vh);left:calc(50% - 48.6vw - 12.2vh - 1024px);top:calc(50% - 12.2vw - 48.6vh);transform-origin:calc(100% - 48.6vw - 12.2vh) 50%;animation:click-sh-ca-a 115s linear infinite}\n\
+             .click-sh-caustic--b{background-image:url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='896' height='896'%3E%3Cfilter id='f' x='0' y='0' width='100%25' height='100%25'%3E%3CfeTurbulence type='turbulence' baseFrequency='0.0068' numOctaves='2' seed='19' stitchTiles='stitch'/%3E%3CfeColorMatrix values='-2.2 0 0 0 .84 -2.2 0 0 0 .84 -2.2 0 0 0 .84 0 0 0 0 1'/%3E%3CfeComponentTransfer%3E%3CfeFuncR type='gamma' exponent='2.4'/%3E%3CfeFuncG type='gamma' exponent='2.4'/%3E%3CfeFuncB type='gamma' exponent='2.4'/%3E%3C/feComponentTransfer%3E%3CfeGaussianBlur stdDeviation='0.5'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23f)'/%3E%3C/svg%3E\");background-size:896px 896px;width:calc(93vw + 37.6vh + 896px);height:calc(37.6vw + 93vh);left:calc(50% - 46.5vw - 18.8vh);top:calc(50% - 18.8vw - 46.5vh);transform-origin:calc(46.5vw + 18.8vh) 50%;opacity:0.54;animation:click-sh-ca-b 86s linear infinite}\n\
              @keyframes click-sh-ca-a{from{transform:rotate(-14deg) translate3d(0,0,0)}to{transform:rotate(-14deg) translate3d(1024px,0,0)}}\n\
              @keyframes click-sh-ca-b{from{transform:rotate(22deg) translate3d(0,0,0)}to{transform:rotate(22deg) translate3d(-896px,0,0)}}\n"
         );
@@ -984,6 +987,103 @@ pub fn build_forward_xfade_frames(frames: &[Vec<u8>], xfade_n: usize) -> Vec<Vec
     out
 }
 
+/// Copy a finished media file to `public/_click/stage-<8 hex of its content>.<ext>` and return its URL.
+/// `/_click/*` is cached for a year as immutable, so changed pixels must always get a new name.
+fn publish_stage_media(tmp_file: &str, out_dir: &str, ext: &str) -> Option<String> {
+    let bytes = std::fs::read(tmp_file).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let hex = std::crypto::sha256::hex(&bytes);
+    let name = format!("stage-{}.{}", &hex[..8], ext);
+    let rel = format!("public/_click/{}", name);
+    if check_no_symlink_ancestors(out_dir, rel.as_str()).is_err() {
+        return None;
+    }
+    std::fs::write(&format!("{}/{}", out_dir, rel), &bytes).ok()?;
+    Some(format!("/_click/{}", name))
+}
+
+/// True only for file names this adapter writes (`stage-<8 hex>.webp|png`) or wrote before content hashing.
+fn is_generated_stage_media(name: &str) -> bool {
+    if matches!(name, "stage-canvas.webp" | "stage-canvas-still.webp") {
+        return true;
+    }
+    let Some(rest) = name.strip_prefix("stage-") else { return false; };
+    let Some(stem) = rest.strip_suffix(".webp").or_else(|| rest.strip_suffix(".png")) else { return false; };
+    if let Some(pct) = stem.strip_prefix("band-") {
+        return !pct.is_empty() && pct.len() <= 3 && pct.bytes().all(|b| b.is_ascii_digit());
+    }
+    stem.len() == 8 && stem.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Remove stage media of an earlier capture that the new stage no longer uses.
+fn prune_stale_stage_media(stage_dir: &str, keep: &[String]) {
+    let Ok(entries) = std::fs::read_dir(std::path::Path::new(stage_dir)) else { return; };
+    for entry in entries {
+        let Ok(ent) = entry else { continue; };
+        let name = ent.file_name().to_string_lossy().to_string();
+        let url = format!("/_click/{}", name);
+        if is_generated_stage_media(name.as_str()) && !keep.contains(&url) {
+            let _ = std::fs::remove_file(&format!("{}/{}", stage_dir, name));
+        }
+    }
+}
+
+/// Folders that may hold a global `playwright`: every NODE_PATH entry (split with the platform's
+/// separator), then the usual global npm folders of macOS, Linux, and Windows.
+fn node_module_dirs() -> Vec<String> {
+    let mut dirs: Vec<String> = Vec::new();
+    if let Ok(np) = std::env::var("NODE_PATH") {
+        for p in std::env::split_paths(np.as_str()) {
+            let d = p.to_string_lossy().to_string();
+            if !d.is_empty() { dirs.push(d); }
+        }
+    }
+    let mut candidates: Vec<String> = Vec::new();
+    for var in ["HOME", "USERPROFILE"] {
+        if let Ok(home) = std::env::var(var) {
+            candidates.push(format!("{}/dev/node_modules", home));
+            candidates.push(format!("{}/node_modules", home));
+        }
+    }
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        candidates.push(format!("{}/npm/node_modules", appdata));
+    }
+    for fixed in ["/opt/homebrew/lib/node_modules", "/usr/local/lib/node_modules", "/usr/lib/node_modules"] {
+        candidates.push(fixed.to_string());
+    }
+    for c in candidates {
+        if std::path::Path::new(c.as_str()).is_dir() && !dirs.contains(&c) {
+            dirs.push(c);
+        }
+    }
+    dirs
+}
+
+/// Quote a string as a JavaScript literal.
+fn js_string(s: &str) -> String {
+    serde_json::to_string(&s.to_string()).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+fn run_stage_probe(js_path: &str, phase: &str, timeout_secs: u64) -> bool {
+    let mut cmd = Command::new("node");
+    cmd.arg(js_path).arg(phase);
+    port_render::run_cmd_timeout(cmd, timeout_secs).map(|o| o.status.success()).unwrap_or(false)
+}
+
+/// Largest mean RGB difference between two frames over the five vertical bands.
+fn max_stop_delta(a: &FrameMetrics, b: &FrameMetrics) -> f64 {
+    let mut max_d = 0.0f64;
+    for s in 0..5 {
+        let p = a.stops[s];
+        let q = b.stops[s];
+        let d = ((p.0 as f64 - q.0 as f64).abs() + (p.1 as f64 - q.1 as f64).abs() + (p.2 as f64 - q.2 as f64).abs()) / 3.0;
+        if d > max_d { max_d = d; }
+    }
+    max_d
+}
+
 /// Probe a live decorative WebGL/2D `<canvas>` stage (targeting the exact `stage_cls` when known)
 /// across scroll depths and temporal frames, compiling scroll-reactive shaders into a zero-JS
 /// GPU-composited shader stage and single-scene canvases into a seamless forward crossfade loop.
@@ -991,40 +1091,48 @@ pub fn capture_and_adapt_shader_stage(url: &str, out_dir: &str, stage_cls: &str)
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return None;
     }
-    if check_no_symlink_ancestors(out_dir, "public/_click").is_err()
-        || check_no_symlink_ancestors(out_dir, ".click-shader-tmp").is_err()
-    {
+    if check_no_symlink_ancestors(out_dir, "public/_click").is_err() {
         return None;
     }
-
     let stage_dir = format!("{}/public/_click", out_dir);
     let _ = std::fs::create_dir_all(stage_dir.as_str());
-    let tmp_dir = format!("{}/.click-shader-tmp", out_dir);
-    let _ = std::fs::remove_dir_all(tmp_dir.as_str());
-    let _ = std::fs::create_dir_all(tmp_dir.as_str());
-
     // Re-check after mkdir in case of race/symlink
-    if check_no_symlink_ancestors(out_dir, "public/_click").is_err()
-        || check_no_symlink_ancestors(out_dir, ".click-shader-tmp").is_err()
-    {
-        let _ = std::fs::remove_dir_all(tmp_dir.as_str());
+    if check_no_symlink_ancestors(out_dir, "public/_click").is_err() {
         return None;
     }
+    // Removed again on every return path when `scratch` goes out of scope
+    let scratch = port_render::create_scratch_dir("click-shader")?;
+    let tmp_dir = scratch.path.clone();
 
     // Offscreen sandboxed Chromium GPU WebGL2 probe targeting the exact detected fixed stage class!
+    // Phase `probe` takes the few frames that classify the stage; phase `loop` runs only for single-scene
+    // canvases and takes the 30 loop frames, so a scroll-reactive stage never pays for them.
+    let module_dirs = serde_json::to_string(&node_module_dirs()).unwrap_or_else(|_| "[]".to_string());
     let node_script = format!(
         "const fs=require('fs'),path=require('path');\n\
+const outDir = {};\n\
+const moduleDirs = {};\n\
+const wantedCls = {};\n\
+const phase = process.argv[2] || 'probe';\n\
 let pw;\n\
-for (const p of ['playwright', ...(process.env.NODE_PATH ? process.env.NODE_PATH.split(':').map(d => path.join(d, 'playwright')) : [])]) {{ try {{ pw=require(p); break; }} catch {{}} }}\n\
+const pwNames = ['playwright', 'playwright-core'];\n\
+for (const p of [...pwNames, ...moduleDirs.flatMap(d => pwNames.map(n => path.join(d, n)))]) {{ try {{ pw=require(p); break; }} catch {{}} }}\n\
 if (!pw) process.exit(2);\n\
-const chromeBins = [process.env.CHROME_PATH, '/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/usr/bin/chromium', '/usr/bin/google-chrome'].filter(x => x && fs.existsSync(x));\n\
-const angleArg = process.platform === 'darwin' ? '--use-angle=metal' : '--use-angle=swiftshader';\n\
-const wantedCls = {:?};\n\
+const env = process.env;\n\
+const winRoots = [env.ProgramFiles, env['ProgramFiles(x86)'], env.LOCALAPPDATA, 'C:\\\\Program Files', 'C:\\\\Program Files (x86)'].filter(Boolean);\n\
+const winBins = process.platform === 'win32' ? [\n\
+  ...winRoots.map(r => path.join(r, 'Google', 'Chrome', 'Application', 'chrome.exe')),\n\
+  ...winRoots.map(r => path.join(r, 'Chromium', 'Application', 'chrome.exe')),\n\
+  ...winRoots.map(r => path.join(r, 'Microsoft', 'Edge', 'Application', 'msedge.exe'))\n\
+] : [];\n\
+const chromeBins = [env.CHROME_PATH, '/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/Applications/Chromium.app/Contents/MacOS/Chromium', '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge', '/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/microsoft-edge', '/snap/bin/chromium', ...winBins].filter(x => x && fs.existsSync(x));\n\
+const angleArg = process.platform === 'darwin' ? '--use-angle=metal' : (process.platform === 'win32' ? '--use-angle=d3d11' : '--use-angle=swiftshader');\n\
 (async()=>{{ const launchOpts = {{headless:true,chromiumSandbox:true,args:['--use-gl=angle',angleArg,'--enable-webgl','--ignore-gpu-blocklist']}}; if (chromeBins[0]) launchOpts.executablePath = chromeBins[0];\n\
 const b=await pw.chromium.launch(launchOpts);\n\
 const ctx=await b.newContext({{viewport:{{width:1280,height:720}},deviceScaleFactor:1,userAgent:'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'}});\n\
 const page=await ctx.newPage();\n\
-await page.goto({:?},{{waitUntil:'networkidle',timeout:30000}});\n\
+const shot = name => page.screenshot({{path:path.join(outDir,name),type:'png'}});\n\
+await page.goto({},{{waitUntil:'networkidle',timeout:30000}});\n\
 await page.waitForTimeout(2400);\n\
 const stageInfo = await page.evaluate((cls) => {{\n\
   let target = null;\n\
@@ -1044,10 +1152,19 @@ const stageInfo = await page.evaluate((cls) => {{\n\
 if (!stageInfo) {{ await b.close(); process.exit(3); }}\n\
 await page.addStyleTag({{content:'body > *:not(:has([data-click-cap-stage])):not([data-click-cap-stage]){{visibility:hidden!important;pointer-events:none!important}} [data-click-cap-stage]{{visibility:visible!important;z-index:99999!important}}'}});\n\
 await page.waitForTimeout(350);\n\
-// Stationary y=0 time-drift baseline (4 samples across 2.85s) so periodic loops never look scroll-reactive\n\
 await page.evaluate(() => window.scrollTo(0, 0));\n\
+if (phase === 'loop') {{\n\
+  await page.waitForTimeout(900);\n\
+  for (let f=0;f<30;f++) {{\n\
+    await shot(`lp_${{String(f).padStart(3,'0')}}.png`);\n\
+    await page.waitForTimeout(66);\n\
+  }}\n\
+  await b.close();\n\
+  return;\n\
+}}\n\
+// Stationary y=0 time-drift baseline (4 samples across 2.85s) so periodic loops never look scroll-reactive\n\
 for (let s=0;s<4;s++) {{\n\
-  await page.screenshot({{path:path.join({:?},`s_${{s}}.png`),type:'png'}});\n\
+  await shot(`s_${{s}}.png`);\n\
   if (s < 3) await page.waitForTimeout(950);\n\
 }}\n\
 const pcts = [0, 17, 33, 50, 67, 83, 100];\n\
@@ -1055,57 +1172,26 @@ for (let i=0;i<pcts.length;i++) {{\n\
   const y = Math.round((stageInfo.maxScroll * pcts[i]) / 100);\n\
   await page.evaluate((yy) => window.scrollTo(0, yy), y);\n\
   await page.waitForTimeout(950);\n\
-  await page.screenshot({{path:path.join({:?},`b_${{i}}.png`),type:'png'}});\n\
+  await shot(`b_${{i}}.png`);\n\
 }}\n\
 const midY = Math.round(stageInfo.maxScroll * 0.40);\n\
 await page.evaluate((yy) => window.scrollTo(0, yy), midY);\n\
 await page.waitForTimeout(550);\n\
 for (let t=0;t<4;t++) {{\n\
-  await page.screenshot({{path:path.join({:?},`t_${{t}}.png`),type:'png'}});\n\
+  await shot(`t_${{t}}.png`);\n\
   await page.waitForTimeout(260);\n\
 }}\n\
-// Return to y=0 to measure pure time-drift baseline vs true scroll reactivity, then capture 30 forward-loop frames\n\
+// Return to y=0 to measure pure time-drift baseline vs true scroll reactivity\n\
 await page.evaluate(() => window.scrollTo(0, 0));\n\
 await page.waitForTimeout(900);\n\
-await page.screenshot({{path:path.join({:?},`b_check0.png`),type:'png'}});\n\
-for (let f=0;f<30;f++) {{\n\
-  await page.screenshot({{path:path.join({:?},`lp_${{String(f).padStart(3,'0')}}.png`),type:'png'}});\n\
-  await page.waitForTimeout(66);\n\
-}}\n\
+await shot('b_check0.png');\n\
 await b.close(); }})().catch(e=>{{console.error(e);process.exit(1);}});\n",
-        stage_cls, url, tmp_dir, tmp_dir, tmp_dir, tmp_dir, tmp_dir
+        js_string(tmp_dir.as_str()), module_dirs, js_string(stage_cls), js_string(url)
     );
 
     let js_path = format!("{}/probe.js", tmp_dir);
-    if std::fs::write(js_path.as_str(), node_script.as_bytes()).is_err() {
-        let _ = std::fs::remove_dir_all(tmp_dir.as_str());
-        return None;
-    }
-
-    let mut ncmd = Command::new("node");
-    ncmd.arg(js_path.as_str());
-    if std::env::var("NODE_PATH").is_err() {
-        if let Ok(home) = std::env::var("HOME") {
-            let candidates = [
-                format!("{}/dev/node_modules", home),
-                "/opt/homebrew/lib/node_modules".to_string(),
-                "/usr/local/lib/node_modules".to_string(),
-            ];
-            let mut np = String::new();
-            for c in &candidates {
-                if std::path::Path::new(c.as_str()).is_dir() {
-                    if !np.is_empty() { np.push(':'); }
-                    np.push_str(c.as_str());
-                }
-            }
-            if !np.is_empty() {
-                ncmd.env("NODE_PATH", np.as_str());
-            }
-        }
-    }
-    let ok = port_render::run_cmd_timeout(ncmd, 75).map(|o| o.status.success()).unwrap_or(false);
-    if !ok {
-        let _ = std::fs::remove_dir_all(tmp_dir.as_str());
+    std::fs::write(js_path.as_str(), node_script.as_bytes()).ok()?;
+    if !run_stage_probe(js_path.as_str(), "probe", 75) {
         return None;
     }
 
@@ -1115,56 +1201,27 @@ await b.close(); }})().catch(e=>{{console.error(e);process.exit(1);}});\n",
     let pcts: [usize; 7] = [0, 17, 33, 50, 67, 83, 100];
     let mut band_rgbs: Vec<Vec<u8>> = Vec::new();
     let mut metrics: Vec<FrameMetrics> = Vec::new();
-
     for i in 0..7usize {
-        let p = format!("{}/b_{}.png", tmp_dir, i);
-        let rgb = match decode_png_rgb24(p.as_str(), w, h) {
-            Some(buf) => buf,
-            None => {
-                let _ = std::fs::remove_dir_all(tmp_dir.as_str());
-                return None;
-            }
-        };
-        let m = analyze_rgb24_frame(&rgb, w, h);
-        metrics.push(m);
+        let rgb = decode_png_rgb24(&format!("{}/b_{}.png", tmp_dir, i), w, h)?;
+        metrics.push(analyze_rgb24_frame(&rgb, w, h));
         band_rgbs.push(rgb);
     }
 
     let mut scroll_delta = 0.0f64;
     for i in 1..metrics.len() {
-        for s in 0..5 {
-            let a = metrics[0].stops[s];
-            let b = metrics[i].stops[s];
-            let d = ((a.0 as f64 - b.0 as f64).abs()
-                + (a.1 as f64 - b.1 as f64).abs()
-                + (a.2 as f64 - b.2 as f64).abs()) / 3.0;
-            if d > scroll_delta { scroll_delta = d; }
-        }
+        scroll_delta = scroll_delta.max(max_stop_delta(&metrics[0], &metrics[i]));
     }
 
     let mut t_frames: Vec<Vec<u8>> = Vec::new();
     for t in 0..4usize {
-        let p = format!("{}/t_{}.png", tmp_dir, t);
-        if let Some(buf) = decode_png_rgb24(p.as_str(), w, h) {
+        if let Some(buf) = decode_png_rgb24(&format!("{}/t_{}.png", tmp_dir, t), w, h) {
             t_frames.push(buf);
         }
     }
-    let (temporal_delta, has_pinpoint_specks) = measure_temporal_motion(&t_frames, w, h);
-    let has_caustics = detect_organic_caustics(&metrics, temporal_delta);
-    let avg_luma = metrics.iter().map(|m| m.avg_luma).sum::<f64>() / (metrics.len() as f64).max(1.0);
-    let avg_vig = metrics.iter().map(|m| m.vignette).sum::<f64>() / (metrics.len() as f64).max(1.0);
 
     // Measure round-trip return delta at y=0 so time-animated canvases are NEVER mistaken for scroll-reactive shaders!
     let return_delta = if let Some(chk_rgb) = decode_png_rgb24(&format!("{}/b_check0.png", tmp_dir), w, h) {
-        let cm = analyze_rgb24_frame(&chk_rgb, w, h);
-        let mut rd = 0.0f64;
-        for s_idx in 0..5 {
-            let a = metrics[0].stops[s_idx];
-            let b = cm.stops[s_idx];
-            let d = ((a.0 as f64 - b.0 as f64).abs() + (a.1 as f64 - b.1 as f64).abs() + (a.2 as f64 - b.2 as f64).abs()) / 3.0;
-            if d > rd { rd = d; }
-        }
-        rd
+        max_stop_delta(&metrics[0], &analyze_rgb24_frame(&chk_rgb, w, h))
     } else {
         scroll_delta
     };
@@ -1183,17 +1240,18 @@ await b.close(); }})().catch(e=>{{console.error(e);process.exit(1);}});\n",
     for group in [&stat_metrics, &t_metrics] {
         for a_i in 0..group.len() {
             for b_i in (a_i + 1)..group.len() {
-                for s_idx in 0..5 {
-                    let a = group[a_i].stops[s_idx];
-                    let b = group[b_i].stops[s_idx];
-                    let d = ((a.0 as f64 - b.0 as f64).abs() + (a.1 as f64 - b.1 as f64).abs() + (a.2 as f64 - b.2 as f64).abs()) / 3.0;
-                    if d > time_baseline { time_baseline = d; }
-                }
+                time_baseline = time_baseline.max(max_stop_delta(&group[a_i], &group[b_i]));
             }
         }
     }
+
     // Emit Scroll-Driven Zero-JS GPU Shader Stage ONLY when genuinely scroll-reactive (exceeds stationary time-drift & returns at y=0!)
     if is_true_scroll_reactive(scroll_delta, time_baseline, return_delta) {
+        let (temporal_delta, has_pinpoint_specks) = measure_temporal_motion(&t_frames, w, h);
+        let has_caustics = detect_organic_caustics(&metrics, temporal_delta);
+        let avg_luma = metrics.iter().map(|m| m.avg_luma).sum::<f64>() / (metrics.len() as f64).max(1.0);
+        let avg_vig = metrics.iter().map(|m| m.vignette).sum::<f64>() / (metrics.len() as f64).max(1.0);
+
         let mut bands: Vec<ShaderBand> = Vec::new();
         for i in 0..7usize {
             let m = &metrics[i];
@@ -1201,13 +1259,12 @@ await b.close(); }})().catch(e=>{{console.error(e);process.exit(1);}});\n",
             let mut residual_strength = 0.0f64;
 
             if m.grid_residual_rms >= 2.05 && m.grid_max_delta >= 5.5 {
-                let rel_file = format!("public/_click/stage-band-{}.webp", pcts[i]);
-                if check_no_symlink_ancestors(out_dir, rel_file.as_str()).is_ok() {
-                    let rgba = build_spatial_residual_rgba(&band_rgbs[i], w, h, m);
-                    let out_webp = format!("{}/{}", out_dir, rel_file);
-                    let tmp_raw = format!("{}/res_{}.rgba", tmp_dir, i);
-                    if encode_rgba_to_webp(&rgba, w, h, tmp_raw.as_str(), out_webp.as_str(), 72) {
-                        residual_rel = format!("/_click/stage-band-{}.webp", pcts[i]);
+                let rgba = build_spatial_residual_rgba(&band_rgbs[i], w, h, m);
+                let tmp_raw = format!("{}/res_{}.rgba", tmp_dir, i);
+                let tmp_webp = format!("{}/res_{}.webp", tmp_dir, i);
+                if encode_rgba_to_webp(&rgba, w, h, tmp_raw.as_str(), tmp_webp.as_str(), 72) {
+                    if let Some(rel) = publish_stage_media(tmp_webp.as_str(), out_dir, "webp") {
+                        residual_rel = rel;
                         residual_strength = clamp_f64(0.92 + (m.grid_residual_rms - 2.05) * 0.04, 0.92, 1.00);
                     }
                 }
@@ -1227,39 +1284,29 @@ await b.close(); }})().catch(e=>{{console.error(e);process.exit(1);}});\n",
         // Gate every ambient effect strictly on detected signal (zero hardcoded ocean effects for non-ocean canvases!)
         let has_particles = has_pinpoint_specks && has_caustics;
         let has_shadow = has_caustics && avg_luma < 85.0 && temporal_delta >= 0.08;
-        let _ = std::fs::remove_dir_all(tmp_dir.as_str());
-        return Some(build_scroll_shader_stage(&bands, avg_vig, has_caustics, has_particles, has_shadow));
+        let stage = build_scroll_shader_stage(&bands, avg_vig, has_caustics, has_particles, has_shadow);
+        prune_stale_stage_media(stage_dir.as_str(), &stage.assets_written);
+        return Some(stage);
     }
 
     // Non-scroll-reactive single-scene canvas: build a TRUE seamless forward crossfade loop (ZERO ping-pong reverse!)
-    if check_no_symlink_ancestors(out_dir, "public/_click/stage-canvas-still.webp").is_err()
-        || check_no_symlink_ancestors(out_dir, "public/_click/stage-canvas.webp").is_err()
-    {
-        let _ = std::fs::remove_dir_all(tmp_dir.as_str());
-        return None;
-    }
-
-    // Load 36 loop frames if captured, else fall back to temporal sample frames
+    // from 30 dedicated loop frames, else fall back to the temporal sample frames
     let lw: usize = 960;
     let lh: usize = 540;
     let mut loop_rgbs: Vec<Vec<u8>> = Vec::new();
-    for f in 0..30usize {
-        let p = format!("{}/lp_{:03}.png", tmp_dir, f);
-        if std::path::Path::new(p.as_str()).is_file() {
-            if let Some(buf) = decode_png_rgb24(p.as_str(), lw, lh) {
+    if run_stage_probe(js_path.as_str(), "loop", 60) {
+        for f in 0..30usize {
+            if let Some(buf) = decode_png_rgb24(&format!("{}/lp_{:03}.png", tmp_dir, f), lw, lh) {
                 loop_rgbs.push(buf);
             }
         }
     }
-    let blended = if loop_rgbs.len() >= 18 {
-        build_forward_xfade_frames(&loop_rgbs, 6)
-    } else {
-        t_frames.clone()
-    };
-    let (fw, fh) = if loop_rgbs.len() >= 18 { (lw, lh) } else { (w, h) };
+    let has_loop = loop_rgbs.len() >= 18;
+    let (fw, fh) = if has_loop { (lw, lh) } else { (w, h) };
+    let blended = if has_loop { build_forward_xfade_frames(&loop_rgbs, 6) } else { t_frames };
 
-    let still_webp = format!("{}/stage-canvas-still.webp", stage_dir);
-    let anim_webp = format!("{}/stage-canvas.webp", stage_dir);
+    let still_webp = format!("{}/still.webp", tmp_dir);
+    let anim_webp = format!("{}/anim.webp", tmp_dir);
     let b0_png = format!("{}/b_0.png", tmp_dir);
     let mut cw = Command::new("cwebp");
     cw.args(["-quiet", "-q", "82", b0_png.as_str(), "-o", still_webp.as_str()]);
@@ -1273,33 +1320,36 @@ await b.close(); }})().catch(e=>{{console.error(e);process.exit(1);}});\n",
             frame_pngs.push(out_png);
         }
     }
-
-    let mut anim_ok = false;
-    if !frame_pngs.is_empty() {
-        let mut iw = Command::new("img2webp");
-        let dur_ms = if frame_pngs.len() >= 12 { "67" } else { "140" };
-        iw.args(["-loop", "0", "-d", dur_ms, "-lossy", "-q", "76", "-m", "4"]);
-        for fp in &frame_pngs {
-            iw.arg(fp.as_str());
-        }
-        iw.args(["-o", anim_webp.as_str()]);
-        anim_ok = port_render::run_cmd_timeout(iw, 35).map(|o| o.status.success()).unwrap_or(false);
+    if !still_ok || frame_pngs.is_empty() {
+        return None;
     }
-    let _ = std::fs::remove_dir_all(tmp_dir.as_str());
 
-    if still_ok && anim_ok {
-        let html = format!(
-            "<picture class=\"click-stage-pic\" aria-hidden=\"true\"><source media=\"(prefers-reduced-motion:reduce)\" srcset=\"/_click/stage-canvas-still.webp\"><img class=\"click-stage-video\" src=\"/_click/stage-canvas.webp\" alt=\"\" width=\"{}\" height=\"{}\" decoding=\"async\" fetchpriority=\"low\"/></picture>",
-            fw, fh
-        );
-        let css = ".click-stage-pic,.click-stage-video{position:absolute;inset:0;width:100%!important;height:100%!important;max-width:none!important;object-fit:cover!important;pointer-events:none;opacity:1}\n".to_string();
-        return Some(ShaderStageResult {
-            html,
-            css,
-            needs_media_csp: false,
-            mode: "forward-loop".to_string(),
-            assets_written: vec!["/_click/stage-canvas.webp".to_string(), "/_click/stage-canvas-still.webp".to_string()],
-        });
+    let mut iw = Command::new("img2webp");
+    let dur_ms = if frame_pngs.len() >= 12 { "67" } else { "140" };
+    iw.args(["-loop", "0", "-d", dur_ms, "-lossy", "-q", "76", "-m", "4"]);
+    for fp in &frame_pngs {
+        iw.arg(fp.as_str());
     }
-    None
+    iw.args(["-o", anim_webp.as_str()]);
+    if !port_render::run_cmd_timeout(iw, 35).map(|o| o.status.success()).unwrap_or(false) {
+        return None;
+    }
+
+    let still_url = publish_stage_media(still_webp.as_str(), out_dir, "webp")?;
+    let anim_url = publish_stage_media(anim_webp.as_str(), out_dir, "webp")?;
+    let assets_written = vec![anim_url.clone(), still_url.clone()];
+    prune_stale_stage_media(stage_dir.as_str(), &assets_written);
+
+    let html = format!(
+        "<picture class=\"click-stage-pic\" aria-hidden=\"true\"><source media=\"(prefers-reduced-motion:reduce)\" srcset=\"{}\"><img class=\"click-stage-video\" src=\"{}\" alt=\"\" width=\"{}\" height=\"{}\" decoding=\"async\" fetchpriority=\"low\"/></picture>",
+        still_url, anim_url, fw, fh
+    );
+    let css = ".click-stage-pic,.click-stage-video{position:absolute;inset:0;width:100%!important;height:100%!important;max-width:none!important;object-fit:cover!important;pointer-events:none;opacity:1}\n".to_string();
+    Some(ShaderStageResult {
+        html,
+        css,
+        needs_media_csp: false,
+        mode: "forward-loop".to_string(),
+        assets_written,
+    })
 }

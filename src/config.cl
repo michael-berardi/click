@@ -1,17 +1,21 @@
-// Project configuration parser for click.toml with strict safety validation.
+// Project configuration parser for click.toml with strict cross-platform safety validation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone)]
 pub struct SiteConfig {
     pub name: String,
     pub site_url: String,
+    pub site_url_explicit: bool,
+    pub base_path: String,
     pub src_dir: String,
     pub public_dir: String,
     pub out_dir: String,
+    pub deploy_target: String,
     pub default_lang: String,
     pub trailing_slash: String,
     pub allow_unsafe_scripts: bool,
+    pub turnstile: bool,
     pub inline_css: bool,
     pub purge_css: bool,
     pub preload_fonts: bool,
@@ -23,12 +27,15 @@ pub struct SiteConfig {
     pub csp_extra_style: String,
     pub csp_extra_connect: String,
     pub csp_extra_media: String,
+    pub csp_extra_frame: String,
+    pub csp_extra_script: String,
     pub csp_extra_form_action: String,
     pub forms: HashMap<String, String>,
     pub hsts: bool,
     pub hsts_preload: bool,
     pub generate_sitemap: bool,
     pub generate_robots: bool,
+    pub generate_rss: bool,
     pub generate_cf_headers: bool,
 }
 
@@ -37,12 +44,16 @@ impl SiteConfig {
         SiteConfig {
             name: "click-site".to_string(),
             site_url: "http://127.0.0.1:4321".to_string(),
+            site_url_explicit: false,
+            base_path: String::new(),
             src_dir: "src".to_string(),
             public_dir: "public".to_string(),
             out_dir: "dist".to_string(),
+            deploy_target: "all".to_string(),
             default_lang: "en".to_string(),
             trailing_slash: "always".to_string(),
             allow_unsafe_scripts: false,
+            turnstile: false,
             inline_css: true,
             purge_css: true,
             preload_fonts: true,
@@ -54,38 +65,136 @@ impl SiteConfig {
             csp_extra_style: String::new(),
             csp_extra_connect: String::new(),
             csp_extra_media: String::new(),
+            csp_extra_frame: String::new(),
+            csp_extra_script: String::new(),
             csp_extra_form_action: String::new(),
             forms: HashMap::new(),
             hsts: true,
             hsts_preload: false,
             generate_sitemap: true,
             generate_robots: true,
+            generate_rss: false,
             generate_cf_headers: true,
         }
     }
 }
 
-fn unquote(raw: &str) -> String {
+/// Strip a leading UTF-8 BOM if present.
+pub fn strip_bom(s: &str) -> &str {
+    s.strip_prefix('\u{feff}').unwrap_or(s)
+}
+
+/// Check whether a single path segment is portable and safe on macOS, Linux, AND Windows.
+pub fn is_safe_path_segment(seg: &str) -> bool {
+    if seg.is_empty() || seg == "." || seg == ".." {
+        return false;
+    }
+    if seg.ends_with('.') || seg.ends_with(' ') {
+        return false;
+    }
+    for ch in seg.chars() {
+        let code = ch as u32;
+        if code < 0x20 || ch == '\x7f' {
+            return false;
+        }
+        if matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+            return false;
+        }
+    }
+    // Reject Windows reserved device names (with or without extensions, e.g. NUL, con.txt, COM1.html)
+    let stem = seg.split('.').next().unwrap_or(seg).to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+        | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+        | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    ) {
+        return false;
+    }
+    true
+}
+
+/// Extract a canonical serialized origin (`scheme://host[:port]`) from an HTTP(S) URL,
+/// handling query-without-path (`https://api.example.com?a=1`) and fragments cleanly.
+pub fn extract_origin(raw: &str) -> Option<String> {
     let t = raw.trim();
-    if t.len() >= 2 && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\''))) {
-        t[1..t.len() - 1].to_string()
+    let (scheme, rest) = if let Some(r) = t.strip_prefix("https://") {
+        ("https", r)
+    } else if let Some(r) = t.strip_prefix("http://") {
+        ("http", r)
     } else {
-        t.to_string()
+        return None;
+    };
+    let end = rest.find(|c| c == '/' || c == '?' || c == '#').unwrap_or(rest.len());
+    let auth = &rest[..end];
+    if auth.is_empty() || auth.contains('@') || auth.bytes().any(|b| b <= 0x20 || b == b'\\') {
+        return None;
+    }
+    Some(format!("{}://{}", scheme, auth))
+}
+
+fn unquote(raw: &str) -> Result<String, String> {
+    let t = raw.trim();
+    if t.starts_with('"') {
+        if t.len() < 2 || !t.ends_with('"') {
+            return Err(format!("unterminated double-quoted string '{}'", t));
+        }
+        let inner = &t[1..t.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some(other) => { out.push('\\'); out.push(other); }
+                    None => return Err("trailing escape in double-quoted string".to_string()),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        Ok(out)
+    } else if t.starts_with('\'') {
+        if t.len() < 2 || !t.ends_with('\'') {
+            return Err(format!("unterminated single-quoted string '{}'", t));
+        }
+        Ok(t[1..t.len() - 1].to_string())
+    } else {
+        Ok(t.to_string())
     }
 }
 
 fn strip_inline_comment(s: &str) -> String {
     let mut in_dq = false;
     let mut in_sq = false;
+    let mut esc = false;
     let mut out = String::new();
     for ch in s.chars() {
-        if ch == '"' && !in_sq {
-            in_dq = !in_dq;
+        if in_dq {
             out.push(ch);
-        } else if ch == '\'' && !in_dq {
-            in_sq = !in_sq;
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_dq = false;
+            }
+        } else if in_sq {
             out.push(ch);
-        } else if ch == '#' && !in_dq && !in_sq {
+            if ch == '\'' {
+                in_sq = false;
+            }
+        } else if ch == '"' {
+            in_dq = true;
+            out.push(ch);
+        } else if ch == '\'' {
+            in_sq = true;
+            out.push(ch);
+        } else if ch == '#' {
             break;
         } else {
             out.push(ch);
@@ -103,12 +212,12 @@ pub fn validate_csp_token(label: &str, val: &str) -> Result<(), String> {
 
 pub fn validate_rel_dir(label: &str, dir: &str) -> Result<(), String> {
     let d = dir.trim();
-    if d.is_empty() || d == "." || d == ".." || d.starts_with('/') || d.contains('\\') || d.contains('\0') {
+    if d.is_empty() || d == "." || d == ".." || d.starts_with('/') || d.contains('\\') || d.contains('\0') || d.contains(':') {
         return Err(format!("click.toml: {} '{}' must be a safe relative subdirectory", label, dir));
     }
     for seg in d.split('/') {
-        if seg == "." || seg == ".." || seg.is_empty() {
-            return Err(format!("click.toml: {} '{}' contains unsafe path segment", label, dir));
+        if !is_safe_path_segment(seg) {
+            return Err(format!("click.toml: {} '{}' contains unsafe or non-portable path segment '{}'", label, dir, seg));
         }
     }
     Ok(())
@@ -117,11 +226,18 @@ pub fn validate_rel_dir(label: &str, dir: &str) -> Result<(), String> {
 pub fn load_config_checked(project_dir: &str) -> Result<SiteConfig, String> {
     let mut cfg = SiteConfig::defaults();
     let path = format!("{}/click.toml", project_dir);
-    let text = match std::fs::read_to_string(path.as_str()) {
+    let raw_text = match std::fs::read_to_string(path.as_str()) {
         Ok(t) => t,
-        Err(_) => return Ok(cfg),
+        Err(e) => {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                return Ok(cfg);
+            }
+            return Err(format!("click.toml: cannot read {}: {}", path, e));
+        }
     };
+    let text = strip_bom(raw_text.as_str());
     let mut section = String::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
     for (ln, raw_line) in text.lines().enumerate() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -136,12 +252,32 @@ pub fn load_config_checked(project_dir: &str) -> Result<SiteConfig, String> {
         };
         let key = k.trim();
         let val_str = strip_inline_comment(v);
-        let val = unquote(val_str.as_str());
+        let val = unquote(val_str.as_str()).map_err(|e| format!("click.toml:{}: {}", ln + 1, e))?;
         let full_key = if section.is_empty() {
             key.to_string()
         } else {
             format!("{}.{}", section, key)
         };
+        let canon_key = match full_key.as_str() {
+            "name" => "site.name".to_string(),
+            "site_url" | "url" => "site.url".to_string(),
+            "default_lang" => "site.lang".to_string(),
+            "base_path" => "site.base_path".to_string(),
+            "src_dir" => "build.src_dir".to_string(),
+            "public_dir" => "build.public_dir".to_string(),
+            "out_dir" => "build.out_dir".to_string(),
+            "deploy_target" => "build.deploy_target".to_string(),
+            "inline_css" => "build.inline_css".to_string(),
+            "purge_css" => "build.purge_css".to_string(),
+            "preload_fonts" => "build.preload_fonts".to_string(),
+            "minify" => "build.minify".to_string(),
+            "precompress" => "build.precompress".to_string(),
+            "trailing_slash" => "build.trailing_slash".to_string(),
+            other => other.to_string(),
+        };
+        if !seen_keys.insert(canon_key.clone()) {
+            return Err(format!("click.toml:{}: duplicate config key '{}'", ln + 1, full_key));
+        }
         let parse_bool = |s: &str| -> Result<bool, String> {
             if s == "true" { Ok(true) }
             else if s == "false" { Ok(false) }
@@ -149,11 +285,31 @@ pub fn load_config_checked(project_dir: &str) -> Result<SiteConfig, String> {
         };
         match full_key.as_str() {
             "site.name" | "name" => cfg.name = val,
-            "site.url" | "site_url" | "url" => cfg.site_url = val.trim_end_matches('/').to_string(),
+            "site.url" | "site_url" | "url" => {
+                cfg.site_url = val.trim_end_matches('/').to_string();
+                cfg.site_url_explicit = true;
+            }
             "site.lang" | "default_lang" => cfg.default_lang = val,
+            "site.base_path" | "base_path" => {
+                let bp = val.trim().trim_end_matches('/').to_string();
+                if !bp.is_empty() && !bp.starts_with('/') {
+                    return Err(format!("click.toml:{}: base_path '{}' must start with '/'", ln + 1, val));
+                }
+                if bp.contains("..") || bp.contains('\\') || bp.contains('\0') {
+                    return Err(format!("click.toml:{}: invalid base_path '{}'", ln + 1, val));
+                }
+                cfg.base_path = bp;
+            }
             "build.src_dir" | "src_dir" => cfg.src_dir = val,
             "build.public_dir" | "public_dir" => cfg.public_dir = val,
             "build.out_dir" | "out_dir" => cfg.out_dir = val,
+            "build.deploy_target" | "deploy_target" => {
+                let dt = val.to_ascii_lowercase();
+                if !matches!(dt.as_str(), "all" | "cloudflare" | "aws" | "local") {
+                    return Err(format!("click.toml:{}: deploy_target must be 'all', 'cloudflare', 'aws', or 'local'", ln + 1));
+                }
+                cfg.deploy_target = dt;
+            }
             "build.inline_css" | "inline_css" => cfg.inline_css = parse_bool(val.as_str())?,
             "build.purge_css" | "purge_css" => cfg.purge_css = parse_bool(val.as_str())?,
             "build.preload_fonts" | "preload_fonts" => cfg.preload_fonts = parse_bool(val.as_str())?,
@@ -165,6 +321,7 @@ pub fn load_config_checked(project_dir: &str) -> Result<SiteConfig, String> {
             }
             "build.sitemap" => cfg.generate_sitemap = parse_bool(val.as_str())?,
             "build.robots" => cfg.generate_robots = parse_bool(val.as_str())?,
+            "build.rss" => cfg.generate_rss = parse_bool(val.as_str())?,
             "build.cf_headers" => cfg.generate_cf_headers = parse_bool(val.as_str())?,
             "build.trailing_slash" | "trailing_slash" => {
                 if val != "always" && val != "never" {
@@ -174,6 +331,7 @@ pub fn load_config_checked(project_dir: &str) -> Result<SiteConfig, String> {
             }
             "security.zero_js" => cfg.allow_unsafe_scripts = !parse_bool(val.as_str())?,
             "security.allow_unsafe_scripts" => cfg.allow_unsafe_scripts = parse_bool(val.as_str())?,
+            "security.turnstile" => cfg.turnstile = parse_bool(val.as_str())?,
             "security.hsts" => cfg.hsts = parse_bool(val.as_str())?,
             "security.hsts_preload" => cfg.hsts_preload = parse_bool(val.as_str())?,
             "security.csp_extra_img" => { validate_csp_token("csp_extra_img", val.as_str())?; cfg.csp_extra_img = val; }
@@ -181,16 +339,24 @@ pub fn load_config_checked(project_dir: &str) -> Result<SiteConfig, String> {
             "security.csp_extra_style" => { validate_csp_token("csp_extra_style", val.as_str())?; cfg.csp_extra_style = val; }
             "security.csp_extra_connect" => { validate_csp_token("csp_extra_connect", val.as_str())?; cfg.csp_extra_connect = val; }
             "security.csp_extra_media" => { validate_csp_token("csp_extra_media", val.as_str())?; cfg.csp_extra_media = val; }
+            "security.csp_extra_frame" => { validate_csp_token("csp_extra_frame", val.as_str())?; cfg.csp_extra_frame = val; }
+            "security.csp_extra_script" => { validate_csp_token("csp_extra_script", val.as_str())?; cfg.csp_extra_script = val; }
             "security.csp_extra_form_action" => { validate_csp_token("csp_extra_form_action", val.as_str())?; cfg.csp_extra_form_action = val; }
             _ if section == "forms" => {
                 let vlow = val.trim().to_ascii_lowercase();
                 if vlow.starts_with("javascript:") || vlow.starts_with("data:") || vlow.starts_with("vbscript:") || val.contains('\r') || val.contains('\n') || val.contains('"') || val.contains('\'') || val.contains('<') {
                     return Err(format!("click.toml:{}: unsafe form action '{}'", ln + 1, val));
                 }
-                let clean_k = unquote(key);
+                let clean_k = unquote(key).map_err(|e| format!("click.toml:{}: {}", ln + 1, e))?;
                 cfg.forms.insert(clean_k, val);
             }
             _ => return Err(format!("click.toml:{}: unknown config key '{}'", ln + 1, full_key)),
+        }
+    }
+    if !cfg.allow_unsafe_scripts && !cfg.csp_extra_script.is_empty() {
+        let low = cfg.csp_extra_script.to_ascii_lowercase();
+        if low.contains("unsafe-inline") || low.contains("unsafe-eval") || low.contains('*') {
+            return Err("click.toml: security.csp_extra_script forbids 'unsafe-inline', 'unsafe-eval', and '*' in strict mode".to_string());
         }
     }
     validate_rel_dir("build.src_dir", cfg.src_dir.as_str())?;

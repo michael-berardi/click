@@ -3,12 +3,16 @@
 //   1. Live/SSR snapshot port: `click port https://site.example [out] [--routes /,/work,...]`
 //      or `click port <astro-or-next-dir> [out] --from-url https://site.example`
 //   2. Prebuilt output port: auto-detects `dist/client`, `dist`, or `out` inside local Astro/Next.js repos,
-//      preserving inline/external CSS, fonts, images, JSON-LD, and `lang`.
+//      preserving inline/external CSS, fonts, images, media, JSON-LD, head metadata, and each page's
+//      own `lang`, `dir`, class, and theme.
 //   3. Direct source port: converts `.astro` and Next.js App/Pages Router `.tsx`/`.jsx` templates.
 //
 // Security invariants:
 // - Same-origin manual redirect handling (`curl -q --globoff --max-filesize`, NO `-L`, max 5 hops);
-//   rejects cross-origin redirects and private/loopback redirect targets when source is public.
+//   rejects cross-origin redirects and private/loopback redirect targets when source is public, and always
+//   refuses metadata, link-local, multicast, and disguised (octal/hex/decimal/IPv4-mapped) addresses.
+// - Writes only into an empty folder or an existing Click/port output folder (unless `force`), never into
+//   a folder that overlaps the source project.
 // - Rejects symlinks everywhere (source root, public dir, and all walked files).
 // - Sanitizes all TOML, frontmatter, and layout values against newline/control/quote/`{` injection.
 // - Escapes every `{` in ported body HTML as `&#123;` so Click's `{expr}` never runs on ported text.
@@ -32,6 +36,8 @@ pub struct PortOptions {
     pub strict: bool,
     pub capture_canvas: bool,
     pub form_action: String,
+    /// Port into a non-empty folder that Click did not create.
+    pub force: bool,
 }
 
 impl PortOptions {
@@ -39,12 +45,13 @@ impl PortOptions {
         PortOptions {
             from_url: String::new(),
             routes_csv: String::new(),
-            max_pages: 12,
+            max_pages: 0, // 0 = every discovered page
             use_sitemap: false,
             use_render: true,
             strict: false,
             capture_canvas: false,
             form_action: String::new(),
+            force: false,
         }
     }
 }
@@ -59,7 +66,17 @@ pub struct PortReport {
     pub zero_js_widgets: usize,
     pub css_bytes: usize,
     pub warnings: Vec<String>,
+    /// Behavior that has no zero-JS equivalent in the output: inert buttons, islands kept as static HTML, skipped routes.
+    pub gaps: Vec<String>,
     pub out_dir: String,
+}
+
+/// File that marks a folder as port output, so an interrupted port can be run again.
+const PORT_MARKER: &str = ".click-port-marker";
+
+/// `max_pages == 0` means no limit.
+fn page_limit(max_pages: usize) -> usize {
+    if max_pages == 0 { usize::MAX } else { max_pages }
 }
 
 fn ensure_parent(path: &str) -> Result<(), String> {
@@ -123,6 +140,9 @@ fn is_asset_ext(path: &str) -> bool {
         || l.ends_with(".jpg") || l.ends_with(".jpeg") || l.ends_with(".svg")
         || l.ends_with(".ico") || l.ends_with(".woff2") || l.ends_with(".woff")
         || l.ends_with(".gif") || l.ends_with(".webmanifest") || l.ends_with(".csv") || l.ends_with(".pdf")
+        || l.ends_with(".ttf") || l.ends_with(".otf") || l.ends_with(".eot") || l.ends_with(".vtt")
+        || l.ends_with(".mp4") || l.ends_with(".webm") || l.ends_with(".m4v") || l.ends_with(".mov") || l.ends_with(".ogv")
+        || l.ends_with(".mp3") || l.ends_with(".wav") || l.ends_with(".ogg") || l.ends_with(".m4a")
 }
 
 fn is_http_url(s: &str) -> bool {
@@ -155,41 +175,196 @@ fn host_of_origin(origin: &str) -> String {
     }
 }
 
-fn is_private_host(host: &str) -> bool {
-    let h = host.trim().to_ascii_lowercase();
-    if h.is_empty() || h == "localhost" || h.ends_with(".localhost") || h == "0.0.0.0" || h == "[::1]" || h == "[::]" {
-        return true;
-    }
-    if h.starts_with("127.") || h.starts_with("10.") || h.starts_with("169.254.") || h.starts_with("192.168.") || h.starts_with("0.") {
-        return true;
-    }
-    if let Some(rest) = h.strip_prefix("172.") {
-        if let Some(oct) = rest.split('.').next() {
-            if let Ok(n) = oct.parse::<u8>() {
-                if n >= 16 && n <= 31 { return true; }
-            }
-        }
-    }
-    if h.starts_with("[fc") || h.starts_with("[fd") || h.starts_with("[fe80") {
-        return true;
-    }
-    false
+/// How far a host may be fetched.
+#[derive(Clone, Copy, PartialEq)]
+enum HostClass {
+    Public,
+    /// Loopback, private, or local-only names: allowed only when the operator named that origin as the source.
+    Private,
+    /// Metadata, link-local, multicast, reserved, or disguised addresses: never fetched.
+    Forbidden,
 }
 
-/// Sanitize a string for single-line TOML / Click frontmatter / HTML attribute values (M2 & M3).
+/// Read an IPv4 host the way C resolvers do (1 to 4 parts, each decimal, 0octal, or 0xhex).
+/// Returns the address and whether it was written as a plain dotted quad.
+fn parse_ipv4_loose(host: &str) -> Option<(u32, bool)> {
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut plain = parts.len() == 4;
+    let mut nums: Vec<u64> = Vec::new();
+    for p in &parts {
+        let (digits, radix) = if let Some(hex) = p.strip_prefix("0x") {
+            plain = false;
+            (if hex.is_empty() { "0" } else { hex }, 16u32)
+        } else if p.len() > 1 && p.starts_with('0') {
+            plain = false;
+            (&p[1..], 8u32)
+        } else {
+            (*p, 10u32)
+        };
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        nums.push(u64::from_str_radix(digits, radix).ok()?);
+    }
+    let last = nums.len() - 1;
+    let mut addr: u64 = 0;
+    for (i, v) in nums.iter().enumerate() {
+        if i < last {
+            if *v > 255 { return None; }
+            addr |= *v << (24 - 8 * (i as u64));
+        } else {
+            let room = 8 * (4 - last as u64);
+            if *v >= (1u64 << room) { return None; }
+            addr |= *v;
+        }
+    }
+    Some((addr as u32, plain))
+}
+
+fn classify_ipv4(addr: u32) -> HostClass {
+    let a = (addr >> 24) as u8;
+    let b = ((addr >> 16) & 0xff) as u8;
+    let c = ((addr >> 8) & 0xff) as u8;
+    // "This network", link-local including cloud metadata (169.254.169.254), multicast, reserved, broadcast
+    if a == 0 || (a == 169 && b == 254) || a >= 224 {
+        return HostClass::Forbidden;
+    }
+    if addr == 0x6464_64c8 {
+        return HostClass::Forbidden; // 100.100.100.200, a cloud metadata address inside the CGNAT range
+    }
+    if a == 127 || a == 10 || (a == 192 && b == 168) || (a == 172 && b >= 16 && b <= 31) {
+        return HostClass::Private;
+    }
+    // CGNAT 100.64/10, IETF 192.0.0/24, benchmarking 198.18/15
+    if (a == 100 && b >= 64 && b <= 127) || (a == 192 && b == 0 && c == 0) || (a == 198 && (b == 18 || b == 19)) {
+        return HostClass::Private;
+    }
+    HostClass::Public
+}
+
+fn classify_ipv6(seg: &[u16; 8]) -> HostClass {
+    let zero_to = |n: usize| -> bool { seg.iter().take(n).all(|s| *s == 0) };
+    if zero_to(7) && seg[7] == 1 {
+        return HostClass::Private; // ::1
+    }
+    // Forms that carry an IPv4 address (::a.b.c.d, ::ffff:a.b.c.d, 64:ff9b::/96, 2002::/16) hide the real target
+    if zero_to(6) || (zero_to(5) && seg[5] == 0xffff) || (zero_to(4) && seg[4] == 0xffff && seg[5] == 0)
+        || (seg[0] == 0x64 && seg[1] == 0xff9b) || seg[0] == 0x2002
+    {
+        return HostClass::Forbidden;
+    }
+    if seg[0] == 0xfd00 && seg[1] == 0x0ec2 {
+        return HostClass::Forbidden; // fd00:ec2::254, cloud metadata
+    }
+    if seg[0] & 0xffc0 == 0xfe80 || seg[0] & 0xff00 == 0xff00 {
+        return HostClass::Forbidden; // link-local fe80::/10 and multicast ff00::/8
+    }
+    if seg[0] & 0xfe00 == 0xfc00 || seg[0] & 0xffc0 == 0xfec0 {
+        return HostClass::Private; // unique local fc00::/7 and old site-local
+    }
+    HostClass::Public
+}
+
+fn classify_host(host: &str) -> HostClass {
+    let lowered = host.trim().to_ascii_lowercase();
+    if let Some(inner) = lowered.strip_prefix('[') {
+        let Some(addr) = inner.strip_suffix(']') else { return HostClass::Forbidden; };
+        return match addr.parse::<std::net::Ipv6Addr>() {
+            Ok(ip) => classify_ipv6(&ip.segments()),
+            Err(_) => HostClass::Forbidden, // includes zone ids such as fe80::1%en0
+        };
+    }
+    let h = lowered.trim_end_matches('.');
+    if h.is_empty() {
+        return HostClass::Forbidden;
+    }
+    // Percent-escapes and non-ASCII digits or dots are decoded by the resolver into another host
+    for ch in h.chars() {
+        let hidden = if ch.is_ascii() {
+            !(ch.is_ascii_alphanumeric() || ch == '-' || ch == '.' || ch == '_')
+        } else {
+            ch.is_numeric() || matches!(ch, '\u{3002}' | '\u{ff0e}' | '\u{ff61}')
+        };
+        if hidden { return HostClass::Forbidden; }
+    }
+    if let Some((addr, plain)) = parse_ipv4_loose(h) {
+        return if plain { classify_ipv4(addr) } else { HostClass::Forbidden };
+    }
+    // A name whose last label is a number is an address to the resolver, never a real domain
+    let tail = h.rsplit('.').next().unwrap_or("");
+    if tail.bytes().all(|b| b.is_ascii_digit()) || tail.starts_with("0x") {
+        return HostClass::Forbidden;
+    }
+    if h == "metadata.google.internal" || h == "metadata.goog" {
+        return HostClass::Forbidden;
+    }
+    if h == "localhost" || !h.contains('.') {
+        return HostClass::Private;
+    }
+    for suffix in [".localhost", ".local", ".internal", ".localdomain", ".home.arpa"] {
+        if h.ends_with(suffix) { return HostClass::Private; }
+    }
+    HostClass::Public
+}
+
+/// True when `host` is anything but a public host.
+pub fn is_private_host(host: &str) -> bool {
+    classify_host(host) != HostClass::Public
+}
+
+/// True when `host` must never be fetched, even when the operator typed it.
+pub fn is_forbidden_host(host: &str) -> bool {
+    classify_host(host) == HostClass::Forbidden
+}
+
+fn check_fetch_origin(origin: &str) -> Result<(), String> {
+    let host = host_of_origin(origin);
+    if origin.is_empty() || is_forbidden_host(host.as_str()) {
+        return Err(format!("refused unsafe host '{}' (metadata, link-local, multicast, or disguised address)", host));
+    }
+    Ok(())
+}
+
+/// Collapse control characters and whitespace runs so a value fits on one line. Quotes and backslashes stay.
+fn collapse_single_line(raw: &str) -> String {
+    let spaced: String = raw.chars().map(|ch| if (ch as u32) < 0x20 || ch as u32 == 0x7f { ' ' } else { ch }).collect();
+    spaced.split_whitespace().collect::<Vec<&str>>().join(" ")
+}
+
+/// Sanitize a string for places that cannot escape quotes (M2 & M3): one line, without `"` or `\`.
+/// Text that must keep its quotes goes through `escape_quoted_value` or `security::escape_html` instead.
 pub fn sanitize_single_line(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        let code = ch as u32;
-        if code < 0x20 || code == 0x7f {
-            out.push(' ');
-        } else if ch == '"' || ch == '\\' {
-            out.push(' ');
+    collapse_single_line(raw.replace('"', " ").replace('\\', " ").as_str())
+}
+
+/// Escape text for a double-quoted frontmatter or TOML value, keeping its quotes (`"` becomes `\"`).
+/// The reader also turns `\n` into a line break, so a backslash directly before `n`, `r`, or `t` becomes a space.
+pub fn escape_quoted_value(raw: &str) -> String {
+    let line = collapse_single_line(raw);
+    let mut out = String::with_capacity(line.len() + 8);
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            out.push_str("\\\"");
+        } else if ch == '\\' {
+            if matches!(chars.peek(), Some('n') | Some('r') | Some('t')) {
+                out.push(' ');
+            } else {
+                out.push_str("\\\\");
+            }
         } else {
             out.push(ch);
         }
     }
-    out.split_whitespace().collect::<Vec<&str>>().join(" ")
+    out
+}
+
+/// Drop characters that could end a CSS declaration, block, or `<style>` element.
+fn safe_css_fragment(raw: &str) -> String {
+    raw.chars().filter(|c| !matches!(*c, '{' | '}' | ';' | '<') && (*c as u32) >= 0x20).collect()
 }
 
 /// Strictly validate BCP-47 language tag (M2).
@@ -216,11 +391,68 @@ fn sanitize_attr_token_list(raw: &str) -> String {
     out
 }
 
+/// Largest response body accepted from the source site.
+const MAX_FETCH_BYTES: usize = 26_214_400;
+
+struct HttpReply {
+    status: u16,
+    headers: String,
+    body_start: usize,
+}
+
+/// Find the blank line that ends a header block; returns (end of headers, start of what follows).
+fn find_header_end(raw: &[u8], from: usize) -> Option<(usize, usize)> {
+    let mut i = from;
+    while i < raw.len() {
+        if raw[i] == b'\n' {
+            if i + 1 < raw.len() && raw[i + 1] == b'\n' {
+                return Some((i, i + 2));
+            }
+            if i + 2 < raw.len() && raw[i + 1] == b'\r' && raw[i + 2] == b'\n' {
+                return Some((i, i + 3));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Parse `curl -i` output (RFC 9112): skip `1xx` interim replies and a proxy's `CONNECT` reply, and
+/// use the last status and header block before the body. A body that itself starts with `HTTP/` is left alone.
+fn parse_curl_reply(raw: &[u8]) -> Option<HttpReply> {
+    let mut start = 0usize;
+    for _ in 0..16 {
+        if !raw[start..].starts_with(b"HTTP/") {
+            return None;
+        }
+        let (hdr_end, next) = find_header_end(raw, start)?;
+        let headers = String::from_utf8_lossy(&raw[start..hdr_end]).to_string();
+        let status_line = headers.lines().next().unwrap_or("").to_string();
+        let status: u16 = status_line.split_whitespace().nth(1)?.parse().ok()?;
+        let interim = status >= 100 && status < 200 && status != 101;
+        let proxy_connect = status == 200
+            && status_line.to_ascii_lowercase().contains("connection established")
+            && raw[next..].starts_with(b"HTTP/");
+        if interim || proxy_connect {
+            start = next;
+            continue;
+        }
+        return Some(HttpReply { status, headers, body_start: next });
+    }
+    None
+}
+
+/// Parse a raw `curl -i` capture into its final status code and body.
+pub fn parse_curl_response(raw: &[u8]) -> Option<(u16, Vec<u8>)> {
+    parse_curl_reply(raw).map(|r| (r.status, raw[r.body_start..].to_vec()))
+}
+
 /// Fetch URL with strict same-origin manual redirect handling (M4) and no curl globbing / size cap (M5).
 fn fetch_bytes_checked(url: &str, allowed_origin: &str) -> Result<Vec<u8>, String> {
     if !is_http_url(url) {
         return Err(format!("refusing non-HTTP URL: {}", url));
     }
+    check_fetch_origin(allowed_origin)?;
     let source_is_public = !is_private_host(host_of_origin(allowed_origin).as_str());
     let mut current = url.to_string();
 
@@ -233,51 +465,35 @@ fn fetch_bytes_checked(url: &str, allowed_origin: &str) -> Result<Vec<u8>, Strin
             return Err(format!("refused private redirect target: {}", current));
         }
 
-        let out = Command::new("curl")
-            .arg("-q")
-            .arg("--globoff")
-            .arg("--max-filesize")
-            .arg("26214400")
-            .arg("--max-time")
-            .arg("25")
-            .arg("--proto")
-            .arg("=http,https")
-            .arg("-sS")
-            .arg("-i")
-            .arg("-A")
-            .arg("ClickPort/0.2")
-            .arg("--")
-            .arg(current.as_str())
-            .output()
-            .map_err(|e| format!("curl failed for {}: {}", current, e))?;
+        let max_size = MAX_FETCH_BYTES.to_string();
+        let mut cmd = Command::new("curl");
+        cmd.args([
+            "-q", "--globoff", "-sS", "-i",
+            "--suppress-connect-headers",
+            "--max-filesize", max_size.as_str(),
+            "--max-time", "25",
+            "--proto", "=http,https",
+            "-A", "ClickPort/0.5",
+            "--",
+            current.as_str(),
+        ]);
+        // Older curl enforces --max-filesize only when the server sends a length, so the read is bounded too
+        let Some(out) = port_render::run_cmd_bounded(cmd, 30, MAX_FETCH_BYTES + 262_144) else {
+            return Err(format!("curl could not run, timed out, or returned more than {} bytes for {}", MAX_FETCH_BYTES, current));
+        };
 
         if !out.status.success() {
-            return Err(format!("HTTP fetch failed for {} (exit {:?})", current, out.status.code()));
+            let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(format!("HTTP fetch failed for {} (exit {:?}) {}", current, out.status.code(), why));
         }
 
         let raw = out.stdout;
-        // Split HTTP headers and body (\r\n\r\n)
-        let mut split_pos: Option<usize> = None;
-        let mut i = 0;
-        while i + 3 < raw.len() {
-            if raw[i] == b'\r' && raw[i + 1] == b'\n' && raw[i + 2] == b'\r' && raw[i + 3] == b'\n' {
-                split_pos = Some(i);
-                break;
-            }
-            i += 1;
-        }
-        let Some(hdr_end) = split_pos else {
+        let Some(reply) = parse_curl_reply(&raw) else {
             return Err(format!("malformed HTTP response from {}", current));
         };
-        let hdr_text = String::from_utf8_lossy(&raw[..hdr_end]).to_string();
-        let body = raw[hdr_end + 4..].to_vec();
-
-        let status_line = hdr_text.lines().next().unwrap_or("");
-        let status_code: u16 = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(0);
+        let hdr_text = reply.headers;
+        let status_code = reply.status;
+        let body = raw[reply.body_start..].to_vec();
 
         if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
             let mut loc = String::new();
@@ -370,47 +586,378 @@ fn extract_meta_description(html: &str) -> String {
     let mut pos = 0;
     while let Some(rel) = lower[pos..].find("<meta") {
         let start = pos + rel;
-        let Some(gt) = html[start..].find('>') else { break; };
-        let tag = &html[start..start + gt + 1];
-        let tag_l = tag.to_ascii_lowercase();
-        if tag_l.contains("name=\"description\"") || tag_l.contains("name='description'") {
-            if let Some(cpos) = tag_l.find("content=") {
-                let after = &tag[cpos + 8..];
-                if after.starts_with('"') {
-                    if let Some(end) = after[1..].find('"') {
-                        return after[1..1 + end].to_string();
-                    }
-                } else if after.starts_with('\'') {
-                    if let Some(end) = after[1..].find('\'') {
-                        return after[1..1 + end].to_string();
-                    }
+        let Some(tag) = open_tag_at(html, start) else { break; };
+        if extract_attr_value(tag, "name").eq_ignore_ascii_case("description") {
+            return extract_attr_value(tag, "content");
+        }
+        pos = start + tag.len();
+    }
+    String::new()
+}
+
+/// Value of an attribute in one opening tag. Matches the whole attribute name (`lang` never matches
+/// `hreflang`) and reads double-quoted, single-quoted, and unquoted values. Missing or unterminated: "".
+fn extract_attr_value(tag: &str, attr_name: &str) -> String {
+    let b = tag.as_bytes();
+    let n = b.len();
+    let is_ws = |c: u8| -> bool { matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0c) };
+    let mut i = 0usize;
+    if i < n && b[i] == b'<' {
+        while i < n && !is_ws(b[i]) && b[i] != b'>' && b[i] != b'/' { i += 1; }
+    }
+    while i < n {
+        while i < n && (is_ws(b[i]) || b[i] == b'/') { i += 1; }
+        if i >= n || b[i] == b'>' { break; }
+        let name_s = i;
+        i += 1;
+        while i < n && !is_ws(b[i]) && b[i] != b'=' && b[i] != b'>' && b[i] != b'/' { i += 1; }
+        let name_e = i;
+        while i < n && is_ws(b[i]) { i += 1; }
+        if i >= n || b[i] != b'=' { continue; }
+        i += 1;
+        while i < n && is_ws(b[i]) { i += 1; }
+        if i >= n { break; }
+        let (val_s, val_e) = if b[i] == b'"' || b[i] == b'\'' {
+            let q = b[i];
+            let s = i + 1;
+            i = s;
+            while i < n && b[i] != q { i += 1; }
+            if i >= n { return String::new(); }
+            i += 1;
+            (s, i - 1)
+        } else {
+            let s = i;
+            while i < n && !is_ws(b[i]) && b[i] != b'>' { i += 1; }
+            (s, i)
+        };
+        if tag[name_s..name_e].eq_ignore_ascii_case(attr_name) {
+            return tag[val_s..val_e].to_string();
+        }
+    }
+    String::new()
+}
+
+/// Opening tag starting at `start`, up to the first `>` outside quotes.
+fn open_tag_at(html: &str, start: usize) -> Option<&str> {
+    let b = html.as_bytes();
+    let mut q: u8 = 0;
+    let mut i = start;
+    while i < b.len() {
+        let c = b[i];
+        if q != 0 {
+            if c == q { q = 0; }
+        } else if c == b'"' || c == b'\'' {
+            q = c;
+        } else if c == b'>' {
+            return Some(&html[start..=i]);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// What one page sets on `<html>` and `<body>`. Pages with the same values share one layout file.
+#[derive(Clone, Default, PartialEq)]
+struct PageShell {
+    lang: String,
+    dir: String,
+    html_class: String,
+    theme: String,
+    body_id: String,
+    body_class: String,
+    body_dir: String,
+    viewport: String,
+}
+
+fn sanitize_dir(raw: &str) -> String {
+    let d = raw.trim().to_ascii_lowercase();
+    if matches!(d.as_str(), "rtl" | "ltr" | "auto") { d } else { String::new() }
+}
+
+fn extract_page_shell(html: &str) -> PageShell {
+    let mut shell = PageShell::default();
+    let lower = html.to_ascii_lowercase();
+    if let Some(tag) = lower.find("<html").and_then(|p| open_tag_at(html, p)) {
+        let raw_lang = extract_attr_value(tag, "lang");
+        if !raw_lang.trim().is_empty() {
+            shell.lang = sanitize_lang(raw_lang.as_str());
+        }
+        shell.dir = sanitize_dir(extract_attr_value(tag, "dir").as_str());
+        shell.html_class = sanitize_attr_token_list(extract_attr_value(tag, "class").as_str());
+        shell.theme = sanitize_attr_token_list(extract_attr_value(tag, "data-theme").as_str());
+    }
+    if let Some(tag) = lower.find("<body").and_then(|p| open_tag_at(html, p)) {
+        shell.body_id = sanitize_attr_token_list(extract_attr_value(tag, "id").as_str());
+        shell.body_class = sanitize_attr_token_list(extract_attr_value(tag, "class").as_str());
+        shell.body_dir = sanitize_dir(extract_attr_value(tag, "dir").as_str());
+    }
+    shell
+}
+
+/// Layout files of one port. The first page's shell becomes `BaseLayout`; each different shell gets its own file.
+struct LayoutSet {
+    entries: Vec<(String, PageShell)>,
+    /// Write each page's language into its layout instead of reading it from frontmatter.
+    fixed_lang: bool,
+}
+
+impl LayoutSet {
+    fn new(fixed_lang: bool) -> LayoutSet {
+        LayoutSet { entries: Vec::new(), fixed_lang }
+    }
+
+    /// Name of the layout for `shell`. A `lang` that comes from frontmatter does not split layouts.
+    fn name_for(&mut self, shell: &PageShell) -> String {
+        let mut key = shell.clone();
+        if !self.fixed_lang { key.lang = String::new(); }
+        for (name, known) in &self.entries {
+            if *known == key { return name.clone(); }
+        }
+        let name = if self.entries.is_empty() {
+            "BaseLayout".to_string()
+        } else {
+            let id = [
+                key.lang.as_str(), key.dir.as_str(), key.html_class.as_str(), key.theme.as_str(), key.body_id.as_str(),
+                key.body_class.as_str(), key.body_dir.as_str(), key.viewport.as_str(),
+            ].join("\u{1f}");
+            format!("BaseLayout_{}", &std::crypto::sha256::str(id.as_str())[..10])
+        };
+        self.entries.push((name.clone(), key));
+        name
+    }
+
+    fn write_all(&mut self, out_dir: &str, icons: &[String]) -> Result<(), String> {
+        if self.entries.is_empty() {
+            self.entries.push(("BaseLayout".to_string(), PageShell::default()));
+        }
+        let attr = |name: &str, val: &str| -> String {
+            if val.is_empty() { String::new() } else { format!(" {}=\"{}\"", name, security::escape_html(val)) }
+        };
+        for (name, sh) in &self.entries {
+            let viewport = if sh.viewport.is_empty() { "width=device-width, initial-scale=1" } else { sh.viewport.as_str() };
+            let src = format!(
+                "<!doctype html>\n<html lang=\"{}\"{}{}{}>\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"{}\">\n  <title>{{title}}</title>\n  <meta name=\"description\" content=\"{{description}}\">\n  <link rel=\"canonical\" href=\"{{canonical}}\">\n  {}\n</head>\n<body{}{}{}>\n  <slot />\n</body>\n</html>\n",
+                if sh.lang.is_empty() { "{lang}" } else { sh.lang.as_str() },
+                attr("dir", sh.dir.as_str()),
+                attr("class", sh.html_class.as_str()),
+                attr("data-theme", sh.theme.as_str()),
+                security::escape_html(viewport).replace('{', "&#123;"),
+                icons.join("\n  ").replace('{', "&#123;"),
+                attr("id", sh.body_id.as_str()),
+                attr("class", sh.body_class.as_str()),
+                attr("dir", sh.body_dir.as_str())
+            );
+            let path = format!("{}/src/layouts/{}.click", out_dir, name);
+            std::fs::write(path.as_str(), src.as_str()).map_err(|e| format!("write {}: {}", path, e))?;
+        }
+        Ok(())
+    }
+}
+
+/// Resolve a URL path reference (`../f/a.woff2`, `a.png`, `./b.css`) against the folder of `base_path`.
+/// Query and fragment stay on the result. A path cannot climb above the site root.
+fn resolve_url_path(base_path: &str, reference: &str) -> String {
+    let path_end = strip_query_frag(reference).len();
+    let (rel, tail) = (&reference[..path_end], &reference[path_end..]);
+    let mut segs: Vec<&str> = Vec::new();
+    if !rel.starts_with('/') {
+        let dir = base_path.rfind('/').map(|p| &base_path[..p]).unwrap_or("");
+        for s in dir.split('/') {
+            if !s.is_empty() { segs.push(s); }
+        }
+    }
+    let rel_segs: Vec<&str> = rel.split('/').collect();
+    for (i, s) in rel_segs.iter().enumerate() {
+        if *s == ".." {
+            segs.pop();
+        } else if !s.is_empty() && *s != "." {
+            segs.push(s);
+        }
+        if i + 1 == rel_segs.len() && (s.is_empty() || *s == "." || *s == "..") && !segs.is_empty() {
+            segs.push(""); // keep a trailing slash
+        }
+    }
+    format!("/{}{}", segs.join("/"), tail)
+}
+
+/// Make one CSS reference root-relative: relative paths resolve against the stylesheet, same-origin URLs lose the origin.
+fn localize_css_ref(raw: &str, sheet_path: &str, origin: &str) -> Option<String> {
+    if raw.is_empty() || raw.starts_with('#') || raw.starts_with("//") || raw.contains('\\') || raw.contains('{') {
+        return None;
+    }
+    if is_http_url(raw) {
+        if !origin.is_empty() && origin_of(raw) == origin {
+            let rest = &raw[origin.len()..];
+            return if rest.starts_with('/') { Some(rest.to_string()) } else { None };
+        }
+        return None;
+    }
+    // `data:`, `blob:`, and any other scheme stay as they are
+    if let Some(colon) = raw.find(':') {
+        if !raw[..colon].contains('/') { return None; }
+    }
+    if raw.starts_with('/') && !raw.contains("/../") && !raw.contains("/./") {
+        return None;
+    }
+    Some(resolve_url_path(sheet_path, raw))
+}
+
+/// Rewrite every relative `url(...)` and `@import "..."` of a stylesheet to a root-relative path (H6),
+/// because its CSS is moved out of the folder it was written for. Strings and comments are respected.
+pub fn rewrite_css_urls(css: &str, sheet_path: &str, origin: &str) -> String {
+    let b = css.as_bytes();
+    let n = b.len();
+    let mut out = String::with_capacity(css.len() + 64);
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    let mut import_ready = false;
+    while i < n {
+        if b[i] == b'/' && i + 1 < n && b[i + 1] == b'*' {
+            i = css[i + 2..].find("*/").map(|e| i + 2 + e + 2).unwrap_or(n);
+            continue;
+        }
+        if b[i] == b'"' || b[i] == b'\'' {
+            let q = b[i];
+            let s = i + 1;
+            i = s;
+            while i < n && b[i] != q { i += if b[i] == b'\\' { 2 } else { 1 }; }
+            let e = i.min(n);
+            if import_ready && e < n {
+                if let Some(fixed) = localize_css_ref(&css[s..e], sheet_path, origin) {
+                    out.push_str(&css[copied..s]);
+                    out.push_str(fixed.as_str());
+                    copied = e;
                 }
             }
+            import_ready = false;
+            i = e + 1;
+            continue;
         }
-        pos = start + gt + 1;
+        if b[i] == b'@' && i + 7 <= n && b[i..i + 7].eq_ignore_ascii_case(b"@import") {
+            import_ready = true;
+            i += 7;
+            continue;
+        }
+        if (b[i] == b'u' || b[i] == b'U') && i + 4 <= n && b[i..i + 4].eq_ignore_ascii_case(b"url(") {
+            import_ready = false;
+            let mut s = i + 4;
+            while s < n && b[s].is_ascii_whitespace() { s += 1; }
+            let quoted = s < n && (b[s] == b'"' || b[s] == b'\'');
+            let end_byte = if quoted { b[s] } else { b')' };
+            if quoted { s += 1; }
+            let mut e = s;
+            while e < n && b[e] != end_byte { e += if b[e] == b'\\' { 2 } else { 1 }; }
+            if e >= n { break; }
+            let raw = css[s..e].trim_end();
+            if let Some(fixed) = localize_css_ref(raw, sheet_path, origin) {
+                out.push_str(&css[copied..s]);
+                out.push_str(fixed.as_str());
+                copied = s + raw.len();
+            }
+            i = e + 1;
+            continue;
+        }
+        if !b[i].is_ascii_whitespace() { import_ready = false; }
+        i += 1;
     }
-    String::new()
+    out.push_str(&css[copied..]);
+    out
 }
 
-fn extract_attr_value(tag: &str, attr_name: &str) -> String {
-    let lower = tag.to_ascii_lowercase();
-    let pat_dq = format!("{}=\"", attr_name);
-    if let Some(p) = lower.find(pat_dq.as_str()) {
-        let s = p + pat_dq.len();
-        if let Some(e) = tag[s..].find('"') {
-            return tag[s..s + e].to_string();
-        }
+/// Add `-webkit-backdrop-filter` before each `backdrop-filter` declaration whose block lacks it (Safari before 18).
+pub fn add_webkit_backdrop_filter(css: &str) -> String {
+    let needle = "backdrop-filter";
+    let b = css.as_bytes();
+    let mut out = String::with_capacity(css.len() + 64);
+    let mut copied = 0usize;
+    let mut pos = 0usize;
+    while let Some(rel) = css[pos..].find(needle) {
+        let s = pos + rel;
+        let after = s + needle.len();
+        pos = after;
+        // Only a declaration counts: not `-webkit-backdrop-filter`, `@supports (...)`, `transition: ...`, or `--x-...`
+        let mut p = s;
+        while p > 0 && b[p - 1].is_ascii_whitespace() { p -= 1; }
+        if p == 0 || !(b[p - 1] == b'{' || b[p - 1] == b';' || b[p - 1] == b'/') { continue; }
+        let mut c = after;
+        while c < b.len() && b[c].is_ascii_whitespace() { c += 1; }
+        if c >= b.len() || b[c] != b':' { continue; }
+        let end = css[c..].find(|ch| ch == ';' || ch == '}').map(|e| c + e).unwrap_or(css.len());
+        let block_s = css[..s].rfind(|ch| ch == '{' || ch == '}').map(|x| x + 1).unwrap_or(0);
+        let block_e = css[s..].find('}').map(|x| s + x).unwrap_or(css.len());
+        if css[block_s..block_e].contains("-webkit-backdrop-filter") { continue; }
+        out.push_str(&css[copied..s]);
+        out.push_str("-webkit-backdrop-filter");
+        out.push_str(&css[after..end]);
+        out.push(';');
+        copied = s;
+        pos = end;
     }
-    let pat_sq = format!("{}='", attr_name);
-    if let Some(p) = lower.find(pat_sq.as_str()) {
-        let s = p + pat_sq.len();
-        if let Some(e) = tag[s..].find('\'') {
-            return tag[s..s + e].to_string();
-        }
-    }
-    String::new()
+    out.push_str(&css[copied..]);
+    out
 }
 
+/// Every change a source stylesheet needs before it is written into the Click project.
+fn prepare_ported_css(css: &str, sheet_path: &str, origin: &str, rendered: bool) -> String {
+    let localized = rewrite_css_urls(css, sheet_path, origin);
+    let mut fixed = add_webkit_backdrop_filter(rewrite_a11y_css_for_zero_js(localized.as_str()).as_str());
+    if !rendered {
+        fixed = resolve_scripting_media_for_zero_js(fixed.as_str());
+    }
+    fixed
+}
+
+/// Clean a `media` attribute for use in `@media`. Empty and `all` need no wrapper and return "".
+fn clean_media_query(raw: &str) -> String {
+    let m = collapse_single_line(safe_css_fragment(security::decode_html_entities(raw).as_str()).as_str());
+    if m.eq_ignore_ascii_case("all") { String::new() } else { m }
+}
+
+/// Keep the `media` of a `<style>` or `<link>` by wrapping its CSS in `@media` (H4).
+/// `@charset` and `@import` may not sit inside a block, so leading imports move in front and carry the query.
+pub fn wrap_css_in_media(css: &str, media: &str) -> String {
+    let query = clean_media_query(media);
+    if query.is_empty() {
+        return css.to_string();
+    }
+    let mut imports = String::new();
+    let mut rest = css.trim_start();
+    loop {
+        if rest.starts_with("/*") {
+            let Some(e) = rest.find("*/") else { break; };
+            rest = rest[e + 2..].trim_start();
+            continue;
+        }
+        let head: String = rest.chars().take(8).collect::<String>().to_ascii_lowercase();
+        if !head.starts_with("@import") && !head.starts_with("@charset") { break; }
+        // End of the statement: the first `;` outside strings and parentheses
+        let rb = rest.as_bytes();
+        let mut i = 0usize;
+        let mut q: u8 = 0;
+        let mut depth = 0usize;
+        while i < rb.len() {
+            let c = rb[i];
+            if q != 0 {
+                if c == q { q = 0; }
+            } else if c == b'"' || c == b'\'' { q = c; }
+            else if c == b'(' { depth += 1; }
+            else if c == b')' { depth = depth.saturating_sub(1); }
+            else if c == b';' && depth == 0 { break; }
+            i += 1;
+        }
+        let stmt = rest[..i.min(rest.len())].trim();
+        if head.starts_with("@import") {
+            let has_media = !(stmt.ends_with(')') || stmt.ends_with('"') || stmt.ends_with('\''));
+            if has_media {
+                imports.push_str(&format!("{};\n", stmt));
+            } else {
+                imports.push_str(&format!("{} {};\n", stmt, query));
+            }
+        }
+        rest = if i < rest.len() { rest[i + 1..].trim_start() } else { "" };
+    }
+    if rest.trim().is_empty() { imports } else { format!("{}@media {}{{{}}}", imports, query, rest) }
+}
 
 fn remove_empty_live_sections(html: &str) -> String {
     let mut s = html.to_string();
@@ -510,10 +1057,13 @@ fn detect_trailing_slash(base_origin: &str, routes: &[String]) -> String {
         .unwrap_or_else(|| "/about".to_string());
     let with_slash = format!("{}/{}/", base_origin.trim_end_matches('/'), probe_route.trim_matches('/'));
     if let Ok(out) = Command::new("curl")
-        .args(["-q", "--globoff", "-sSI", "--max-redirs", "0", "--max-time", "5", with_slash.as_str()])
+        .args([
+            "-q", "--globoff", "-sSI", "--suppress-connect-headers", "--max-redirs", "0", "--max-time", "5",
+            "--proto", "=http,https", "-A", "ClickPort/0.5", "--", with_slash.as_str(),
+        ])
         .output()
     {
-        let hdr = String::from_utf8_lossy(&out.stdout);
+        let hdr = parse_curl_reply(&out.stdout).map(|r| r.headers).unwrap_or_default();
         let first_line = hdr.lines().next().unwrap_or("");
         if first_line.contains(" 301") || first_line.contains(" 308") || first_line.contains(" 302") {
             for line in hdr.lines() {
@@ -550,7 +1100,7 @@ pub fn is_valid_404_response(http_status: u16, body: &str) -> bool {
 
 /// Fetch a URL strictly requiring HTTP 404 status and rejecting WAF block/challenge pages.
 fn fetch_text_allow_404(url: &str, expected_origin: &str) -> Option<String> {
-    if !is_http_url(url) || origin_of(url) != expected_origin {
+    if !is_http_url(url) || origin_of(url) != expected_origin || check_fetch_origin(expected_origin).is_err() {
         return None;
     }
     let mut cmd = Command::new("curl");
@@ -558,7 +1108,9 @@ fn fetch_text_allow_404(url: &str, expected_origin: &str) -> Option<String> {
         "-q", "--globoff", "-sS", "--max-redirs", "0",
         "--max-filesize", "10485760", "--max-time", "10",
         "-A", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "--proto", "=http,https",
         "-w", "\n__CLICK_STATUS__:%{http_code}",
+        "--",
         url,
     ]);
     let out = port_render::run_cmd_timeout(cmd, 15)?;
@@ -578,8 +1130,31 @@ fn fetch_text_allow_404(url: &str, expected_origin: &str) -> Option<String> {
     }
 }
 
-/// Extract per-page head metadata (`og:*`, `twitter:*`, `theme-color`, `robots`, `viewport`,
-/// `hreflang` alternates, `manifest`, icons) and collect same-origin `og:image`/`twitter:image`/`manifest` assets.
+/// `<meta name>` values worth keeping on a static page: search, social, verification, and browser UI hints.
+fn is_kept_meta_name(name: &str) -> bool {
+    name.starts_with("twitter:") || name.starts_with("apple-mobile-web-app") || name.ends_with("-verification")
+        || matches!(
+            name,
+            "theme-color" | "color-scheme" | "robots" | "googlebot" | "bingbot" | "author" | "keywords"
+            | "application-name" | "msvalidate.01" | "p:domain_verify" | "format-detection" | "referrer"
+            | "mobile-web-app-capable" | "supported-color-schemes"
+        )
+}
+
+/// Same-origin path of an asset URL found in the head, or None.
+fn head_asset_path(val: &str, origin: &str) -> Option<String> {
+    let local = if is_http_url(val) {
+        if origin.is_empty() || origin_of(val) != origin { return None; }
+        &val[origin.len()..]
+    } else {
+        val
+    };
+    let path = strip_query_frag(local);
+    if is_safe_asset_path(path) { Some(path.to_string()) } else { None }
+}
+
+/// Extract per-page head metadata (`og:*`, `twitter:*`, `theme-color`, `color-scheme`, `robots`, `viewport`,
+/// site verification, `hreflang` alternates, feeds, `manifest`) and collect the same-origin files it names.
 fn extract_page_head_meta(
     html: &str,
     base_origin: &str,
@@ -596,64 +1171,68 @@ fn extract_page_head_meta(
     let mut pos = 0usize;
     while let Some(rel) = head_low[pos..].find("<meta") {
         let s = pos + rel;
-        let Some(gt) = head_html[s..].find('>') else { break; };
-        let tag = &head_html[s..s + gt + 1];
+        let Some(tag) = open_tag_at(head_html, s) else { break; };
         let prop = extract_attr_value(tag, "property");
         let name = extract_attr_value(tag, "name");
         let content = extract_attr_value(tag, "content");
         let prop_l = prop.to_ascii_lowercase();
         let name_l = name.to_ascii_lowercase();
         if name_l == "viewport" && !content.is_empty() {
-            viewport_content = sanitize_single_line(content.as_str());
-        } else if (prop_l.starts_with("og:") || prop_l.starts_with("article:")) && !content.is_empty() {
-            let mut val = content.clone();
-            if (prop_l == "og:image" || prop_l == "og:image:url" || prop_l == "og:image:secure_url") && !base_origin.is_empty() {
-                if val.starts_with(base_origin) {
-                    let rel_p = strip_query_frag(&val[base_origin.len()..]);
-                    if is_safe_asset_path(rel_p) {
-                        assets_out.insert(rel_p.to_string());
-                    }
-                } else if is_safe_asset_path(strip_query_frag(val.as_str())) {
-                    assets_out.insert(strip_query_frag(val.as_str()).to_string());
+            viewport_content = collapse_single_line(security::decode_html_entities(content.as_str()).as_str());
+        } else if ["og:", "article:", "fb:", "product:", "profile:", "book:", "video:", "music:"].iter().any(|p| prop_l.starts_with(p)) && !content.is_empty() {
+            let val = collapse_single_line(security::decode_html_entities(content.as_str()).as_str());
+            if matches!(
+                prop_l.as_str(),
+                "og:image" | "og:image:url" | "og:image:secure_url" | "og:video" | "og:video:url" | "og:video:secure_url" | "og:audio"
+            ) {
+                if let Some(p) = head_asset_path(val.as_str(), base_origin) {
+                    if is_asset_ext(p.as_str()) || prop_l.starts_with("og:image") { assets_out.insert(p); }
                 }
             }
-            val = sanitize_single_line(security::decode_html_entities(val.as_str()).as_str());
             head_tags.push(format!(
                 "<meta property=\"{}\" content=\"{}\">",
                 security::escape_html(prop.as_str()),
                 security::escape_html(val.as_str())
             ));
-        } else if (name_l.starts_with("twitter:") || name_l == "theme-color" || name_l == "robots" || name_l == "author") && !content.is_empty() {
-            if name_l == "twitter:image" && !base_origin.is_empty() {
-                if content.starts_with(base_origin) {
-                    let rel_p = strip_query_frag(&content[base_origin.len()..]);
-                    if is_safe_asset_path(rel_p) {
-                        assets_out.insert(rel_p.to_string());
-                    }
-                } else if is_safe_asset_path(strip_query_frag(content.as_str())) {
-                    assets_out.insert(strip_query_frag(content.as_str()).to_string());
-                }
+        } else if is_kept_meta_name(name_l.as_str()) && !content.is_empty() {
+            let val = collapse_single_line(security::decode_html_entities(content.as_str()).as_str());
+            if name_l == "twitter:image" || name_l == "twitter:image:src" {
+                if let Some(p) = head_asset_path(val.as_str(), base_origin) { assets_out.insert(p); }
             }
-            let dec_c = sanitize_single_line(security::decode_html_entities(content.as_str()).as_str());
+            // `theme-color` often comes in pairs, one per color scheme, told apart only by `media`
+            let media = clean_media_query(extract_attr_value(tag, "media").as_str());
+            let media_attr = if media.is_empty() { String::new() } else { format!(" media=\"{}\"", security::escape_html(media.as_str())) };
             head_tags.push(format!(
-                "<meta name=\"{}\" content=\"{}\">",
+                "<meta name=\"{}\" content=\"{}\"{}>",
                 security::escape_html(name.as_str()),
-                security::escape_html(dec_c.as_str())
+                security::escape_html(val.as_str()),
+                media_attr
             ));
         }
-        pos = s + gt + 1;
+        pos = s + tag.len();
     }
 
     pos = 0;
     while let Some(rel) = head_low[pos..].find("<link") {
         let s = pos + rel;
-        let Some(gt) = head_html[s..].find('>') else { break; };
-        let tag = &head_html[s..s + gt + 1];
-        let rval = extract_attr_value(tag, "rel").to_ascii_lowercase();
-        let href = extract_attr_value(tag, "href");
+        let Some(tag) = open_tag_at(head_html, s) else { break; };
+        let rval = extract_attr_value(tag, "rel").trim().to_ascii_lowercase();
+        let href = security::decode_html_entities(extract_attr_value(tag, "href").as_str());
+        let type_l = extract_attr_value(tag, "type").trim().to_ascii_lowercase();
         if rval == "alternate" {
             let hl = extract_attr_value(tag, "hreflang");
-            if !hl.is_empty() && !href.is_empty() && security::is_safe_url(href.as_str()) {
+            let is_feed = matches!(type_l.as_str(), "application/rss+xml" | "application/atom+xml" | "application/feed+json" | "application/json+feed");
+            if is_feed && !href.is_empty() && security::is_safe_url(href.as_str()) {
+                if let Some(p) = head_asset_path(href.as_str(), base_origin) { assets_out.insert(p); }
+                let title = collapse_single_line(security::decode_html_entities(extract_attr_value(tag, "title").as_str()).as_str());
+                let title_attr = if title.is_empty() { String::new() } else { format!(" title=\"{}\"", security::escape_html(title.as_str())) };
+                head_tags.push(format!(
+                    "<link rel=\"alternate\" type=\"{}\"{} href=\"{}\">",
+                    type_l,
+                    title_attr,
+                    security::escape_html(collapse_single_line(href.as_str()).as_str())
+                ));
+            } else if !hl.is_empty() && !href.is_empty() && security::is_safe_url(href.as_str()) {
                 let clean_hl = sanitize_attr_token_list(hl.as_str());
                 let clean_href = sanitize_single_line(href.as_str());
                 alternates.push((clean_hl.clone(), clean_href.clone()));
@@ -664,36 +1243,55 @@ fn extract_page_head_meta(
                 ));
             }
         } else if rval == "manifest" && !href.is_empty() {
-            let clean_href = strip_query_frag(href.as_str());
-            if is_safe_asset_path(clean_href) {
-                assets_out.insert(clean_href.to_string());
+            if let Some(clean_href) = head_asset_path(href.as_str(), base_origin) {
                 head_tags.push(format!(
                     "<link rel=\"manifest\" href=\"{}\">",
-                    security::escape_html(clean_href)
+                    security::escape_html(clean_href.as_str())
                 ));
+                assets_out.insert(clean_href);
             }
         }
-        pos = s + gt + 1;
+        pos = s + tag.len();
     }
 
     (head_tags, alternates, viewport_content)
 }
 
-fn extract_styles_and_links(html: &str, base_origin: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let mut inline_styles: Vec<String> = Vec::new();
-    let mut external_css_refs: Vec<String> = Vec::new();
-    let mut head_links_and_ld: Vec<String> = Vec::new();
+/// Stylesheets, icons, and structured data of one page.
+#[derive(Default)]
+struct PageResources {
+    /// CSS of each `<style>`, already wrapped in its `media`.
+    inline_styles: Vec<String>,
+    /// Root-relative path (with query) and `media` of each same-origin stylesheet link.
+    stylesheets: Vec<(String, String)>,
+    icons: Vec<String>,
+    json_ld: Vec<String>,
+    invalid_json_ld: usize,
+}
+
+/// Check a JSON-LD block and write it back so that it can never close its `<script>`. None if it is not JSON.
+pub fn sanitize_json_ld(raw: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
+    if !value.is_object() && !value.is_array() {
+        return None;
+    }
+    let text = serde_json::to_string(&value).ok()?;
+    Some(security::escape_json_ld(text.as_str()))
+}
+
+fn extract_page_resources(html: &str, base_origin: &str, page_path: &str) -> PageResources {
+    let mut res = PageResources::default();
 
     let lower = html.to_ascii_lowercase();
     let mut pos = 0;
     while let Some(rel) = lower[pos..].find("<style") {
         let s = pos + rel;
-        let Some(gt) = html[s..].find('>') else { break; };
-        let body_s = s + gt + 1;
+        let Some(open_tag) = open_tag_at(html, s) else { break; };
+        let body_s = s + open_tag.len();
         let Some(e_rel) = lower[body_s..].find("</style>") else { break; };
         let css = html[body_s..body_s + e_rel].trim();
         if !css.is_empty() {
-            inline_styles.push(css.to_string());
+            res.inline_styles.push(wrap_css_in_media(css, extract_attr_value(open_tag, "media").as_str()));
         }
         pos = body_s + e_rel + 8;
     }
@@ -701,56 +1299,55 @@ fn extract_styles_and_links(html: &str, base_origin: &str) -> (Vec<String>, Vec<
     pos = 0;
     while let Some(rel) = lower[pos..].find("<link") {
         let s = pos + rel;
-        let Some(gt) = html[s..].find('>') else { break; };
-        let tag = &html[s..s + gt + 1];
-        let rval = extract_attr_value(tag, "rel").to_ascii_lowercase();
-        let href = extract_attr_value(tag, "href");
-        if rval.contains("stylesheet") && !href.is_empty() {
-            if href.starts_with('/') && !href.starts_with("//") {
-                if !base_origin.is_empty() {
-                    external_css_refs.push(format!("{}{}", base_origin, href));
-                } else if is_safe_asset_path(strip_query_frag(href.as_str())) {
-                    external_css_refs.push(strip_query_frag(href.as_str()).to_string());
-                }
-            } else if is_http_url(href.as_str()) && !base_origin.is_empty() && origin_of(href.as_str()) == base_origin {
-                external_css_refs.push(href);
+        let Some(tag) = open_tag_at(html, s) else { break; };
+        pos = s + tag.len();
+        let rval = extract_attr_value(tag, "rel").trim().to_ascii_lowercase();
+        let raw_href = security::decode_html_entities(extract_attr_value(tag, "href").trim());
+        if raw_href.is_empty() { continue; }
+        let href = localize_css_ref(raw_href.as_str(), page_path, base_origin).unwrap_or(raw_href);
+        if !href.starts_with('/') || !is_safe_asset_path(strip_query_frag(href.as_str())) { continue; }
+        let rel_tokens: Vec<&str> = rval.split_whitespace().collect();
+        if rel_tokens.contains(&"stylesheet") && !rel_tokens.contains(&"alternate") {
+            // `media="print" onload="this.media='all'"` is a loading trick: the sheet is meant for every medium
+            let media = if extract_attr_value(tag, "onload").contains("media") { String::new() } else { extract_attr_value(tag, "media") };
+            let entry = (href.split('#').next().unwrap_or("").to_string(), media);
+            if !res.stylesheets.contains(&entry) { res.stylesheets.push(entry); }
+        } else if matches!(rval.as_str(), "icon" | "apple-touch-icon" | "apple-touch-icon-precomposed" | "shortcut icon" | "mask-icon") {
+            let mut link = format!("<link rel=\"{}\"", rval);
+            for name in ["type", "sizes", "color", "media"] {
+                let v = collapse_single_line(security::decode_html_entities(extract_attr_value(tag, name).as_str()).as_str());
+                if !v.is_empty() { link.push_str(&format!(" {}=\"{}\"", name, security::escape_html(v.as_str()))); }
             }
-        } else if rval == "icon" || rval == "apple-touch-icon" || rval == "shortcut icon" {
-            let clean_href = strip_query_frag(href.as_str());
-            if is_safe_asset_path(clean_href) {
-                head_links_and_ld.push(format!(
-                    "<link rel=\"{}\" href=\"{}\">",
-                    sanitize_attr_token_list(rval.as_str()),
-                    security::escape_html(clean_href)
-                ));
-            }
+            link.push_str(&format!(" href=\"{}\">", security::escape_html(strip_query_frag(href.as_str()))));
+            res.icons.push(link);
         }
-        pos = s + gt + 1;
     }
 
     pos = 0;
     while let Some(rel) = lower[pos..].find("<script") {
         let s = pos + rel;
-        let Some(gt) = html[s..].find('>') else { break; };
-        let open_tag = &html[s..s + gt + 1];
-        let body_s = s + gt + 1;
+        let Some(open_tag) = open_tag_at(html, s) else { break; };
+        let body_s = s + open_tag.len();
         let Some(e_rel) = lower[body_s..].find("</script>") else { break; };
-        let tval = extract_attr_value(open_tag, "type").to_ascii_lowercase();
+        let tval = extract_attr_value(open_tag, "type").trim().to_ascii_lowercase();
         let src_val = extract_attr_value(open_tag, "src");
         if tval == "application/ld+json" && src_val.is_empty() {
             let body = html[body_s..body_s + e_rel].trim();
-            if !body.is_empty() && !body.contains('<') {
-                head_links_and_ld.push(format!("<script type=\"application/ld+json\">{}</script>", body));
+            if !body.is_empty() {
+                match sanitize_json_ld(body) {
+                    Some(json) => res.json_ld.push(format!("<script type=\"application/ld+json\">{}</script>", json)),
+                    None => res.invalid_json_ld += 1,
+                }
             }
         }
         pos = body_s + e_rel + 9;
     }
 
-    (inline_styles, external_css_refs, head_links_and_ld)
+    res
 }
 
 fn collect_asset_paths(html: &str, css: &str, out: &mut HashSet<String>) {
-    for attr in ["src=\"", "src='", "href=\"", "href='"] {
+    for attr in ["src=\"", "src='", "href=\"", "href='", "poster=\"", "poster='"] {
         let mut pos = 0;
         let q = attr.as_bytes()[attr.len() - 1] as char;
         while let Some(rel) = html[pos..].find(attr) {
@@ -785,7 +1382,7 @@ fn collect_asset_paths(html: &str, css: &str, out: &mut HashSet<String>) {
                 continue;
             }
         }
-        pos = s + 1;
+        pos = port_render::ceil_char_boundary(html, s + 1);
     }
     let mut cpos = 0;
     while let Some(rel) = css[cpos..].find("url(") {
@@ -800,7 +1397,121 @@ fn collect_asset_paths(html: &str, css: &str, out: &mut HashSet<String>) {
     }
 }
 
-/// Strip executable `<script>`, `<style>`, `<noscript>`, unwrap `<astro-island>`/`<astro-slot>`,
+/// The part of a `<noscript>` a zero-JS page should show: its content without embeds, metadata, tracking
+/// pixels, "enable JavaScript" notices, or images the page already has. `outside` is the rest of the page.
+fn clean_noscript_inner(inner: &str, outside: &str) -> String {
+    let mut s = inner.to_string();
+    for (tag, has_close) in [("iframe", true), ("object", true), ("embed", false), ("meta", false), ("link", false), ("base", false)] {
+        let open_needle = format!("<{}", tag);
+        let close_needle = format!("</{}>", tag);
+        while let Some(start) = s.to_ascii_lowercase().find(open_needle.as_str()) {
+            let Some(open_len) = open_tag_at(s.as_str(), start).map(|t| t.len()) else {
+                s.truncate(start);
+                break;
+            };
+            let mut end = start + open_len;
+            if has_close {
+                if let Some(c) = s[end..].to_ascii_lowercase().find(close_needle.as_str()) {
+                    end += c + close_needle.len();
+                }
+            }
+            s = format!("{}{}", &s[..start], &s[end..]);
+        }
+    }
+    let mut pos = 0usize;
+    while let Some(rel) = s[pos..].to_ascii_lowercase().find("<img") {
+        let start = pos + rel;
+        let Some(tag) = open_tag_at(s.as_str(), start).map(|t| t.to_string()) else { break; };
+        let is_pixel = |v: String| -> bool { matches!(v.trim(), "0" | "1" | "0px" | "1px") };
+        let src = extract_attr_value(tag.as_str(), "src");
+        let tracking = is_pixel(extract_attr_value(tag.as_str(), "width")) || is_pixel(extract_attr_value(tag.as_str(), "height"));
+        let duplicate = !src.is_empty() && outside.contains(&format!("src=\"{}\"", src));
+        if tracking || duplicate {
+            s = format!("{}{}", &s[..start], &s[start + tag.len()..]);
+            pos = start;
+        } else {
+            pos = start + tag.len();
+        }
+    }
+    let low = s.to_ascii_lowercase();
+    let has_content = ["<img", "<picture", "<video", "<audio", "<svg", "<a ", "<form"].iter().any(|t| low.contains(t));
+    let text = strip_tags_text(s.as_str());
+    if !has_content && (text.trim().is_empty() || text.to_ascii_lowercase().contains("javascript")) {
+        return String::new();
+    }
+    s
+}
+
+/// Replace every `<noscript>` with its cleaned content (M11): the output runs no scripts, so its fallback is the real content.
+fn unwrap_noscript(html: &str) -> String {
+    let mut s = html.to_string();
+    let mut scan = 0usize;
+    loop {
+        let lower = s.to_ascii_lowercase();
+        let Some(rel) = lower[scan..].find("<noscript") else { break; };
+        let start = scan + rel;
+        let Some(open_len) = open_tag_at(s.as_str(), start).map(|t| t.len()) else { break; };
+        let body_s = start + open_len;
+        let Some(end_rel) = lower[body_s..].find("</noscript>") else { break; };
+        let end = body_s + end_rel + 11;
+        let outside = format!("{}{}", &s[..start], &s[end..]);
+        let inner = clean_noscript_inner(&s[body_s..body_s + end_rel], outside.as_str());
+        s = format!("{}{}{}", &s[..start], inner, &s[end..]);
+        scan = start + inner.len();
+    }
+    s
+}
+
+/// Labels of controls that do nothing without JavaScript: no form to submit, no native popover, dialog, or
+/// `<details>` behind them. Hidden copy buttons and disabled controls do not count.
+pub fn find_inert_controls(html: &str) -> Vec<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut found: Vec<String> = Vec::new();
+    let mut form_depth = 0usize;
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find('<') {
+        let s = pos + rel;
+        if lower[s..].starts_with("<!--") {
+            pos = lower[s..].find("-->").map(|e| s + e + 3).unwrap_or(lower.len());
+            continue;
+        }
+        let after = |name: &str| -> bool {
+            lower[s..].starts_with(name)
+                && lower.as_bytes().get(s + name.len()).map(|c| !c.is_ascii_alphanumeric() && *c != b'-').unwrap_or(false)
+        };
+        if after("<form") {
+            form_depth += 1;
+        } else if after("</form") {
+            form_depth = form_depth.saturating_sub(1);
+        } else if after("<button") || after("<input") {
+            let is_button = after("<button");
+            let Some(tag) = open_tag_at(html, s) else { break; };
+            let body_s = s + tag.len();
+            pos = body_s;
+            let kind = extract_attr_value(tag, "type").to_ascii_lowercase();
+            if !is_button && kind != "button" { continue; }
+            let names = tag.to_ascii_lowercase();
+            if ["popovertarget=", "commandfor=", "data-copy", " disabled", " hidden"].iter().any(|a| names.contains(a)) { continue; }
+            let in_form = form_depth > 0 || !extract_attr_value(tag, "form").is_empty();
+            if in_form && kind != "button" { continue; }
+            let mut label = extract_attr_value(tag, "aria-label");
+            if label.trim().is_empty() {
+                label = if is_button {
+                    lower[body_s..].find("</button>").map(|e| strip_tags_plain(&html[body_s..body_s + e])).unwrap_or_default()
+                } else {
+                    extract_attr_value(tag, "value")
+                };
+            }
+            let label = collapse_single_line(security::decode_html_entities(label.as_str()).as_str());
+            found.push(if label.is_empty() { "(no label)".to_string() } else { label.chars().take(60).collect() });
+            continue;
+        }
+        pos = s + 1;
+    }
+    found
+}
+
+/// Strip executable `<script>` and `<style>`, unwrap `<noscript>`, `<astro-island>`/`<astro-slot>`,
 /// strip hydration markers, strip inline `on*` handlers (incl. JSX `{...}` & `/`-delimited `<svg/onload>`),
 /// neutralize unsafe `javascript:`/`vbscript:` URLs, and escape ALL `{` as `&#123;` (M11).
 pub fn sanitize_body_html(body_inner: &str) -> (String, usize, usize) {
@@ -808,7 +1519,7 @@ pub fn sanitize_body_html(body_inner: &str) -> (String, usize, usize) {
     let mut scripts_stripped: usize = 0;
     let mut islands_unwrapped: usize = 0;
 
-    for tag in ["script", "style", "noscript"] {
+    for tag in ["script", "style"] {
         let open_needle = format!("<{}", tag);
         let close_needle = format!("</{}>", tag);
         loop {
@@ -824,6 +1535,7 @@ pub fn sanitize_body_html(body_inner: &str) -> (String, usize, usize) {
             s = format!("{}{}", &s[..start], &s[end_abs..]);
         }
     }
+    s = unwrap_noscript(s.as_str());
 
     for wtag in ["astro-island", "astro-slot", "astro-static-slot"] {
         let open_p = format!("<{}", wtag);
@@ -880,8 +1592,15 @@ fn strip_unsafe_attrs(html: &str) -> String {
             let start = i;
             i += 4;
             while i + 2 < n && !(bytes[i] == b'-' && bytes[i + 1] == b'-' && bytes[i + 2] == b'>') { i += 1; }
-            if i + 2 < n { i += 3; }
-            out.push_str(&html[start..i]);
+            if i + 2 < n {
+                i += 3;
+                out.push_str(&html[start..i]);
+            } else {
+                // Unterminated: a browser comments out everything to the end, so close it there and nowhere else
+                i = n;
+                out.push_str(&html[start..n]);
+                out.push_str("-->");
+            }
             continue;
         }
         let mut j = i + 1;
@@ -934,7 +1653,10 @@ fn strip_unsafe_attrs(html: &str) -> String {
                     while k < n && depth > 0 {
                         let cb = bytes[k];
                         if q != 0 {
-                            if cb == b'\\' && k + 1 < n { k += 2; continue; }
+                            if cb == b'\\' && k + 1 < n {
+                                k = port_render::ceil_char_boundary(html, k + 2);
+                                continue;
+                            }
                             if cb == q { q = 0; }
                         } else {
                             if cb == b'"' || cb == b'\'' || cb == b'`' { q = cb; }
@@ -943,7 +1665,8 @@ fn strip_unsafe_attrs(html: &str) -> String {
                         }
                         k += 1;
                     }
-                    val_slice = &html[vs..k.saturating_sub(1)];
+                    // Without a closing brace the value runs to the end, where the last byte may be part of a character
+                    val_slice = if depth == 0 { &html[vs..k - 1] } else { &html[vs..k] };
                 } else {
                     let vs = k;
                     while k < n && bytes[k] != b' ' && bytes[k] != b'\t' && bytes[k] != b'\n' && bytes[k] != b'\r' && bytes[k] != b'>' {
@@ -1582,13 +2305,13 @@ fn lower_interactive_widgets_ex(
             let a11y_modal_html = format!(
                 "<dialog id=\"click-a11y\" popover=\"auto\" class=\"a11y-dialog\" aria-labelledby=\"click-a11y-title\">\
 <form class=\"a11y-panel\" data-click-no-form-rewrite=\"1\">\
-<input type=\"radio\" name=\"click_a11y_sz\" id=\"a11y-size-normal\" class=\"sr-only\" checked/>\
-<input type=\"radio\" name=\"click_a11y_sz\" id=\"a11y-size-lg\" class=\"sr-only\"/>\
-<input type=\"radio\" name=\"click_a11y_sz\" id=\"a11y-size-xl\" class=\"sr-only\"/>\
-<input type=\"checkbox\" id=\"a11y-contrast\" class=\"sr-only\"/>\
-<input type=\"checkbox\" id=\"a11y-motion\" class=\"sr-only\"/>\
-<input type=\"checkbox\" id=\"a11y-underline\" class=\"sr-only\"/>\
-<input type=\"checkbox\" id=\"a11y-spacing\" class=\"sr-only\"/>\
+<input type=\"radio\" name=\"click_a11y_sz\" id=\"a11y-size-normal\" class=\"click-sr-only\" checked/>\
+<input type=\"radio\" name=\"click_a11y_sz\" id=\"a11y-size-lg\" class=\"click-sr-only\"/>\
+<input type=\"radio\" name=\"click_a11y_sz\" id=\"a11y-size-xl\" class=\"click-sr-only\"/>\
+<input type=\"checkbox\" id=\"a11y-contrast\" class=\"click-sr-only\"/>\
+<input type=\"checkbox\" id=\"a11y-motion\" class=\"click-sr-only\"/>\
+<input type=\"checkbox\" id=\"a11y-underline\" class=\"click-sr-only\"/>\
+<input type=\"checkbox\" id=\"a11y-spacing\" class=\"click-sr-only\"/>\
 <div class=\"a11y-row\"><h2 id=\"click-a11y-title\">{}</h2><button type=\"button\" popovertarget=\"click-a11y\" popovertargetaction=\"hide\" commandfor=\"click-a11y\" command=\"close\" class=\"a11y-btn\">{}</button></div>\
 <fieldset><legend>{}</legend><div class=\"a11y-sizes\">\
 <label for=\"a11y-size-normal\" class=\"a11y-btn click-a11y-sz-normal\">{}</label>\
@@ -1651,10 +2374,10 @@ fn lower_interactive_widgets_ex(
                 };
                 let safe_lbl = escape_click_text(effective_lbl.as_str());
                 let lbl = format!(
-                    "<label for=\"click-marquee-pause\" class=\"{} click-mq-btn\" title=\"{}\"><span class=\"sr-only\">{}</span><span class=\"click-mq-ico-pause\">{}</span><span class=\"click-mq-ico-play\" aria-hidden=\"true\">{}</span></label>",
+                    "<label for=\"click-marquee-pause\" class=\"{} click-mq-btn\" title=\"{}\"><span class=\"click-sr-only\">{}</span><span class=\"click-mq-ico-pause\">{}</span><span class=\"click-mq-ico-play\" aria-hidden=\"true\">{}</span></label>",
                     cls, safe_lbl, safe_lbl, inner, play_svg
                 );
-                let cb_html = format!("<input type=\"checkbox\" id=\"click-marquee-pause\" class=\"sr-only click-mq-ctl\" aria-label=\"{}\"/>", safe_lbl);
+                let cb_html = format!("<input type=\"checkbox\" id=\"click-marquee-pause\" class=\"click-sr-only click-mq-ctl\" aria-label=\"{}\"/>", safe_lbl);
                 if let Some((row_s, row_e)) = find_enclosing_div_open(out.as_str(), btn_s) {
                     let row_open = add_class_to_open_tag(&out[row_s..row_e], "click-mq-row");
                     let between = out[row_e..btn_s].to_string();
@@ -1760,7 +2483,7 @@ fn lower_interactive_widgets_ex(
                 let rid = format!("{}-{}", gid, ti);
                 let chk = if ti == 0 { " checked" } else { "" };
                 radios_html.push_str(&format!(
-                    "<input type=\"radio\" name=\"{}\" id=\"{}\" class=\"sr-only\"{}/>",
+                    "<input type=\"radio\" name=\"{}\" id=\"{}\" class=\"click-sr-only\"{}/>",
                     gid, rid, chk
                 ));
                 new_tl.push_str(&format!(
@@ -1835,7 +2558,7 @@ fn lower_interactive_widgets_ex(
             out = format!("{}{}{}", &out[..sec_start], new_sec, &out[sec_end..]);
 
             extra_css.push_str(&format!(
-                ".{g} .click-tab-lbl{{cursor:pointer;display:inline-flex;align-items:center;justify-content:center;min-width:44px;text-align:center}}.{g} .click-tp, .{g} .click-fig{{display:none}}@keyframes click-tab-in{{from{{opacity:0}}to{{opacity:1}}}}\n",
+                ".{g} .click-tab-lbl{{cursor:pointer;display:inline-flex;align-items:center;justify-content:center;min-width:44px;text-align:center}}@supports selector(:has(*)){{.{g} .click-tp, .{g} .click-fig{{display:none}}}}@keyframes click-tab-in{{from{{opacity:0}}to{{opacity:1}}}}\n",
                 g = gid
             ));
             let (act_col, act_bg, act_ul) = if let Some(c) = cap_opt {
@@ -1852,7 +2575,8 @@ fn lower_interactive_widgets_ex(
                     ".{g}:has(#{g}-{i}:checked) .click-tab-lbl-{i}{{position:relative;color:{ac};background:{ab};box-shadow:inset 0 -2px 0 {au}}}\n\
 .{g}:has(#{g}-{i}:focus-visible) .click-tab-lbl-{i}{{outline:2px solid var(--accent-primary,#35d0ff);outline-offset:2px}}\n\
 .{g}:has(#{g}-{i}:checked) .click-tp-{i}{{display:block;animation:click-tab-in {tr}}}\n\
-.{g}:has(#{g}-{i}:checked) .click-fig-{i}{{display:block;animation:click-tab-in {tr}}}\n",
+.{g}:has(#{g}-{i}:checked) .click-fig-{i}{{display:block;animation:click-tab-in {tr}}}\n\
+@media (forced-colors:active){{.{g}:has(#{g}-{i}:checked) .click-tab-lbl-{i}{{border:2px solid Highlight}}.{g}:has(#{g}-{i}:focus-visible) .click-tab-lbl-{i}{{outline:3px solid CanvasText;outline-offset:2px}}}}\n",
                     g = gid,
                     i = ti,
                     ac = act_col,
@@ -1995,28 +2719,42 @@ fn lower_interactive_widgets_ex(
             for cls_tok in &c.scrolled_nav_added {
                 css_keep.push(cls_tok.clone());
             }
-            let nav_sel = if !c.scrolled_nav_selector.is_empty() {
-                c.scrolled_nav_selector.replace('}', "").replace(';', "")
+            // The probe reads the first <header> or <nav>. Marking that element works whatever its own classes are
+            // (`md:flex` or `top-1/2` would need escaping, and a shared utility class would match other elements).
+            out = mark_first_header(out.as_str(), "click-scrolled-nav");
+            let bg = safe_css_fragment(c.scrolled_nav_bg.as_str());
+            let backdrop = safe_css_fragment(c.scrolled_nav_backdrop.as_str());
+            let backdrop_css = if backdrop.trim().is_empty() {
+                String::new()
             } else {
-                "nav".to_string()
+                format!(";-webkit-backdrop-filter:{b};backdrop-filter:{b}", b = backdrop)
             };
+            extra_css.push_str("@supports (animation-timeline:scroll()){@keyframes click-nav-bg{from{opacity:0}to{opacity:1}}.click-scrolled-nav::before{animation:click-nav-bg linear both;animation-timeline:scroll(root);animation-range:20px 21px}}\n");
+            // Without scroll timelines the header keeps its scrolled look, so its links stay readable over content
             extra_css.push_str(&format!(
-                "@supports (animation-timeline:scroll()){{@keyframes click-nav-bg{{from{{opacity:0}}to{{opacity:1}}}}{}::before{{animation:click-nav-bg linear both;animation-timeline:scroll(root);animation-range:20px 21px}}}}\n",
-                nav_sel
+                "@supports not (animation-timeline:scroll()){{.click-scrolled-nav{{background-color:{}!important{}}}.click-scrolled-nav::before{{opacity:1!important}}}}\n",
+                if bg.trim().is_empty() { "var(--bg-deck,Canvas)" } else { bg.as_str() },
+                backdrop_css
             ));
             if !c.scrolled_cta_bg.is_empty() && !c.scrolled_cta_selector.is_empty() {
-                let cta_sel = c.scrolled_cta_selector.replace('}', "").replace(';', "");
-                let safe_bg = c.scrolled_cta_bg.replace('}', "").replace(';', "");
-                let safe_col = c.scrolled_cta_color.replace('}', "").replace(';', "");
-                let safe_sh = c.scrolled_cta_shadow.replace('}', "").replace(';', "");
-                let safe_bd = c.scrolled_cta_border.replace('}', "").replace(';', "");
-                extra_css.push_str(&format!(
-                    "@supports (animation-timeline:scroll()){{@keyframes click-nav-cta{{from{{}}to{{background:{};color:{};box-shadow:{};border-color:{}}}}}{}{{animation:click-nav-cta linear both;animation-timeline:scroll(root);animation-range:20px 21px}}}}\n",
+                let raw_sel = safe_css_fragment(c.scrolled_cta_selector.as_str());
+                let link_part = raw_sel.find(" a.").or_else(|| raw_sel.find(" a[")).map(|p| raw_sel[p + 1..].to_string()).unwrap_or(raw_sel.clone());
+                let cta_sel = format!(".click-scrolled-nav {}", link_part);
+                let safe_bg = safe_css_fragment(c.scrolled_cta_bg.as_str());
+                let safe_col = safe_css_fragment(c.scrolled_cta_color.as_str());
+                let safe_sh = safe_css_fragment(c.scrolled_cta_shadow.as_str());
+                let safe_bd = safe_css_fragment(c.scrolled_cta_border.as_str());
+                let cta_look = format!(
+                    "background:{};color:{};box-shadow:{};border-color:{}",
                     safe_bg,
                     if safe_col.is_empty() { "inherit" } else { safe_col.as_str() },
                     if safe_sh.is_empty() { "none" } else { safe_sh.as_str() },
-                    if safe_bd.is_empty() { "transparent" } else { safe_bd.as_str() },
-                    cta_sel
+                    if safe_bd.is_empty() { "transparent" } else { safe_bd.as_str() }
+                );
+                extra_css.push_str(&format!(
+                    "@supports (animation-timeline:scroll()){{@keyframes click-nav-cta{{from{{}}to{{{look}}}}}{sel}{{animation:click-nav-cta linear both;animation-timeline:scroll(root);animation-range:20px 21px}}}}\n@supports not (animation-timeline:scroll()){{{sel}{{{look}}}}}\n",
+                    look = cta_look,
+                    sel = cta_sel
                 ));
             }
             count += 1;
@@ -2035,7 +2773,7 @@ fn lower_interactive_widgets_ex(
                         for (pi, _) in c.preset_states.iter().enumerate() {
                             let chk = if pi == 0 { " checked" } else { "" };
                             radios.push_str(&format!(
-                                "<input type=\"radio\" name=\"click-calc-p\" id=\"click-calc-p-{}\" class=\"sr-only\"{}/>",
+                                "<input type=\"radio\" name=\"click-calc-p\" id=\"click-calc-p-{}\" class=\"click-sr-only\"{}/>",
                                 pi, chk
                             ));
                         }
@@ -2099,7 +2837,7 @@ fn lower_interactive_widgets_ex(
                                     panels.push_str(&format!("<div class=\"click-calc-out click-calc-out-{}\">{}</div>", pi, clean_o));
                                 }
                                 out = format!("{}{}{}", &out[..ds + dgt + 1], panels, &out[dend..]);
-                                extra_css.push_str(".click-calc-lbl{cursor:pointer}.click-calc-out{display:none}\n");
+                                extra_css.push_str(".click-calc-lbl{cursor:pointer}@supports selector(:has(*)){.click-calc-out{display:none}}\n");
                                 // Hide dead JS-only clipboard/CSV export buttons inside lowered calculator section (R11)
                                 let mut dscan = 0usize;
                                 while let Some(br) = out[dscan..].find("<button") {
@@ -2119,7 +2857,7 @@ fn lower_interactive_widgets_ex(
                                 }
                                 for pi in 0..c.preset_states.len() {
                                     extra_css.push_str(&format!(
-                                        "main:has(#click-calc-p-{i}:checked) .click-calc-out-{i}{{display:block}}\nmain:has(#click-calc-p-{i}:checked) .click-calc-lbl-{i}{{border-color:var(--accent-primary);color:var(--text-primary)}}\n",
+                                        "main:has(#click-calc-p-{i}:checked) .click-calc-out-{i}{{display:block}}\nmain:has(#click-calc-p-{i}:checked) .click-calc-lbl-{i}{{border-color:var(--accent-primary);color:var(--text-primary)}}\nmain:has(#click-calc-p-{i}:focus-visible) .click-calc-lbl-{i}{{outline:2px solid var(--accent-primary,#35d0ff);outline-offset:2px}}\n@media (forced-colors:active){{main:has(#click-calc-p-{i}:checked) .click-calc-lbl-{i}{{border:2px solid Highlight}}main:has(#click-calc-p-{i}:focus-visible) .click-calc-lbl-{i}{{outline:3px solid CanvasText;outline-offset:2px}}}}\n",
                                         i = pi
                                     ));
                                 }
@@ -2190,9 +2928,61 @@ fn lower_interactive_widgets_ex(
         }
     }
 
+    // 15. Shared rules for generated controls and browsers without the features used above
+    if out.contains("click-sr-only") {
+        extra_css.push_str(CLICK_SR_ONLY_CSS);
+    }
+    if out.contains(" popover=") || out.contains(" popover>") {
+        extra_css.push_str(POPOVER_FALLBACK_CSS);
+    }
+    if out.contains("id=\"click-a11y\"") {
+        extra_css.push_str(A11Y_FORCED_COLORS_CSS);
+    }
+
     let out = hint_secondary_eager_images(out.as_str());
     (out, extra_css, count, css_keep)
 }
+
+/// Add `cls` to the first `<header>` or `<nav>` of the page.
+fn mark_first_header(html: &str, cls: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find('<') {
+        let s = pos + rel;
+        if lower[s..].starts_with("<!--") {
+            pos = lower[s..].find("-->").map(|e| s + e + 3).unwrap_or(lower.len());
+            continue;
+        }
+        for name in ["<header", "<nav"] {
+            let boundary = lower.as_bytes().get(s + name.len()).map(|c| c.is_ascii_whitespace() || *c == b'>').unwrap_or(false);
+            if lower[s..].starts_with(name) && boundary {
+                let Some(tag) = open_tag_at(html, s) else { return html.to_string(); };
+                return format!("{}{}{}", &html[..s], add_class_to_open_tag(tag, cls), &html[s + tag.len()..]);
+            }
+        }
+        pos = s + 1;
+    }
+    html.to_string()
+}
+
+/// Generated radios and checkboxes stay focusable but invisible, whatever utility classes the site has.
+const CLICK_SR_ONLY_CSS: &str = r##"
+.click-sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+"##;
+
+/// Browsers without popovers (Safari before 17, Firefox before 125, Chrome before 114) would show them permanently open.
+const POPOVER_FALLBACK_CSS: &str = r##"
+@supports not selector(:popover-open){[popover]{display:none!important}}
+"##;
+
+/// Windows High Contrast drops backgrounds and shadows, so the chosen state needs a border or outline.
+const A11Y_FORCED_COLORS_CSS: &str = r##"
+@media (forced-colors:active){
+#click-a11y .a11y-btn,#click-a11y .a11y-switch{border:1px solid ButtonText}
+#a11y-size-normal:checked ~ fieldset .click-a11y-sz-normal,#a11y-size-lg:checked ~ fieldset .click-a11y-sz-lg,#a11y-size-xl:checked ~ fieldset .click-a11y-sz-xl,#a11y-contrast:checked ~ .click-a11y-sw-contrast,#a11y-motion:checked ~ .click-a11y-sw-motion,#a11y-underline:checked ~ .click-a11y-sw-underline,#a11y-spacing:checked ~ .click-a11y-sw-spacing{border:3px solid Highlight}
+#a11y-size-normal:focus-visible ~ fieldset .click-a11y-sz-normal,#a11y-size-lg:focus-visible ~ fieldset .click-a11y-sz-lg,#a11y-size-xl:focus-visible ~ fieldset .click-a11y-sz-xl,#a11y-contrast:focus-visible ~ .click-a11y-sw-contrast,#a11y-motion:focus-visible ~ .click-a11y-sw-motion,#a11y-underline:focus-visible ~ .click-a11y-sw-underline,#a11y-spacing:focus-visible ~ .click-a11y-sw-spacing{outline:3px solid CanvasText;outline-offset:2px}
+}
+"##;
 
 const SCROLL_PROGRESS_ZERO_JS_CSS: &str = r##"
 .scroll-progress{transform-origin:left center;transform:scaleX(0)}
@@ -2216,11 +3006,16 @@ const MOBILE_NAV_FALLBACK_CSS: &str = r##"
 
 const MARQUEE_CONTROLS_ZERO_JS_CSS: &str = r##"
 .click-mq-row:has(#click-marquee-pause:focus-visible) .click-mq-btn{outline:2px solid var(--accent-primary,#35d0ff);outline-offset:2px}
-.click-mq-row > div:hover > div:first-child,.click-mq-row > div:focus-within > div:first-child,.click-mq-row:has(#click-marquee-pause:checked) > div > div:first-child,#click-marquee-pause:checked ~ div > div:first-child{animation-play-state:paused}
+.click-mq-row > div:hover > div:first-child,.click-mq-row > div:focus-within > div:first-child,#click-marquee-pause:checked ~ div > div:first-child{animation-play-state:paused}
+.click-mq-row:has(#click-marquee-pause:checked) > div > div:first-child{animation-play-state:paused}
 .click-mq-btn .click-mq-ico-pause{display:inline-flex;align-items:center;justify-content:center}
 .click-mq-btn .click-mq-ico-play{display:none;align-items:center;justify-content:center}
-.click-mq-row:has(#click-marquee-pause:checked) .click-mq-ico-pause,#click-marquee-pause:checked ~ .click-mq-btn .click-mq-ico-pause{display:none}
-.click-mq-row:has(#click-marquee-pause:checked) .click-mq-ico-play,#click-marquee-pause:checked ~ .click-mq-btn .click-mq-ico-play{display:inline-flex}
+#click-marquee-pause:checked ~ .click-mq-btn .click-mq-ico-pause{display:none}
+.click-mq-row:has(#click-marquee-pause:checked) .click-mq-ico-pause{display:none}
+#click-marquee-pause:checked ~ .click-mq-btn .click-mq-ico-play{display:inline-flex}
+.click-mq-row:has(#click-marquee-pause:checked) .click-mq-ico-play{display:inline-flex}
+#click-marquee-pause:focus-visible ~ .click-mq-btn{outline:2px solid var(--accent-primary,#35d0ff);outline-offset:2px}
+@media (forced-colors:active){.click-mq-btn{border:1px solid ButtonText}#click-marquee-pause:checked ~ .click-mq-btn{border:3px solid Highlight}#click-marquee-pause:focus-visible ~ .click-mq-btn{outline:3px solid CanvasText;outline-offset:2px}}
 @media (prefers-reduced-motion:reduce){.click-mq-row > div > div:first-child,#click-marquee-pause ~ div > div:first-child{animation:none!important}}
 "##;
 
@@ -2234,25 +3029,39 @@ const A11Y_POPOVER_ZERO_JS_CSS: &str = r##"
 #a11y-contrast:checked ~ .click-a11y-sw-contrast .a11y-knob:after,#a11y-motion:checked ~ .click-a11y-sw-motion .a11y-knob:after,#a11y-underline:checked ~ .click-a11y-sw-underline .a11y-knob:after,#a11y-spacing:checked ~ .click-a11y-sw-spacing .a11y-knob:after{background:#00131c;transform:translateX(1rem)}
 "##;
 
-fn discover_nav_routes(html: &str, max_pages: usize) -> Vec<String> {
+/// True when a path is a page rather than a file such as `/feed.xml` or `/app.css`.
+fn is_page_path(path: &str) -> bool {
+    if !is_safe_asset_path(path) || is_asset_ext(path) { return false; }
+    if ["/api/", "/_astro/", "/_next/", "/cdn-cgi/"].iter().any(|p| path.starts_with(p)) { return false; }
+    let last = path.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+    ![
+        ".css", ".js", ".mjs", ".map", ".json", ".xml", ".rss", ".atom", ".txt", ".md", ".ics", ".vcf",
+        ".zip", ".gz", ".dmg", ".exe", ".pkg", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".wasm",
+    ].iter().any(|ext| last.ends_with(ext))
+}
+
+/// Pages linked from `html` with same-origin `<a href>`, home first.
+fn discover_nav_routes(html: &str, origin: &str) -> Vec<String> {
     let mut routes: Vec<String> = vec!["/".to_string()];
     let mut seen: HashSet<String> = HashSet::new();
     seen.insert("/".to_string());
+    let lower = html.to_ascii_lowercase();
     let mut pos = 0;
-    while let Some(rel) = html[pos..].find("href=\"/") {
-        if routes.len() >= max_pages { break; }
-        let s = pos + rel + 6;
-        if let Some(e) = html[s..].find('"') {
-            let raw = strip_query_frag(&html[s..s + e]);
-            if is_safe_asset_path(raw) && !is_asset_ext(raw) && !raw.starts_with("/api/") && !raw.starts_with("/_astro/") && !raw.starts_with("/_next/") {
-                let norm = if raw.len() > 1 { raw.trim_end_matches('/').to_string() } else { "/".to_string() };
-                if !seen.contains(&norm) {
-                    seen.insert(norm.clone());
-                    routes.push(norm);
-                }
-            }
-            pos = s + e + 1;
-        } else { break; }
+    while let Some(rel) = lower[pos..].find("<a") {
+        let s = pos + rel;
+        pos = s + 2;
+        if !lower.as_bytes().get(s + 2).map(|c| c.is_ascii_whitespace()).unwrap_or(false) { continue; }
+        let Some(tag) = open_tag_at(html, s) else { break; };
+        pos = s + tag.len();
+        let href = security::decode_html_entities(extract_attr_value(tag, "href").trim());
+        if href.starts_with('?') { continue; }
+        let local = localize_css_ref(href.as_str(), "/", origin).unwrap_or(href);
+        let path = strip_query_frag(local.as_str());
+        if !is_page_path(path) { continue; }
+        let norm = if path.len() > 1 { path.trim_end_matches('/').to_string() } else { "/".to_string() };
+        if seen.insert(norm.clone()) {
+            routes.push(norm);
+        }
     }
     routes
 }
@@ -2305,7 +3114,7 @@ pub fn parse_sitemap_locs(xml: &str, base_origin: &str) -> (Vec<String>, Vec<Str
                 }
             } else if path_part.is_empty() || path_part == "/" {
                 page_routes.push("/".to_string());
-            } else if is_safe_asset_path(path_part) && !is_asset_ext(path_part) {
+            } else if is_page_path(path_part) {
                 page_routes.push(path_part.trim_end_matches('/').to_string());
             }
         }
@@ -2313,6 +3122,9 @@ pub fn parse_sitemap_locs(xml: &str, base_origin: &str) -> (Vec<String>, Vec<Str
     }
     (page_routes, child_sitemaps)
 }
+
+/// Guards against sitemap indexes that generate endless children.
+const MAX_CHILD_SITEMAPS: usize = 1024;
 
 fn discover_sitemap_routes(base_origin: &str, max_pages: usize) -> Vec<String> {
     let mut routes: Vec<String> = vec!["/".to_string()];
@@ -2334,7 +3146,7 @@ fn discover_sitemap_routes(base_origin: &str, max_pages: usize) -> Vec<String> {
                 if seen.insert(r.clone()) { routes.push(r); }
             }
             for c in children {
-                if visited_sm.insert(c.clone()) && queue.len() < 32 {
+                if queue.len() < MAX_CHILD_SITEMAPS && visited_sm.insert(c.clone()) {
                     queue.push(c);
                 }
             }
@@ -2355,7 +3167,7 @@ fn discover_sitemap_routes(base_origin: &str, max_pages: usize) -> Vec<String> {
         let Ok(xml) = fetch_text_checked(sm_url.as_str(), base_origin) else { continue; };
         let (pages, children) = parse_sitemap_locs(xml.as_str(), base_origin);
         for c in children {
-            if visited_sm.insert(c.clone()) && queue.len() < 32 {
+            if queue.len() < MAX_CHILD_SITEMAPS && visited_sm.insert(c.clone()) {
                 queue.push(c);
             }
         }
@@ -2369,12 +3181,21 @@ fn discover_sitemap_routes(base_origin: &str, max_pages: usize) -> Vec<String> {
     routes
 }
 
-fn check_out_dir_safe(out_dir: &str) -> Result<(), String> {
+/// Refuse any output folder that Click does not own. Owned: missing, empty (repo metadata aside), or holding
+/// `click.toml`, the port marker, or a port report. A `src/` folder proves nothing. `force` skips only this test.
+fn check_out_dir_safe(out_dir: &str, force: bool) -> Result<(), String> {
     check_no_symlink(out_dir)?;
+    for sub in ["src/pages", "src/layouts", "src/styles", "src/head", "public"] {
+        check_no_symlink_ancestors(out_dir, sub)?;
+    }
     let p = std::path::Path::new(out_dir);
     if p.exists() {
-        let has_click_toml = std::path::Path::new(&format!("{}/click.toml", out_dir)).exists();
-        let has_src = std::path::Path::new(&format!("{}/src", out_dir)).exists();
+        if !p.is_dir() {
+            return Err(format!("output path '{}' is a file, not a folder", out_dir));
+        }
+        let is_owned = ["click.toml", PORT_MARKER, "click-port-report.json"]
+            .iter()
+            .any(|f| std::path::Path::new(&format!("{}/{}", out_dir, f)).is_file());
         let is_empty = std::fs::read_dir(out_dir)
             .map(|mut rd| {
                 let mut only_meta = true;
@@ -2390,14 +3211,154 @@ fn check_out_dir_safe(out_dir: &str) -> Result<(), String> {
                 only_meta
             })
             .unwrap_or(false);
-        if !is_empty && !has_click_toml && !has_src {
+        if !is_empty && !is_owned && !force {
             return Err(format!(
-                "refused to overwrite non-empty directory '{}' that is not a Click project",
+                "refused to write into '{}': it is not empty and holds no click.toml or earlier port output (choose an empty folder, or use force)",
                 out_dir
             ));
         }
     }
     Ok(())
+}
+
+/// Create the project folders and leave the marker that lets an interrupted port run again.
+fn prepare_out_dir(out_dir: &str) -> Result<(), String> {
+    for sub in ["src/pages", "src/layouts", "src/styles", "src/head", "public"] {
+        let dir = format!("{}/{}", out_dir, sub);
+        std::fs::create_dir_all(dir.as_str()).map_err(|e| format!("mkdir {}: {}", dir, e))?;
+    }
+    let marker = format!("{}/{}", out_dir, PORT_MARKER);
+    check_no_symlink(marker.as_str())?;
+    std::fs::write(marker.as_str(), "Written by click port. This folder may be overwritten by the next port.\n")
+        .map_err(|e| format!("write {}: {}", marker, e))
+}
+
+/// Absolute path with symlinks resolved. Parts that do not exist yet are appended as written.
+fn real_path(path: &str) -> String {
+    let given = std::path::Path::new(path);
+    let mut head = if given.is_absolute() {
+        given.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(given)
+    };
+    let mut missing: Vec<String> = Vec::new();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(&head) {
+            let mut out = real.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_string();
+            for m in missing.iter().rev() {
+                if m == ".." {
+                    let cut = out.rfind('/').unwrap_or(0);
+                    out.truncate(cut);
+                } else if m != "." {
+                    out.push('/');
+                    out.push_str(m.as_str());
+                }
+            }
+            return out;
+        }
+        let text = head.to_string_lossy().replace('\\', "/");
+        let trimmed = text.trim_end_matches('/');
+        let Some(cut) = trimmed.rfind('/') else { return trimmed.to_string(); };
+        missing.push(trimmed[cut + 1..].to_string());
+        let parent = if cut == 0 { "/".to_string() } else { trimmed[..cut].to_string() };
+        head = std::path::PathBuf::from(parent.as_str());
+    }
+}
+
+/// Refuse to port a project onto itself, into one of its folders, or into a folder that contains it.
+fn check_no_overlap(source_dir: &str, out_dir: &str) -> Result<(), String> {
+    let mut a = real_path(source_dir);
+    let mut b = real_path(out_dir);
+    // The usual macOS and Windows disks ignore case
+    if cfg!(any(target_os = "macos", windows)) {
+        a = a.to_lowercase();
+        b = b.to_lowercase();
+    }
+    if a == b || a.starts_with(&format!("{}/", b)) || b.starts_with(&format!("{}/", a)) {
+        return Err(format!(
+            "refused overlapping folders: source '{}' and output '{}' (choose an output folder beside the source, such as ../my-click-site)",
+            source_dir, out_dir
+        ));
+    }
+    Ok(())
+}
+
+/// Write one stylesheet once, named by its content, and add it to the page's list.
+fn write_css_chunk(
+    out_dir: &str,
+    prefix: &str,
+    css: &str,
+    written: &mut HashMap<String, usize>,
+    page_chunks: &mut Vec<String>,
+) -> Result<String, String> {
+    let fname = format!("{}_{}.css", prefix, &std::crypto::sha256::str(css)[..12]);
+    if !written.contains_key(&fname) {
+        let path = format!("{}/src/styles/{}", out_dir, fname);
+        std::fs::write(path.as_str(), css).map_err(|e| format!("write {}: {}", path, e))?;
+        written.insert(fname.clone(), css.len());
+    }
+    if !page_chunks.contains(&fname) {
+        page_chunks.push(fname.clone());
+    }
+    Ok(fname)
+}
+
+/// Write a page's extra `<head>` tags once, named by content. Returns the `head_file` name, or "" for none.
+fn write_head_chunk(out_dir: &str, tags: &[String]) -> Result<String, String> {
+    if tags.is_empty() {
+        return Ok(String::new());
+    }
+    let joined = tags.join("\n  ");
+    let name = format!("h_{}.html", &std::crypto::sha256::str(joined.as_str())[..12]);
+    let path = format!("{}/src/head/{}", out_dir, name);
+    std::fs::write(path.as_str(), format!("  {}\n", joined).as_bytes()).map_err(|e| format!("write {}: {}", path, e))?;
+    Ok(name)
+}
+
+/// Record what this page lost: controls without a script behind them, and islands kept as static HTML.
+fn note_page_gaps(route: &str, body: &str, islands: usize, gaps: &mut Vec<String>) -> usize {
+    let inert = find_inert_controls(body);
+    if !inert.is_empty() {
+        let mut names: Vec<String> = Vec::new();
+        for l in &inert {
+            if names.len() < 5 && !names.contains(l) { names.push(l.clone()); }
+        }
+        gaps.push(format!("route '{}': {} button(s) have no zero-JS action: {}", route, inert.len(), names.join(", ")));
+    }
+    if islands > 0 {
+        gaps.push(format!("route '{}': {} Astro island(s) kept as static HTML; client-only behavior is gone", route, islands));
+    }
+    inert.len()
+}
+
+/// Stylesheets that load another sheet with `@import` still need that file next to them.
+fn collect_css_imports(css: &str, out: &mut HashSet<String>) {
+    let mut pos = 0usize;
+    while let Some(rel) = css[pos..].find("@import") {
+        let s = pos + rel + 7;
+        pos = s;
+        let rest = css[s..].trim_start();
+        let rest = rest.strip_prefix("url(").unwrap_or(rest).trim_start();
+        let quote = rest.chars().next().unwrap_or(' ');
+        let raw = if quote == '"' || quote == '\'' {
+            rest[1..].split(quote).next().unwrap_or("")
+        } else {
+            rest.split(|c| c == ')' || c == ';').next().unwrap_or("").trim()
+        };
+        let path = strip_query_frag(raw);
+        if is_safe_asset_path(path) && path.to_ascii_lowercase().ends_with(".css") {
+            out.insert(path.to_string());
+        }
+    }
+}
+
+fn push_limited(list: &mut Vec<String>, items: &[String], what: &str) {
+    for it in items.iter().take(20) {
+        list.push(it.clone());
+    }
+    if items.len() > 20 {
+        list.push(format!("{} more {}", items.len() - 20, what));
+    }
 }
 
 /// Port a live Astro/Next.js URL (or local repo + `--from-url`) into a complete zero-JS Click project.
@@ -2434,15 +3395,27 @@ pub fn port_from_url_with_options(
     opts: &PortOptions,
 ) -> Result<PortReport, String> {
     let routes_csv = opts.routes_csv.as_str();
-    let max_pages = opts.max_pages;
+    let max_pages = page_limit(opts.max_pages);
     let use_sitemap = opts.use_sitemap;
-    check_out_dir_safe(out_dir)?;
+    check_out_dir_safe(out_dir, opts.force)?;
     if let Some(lp) = local_public_dir {
         check_no_symlink(lp)?;
+        check_no_overlap(lp, out_dir)?;
     }
     let base_origin = origin_of(url);
     if base_origin.is_empty() {
         return Err(format!("invalid URL: {}", url));
+    }
+    check_fetch_origin(base_origin.as_str())?;
+    let mut warnings: Vec<String> = Vec::new();
+    let mut gaps: Vec<String> = Vec::new();
+    let render_active = opts.use_render && port_render::has_clackium();
+    if opts.use_render && !render_active {
+        let why = "headless renderer `clackium` was not found or did not start";
+        if opts.strict {
+            return Err(format!("strict port failed: {} (install it, or pass --no-render to accept unrendered HTML)", why));
+        }
+        warnings.push(format!("{}; pages were ported from raw HTML, so script-rendered content, tab states, and mobile menus may be missing", why));
     }
     let home_html = fetch_text_checked(url, base_origin.as_str())?;
     let framework = detect_framework_from_html(home_html.as_str());
@@ -2458,7 +3431,7 @@ pub fn port_from_url_with_options(
             }
         }
     }
-    let routes: Vec<String> = if !routes_csv.trim().is_empty() {
+    let mut routes: Vec<String> = if !routes_csv.trim().is_empty() {
         routes_csv
             .split(',')
             .map(|r| {
@@ -2469,17 +3442,18 @@ pub fn port_from_url_with_options(
             })
             .collect()
     } else if use_sitemap {
-        let sm = discover_sitemap_routes(base_origin.as_str(), max_pages);
-        if sm.len() > 1 { sm } else { discover_nav_routes(home_html.as_str(), max_pages) }
+        // Ask for one more than the cap, so a cut-off list is noticed below
+        let sm = discover_sitemap_routes(base_origin.as_str(), max_pages.saturating_add(1));
+        if sm.len() > 1 { sm } else { discover_nav_routes(home_html.as_str(), base_origin.as_str()) }
     } else {
-        discover_nav_routes(home_html.as_str(), max_pages)
+        discover_nav_routes(home_html.as_str(), base_origin.as_str())
     };
+    if routes_csv.trim().is_empty() && routes.len() > max_pages {
+        routes.truncate(max_pages);
+        warnings.push(format!("more pages were found than --max-pages {} allows; the rest were not ported (0 means no limit)", max_pages));
+    }
 
-    std::fs::create_dir_all(&format!("{}/src/pages", out_dir)).map_err(|e| format!("mkdir: {}", e))?;
-    std::fs::create_dir_all(&format!("{}/src/layouts", out_dir)).map_err(|e| format!("mkdir: {}", e))?;
-    std::fs::create_dir_all(&format!("{}/src/styles", out_dir)).map_err(|e| format!("mkdir: {}", e))?;
-    std::fs::create_dir_all(&format!("{}/src/head", out_dir)).map_err(|e| format!("mkdir: {}", e))?;
-    std::fs::create_dir_all(&format!("{}/public", out_dir)).map_err(|e| format!("mkdir: {}", e))?;
+    prepare_out_dir(out_dir)?;
     let mut trailing_slash = detect_trailing_slash(base_origin.as_str(), &routes);
 
     // Parallel fetch all routes using a bounded 8-worker pool (8x faster on 100+ page sites)
@@ -2526,11 +3500,10 @@ pub fn port_from_url_with_options(
     }
 
     let mut css_chunks_written: HashMap<String, usize> = HashMap::new();
-    let mut total_css_bytes: usize = 0;
     let mut all_assets: HashSet<String> = HashSet::new();
     all_assets.insert("/favicon.ico".to_string());
-    let mut fetched_ext_css: HashMap<String, String> = HashMap::new();
-    let mut warnings: Vec<String> = Vec::new();
+    // Linked stylesheets by path and media, with the name of the file written for each ("" when it could not be read)
+    let mut linked_css: HashMap<String, String> = HashMap::new();
 
     let mut total_scripts: usize = 0;
     let mut total_islands: usize = 0;
@@ -2571,7 +3544,6 @@ pub fn port_from_url_with_options(
     }
 
     // Rendered-DOM & interactive state capture pass via `clackium` (C1, C3, C4, H2, H3, H4, H5, H6, H9, M3, M6)
-    let render_active = opts.use_render && port_render::has_clackium();
     let mut rendered_map: HashMap<String, RenderedCapture> = HashMap::new();
     let mut failed_captures: Vec<String> = Vec::new();
     let mut locale_drawer_cache: HashMap<String, RenderedCapture> = HashMap::new();
@@ -2709,17 +3681,30 @@ pub fn port_from_url_with_options(
     }
 
     let mut site_lang = "en".to_string();
-    let mut site_html_class = String::new();
-    let mut site_html_theme = String::new();
-    let mut site_viewport = "width=device-width, initial-scale=1".to_string();
-    let mut site_body_id = String::new();
-    let mut site_body_class = String::new();
+    let mut layouts = LayoutSet::new(false);
     let mut site_head_icons: Vec<String> = Vec::new();
     let mut site_name = "Ported Site".to_string();
+    let mut total_inert: usize = 0;
+    let mut invalid_json_ld: usize = 0;
+
+    // Classes and theme that scripts put on <html> at load (`dark`, `js`), learned from the first captured page.
+    // Pages without their own capture get the same change, or they would lose their theme.
+    let mut runtime_added: Vec<String> = Vec::new();
+    let mut runtime_removed: Vec<String> = Vec::new();
+    let mut runtime_theme: Option<(String, String)> = None;
+    for (route, html_res) in &fetched_pages {
+        let Ok(raw_h) = html_res else { continue; };
+        let Some(cap) = rendered_map.get(route) else { continue; };
+        let raw_shell = extract_page_shell(raw_h.as_str());
+        let live = sanitize_attr_token_list(cap.html_class.as_str());
+        runtime_added = live.split_whitespace().filter(|c| !raw_shell.html_class.split_whitespace().any(|r| r == *c)).map(|c| c.to_string()).collect();
+        runtime_removed = raw_shell.html_class.split_whitespace().filter(|c| !live.split_whitespace().any(|l| l == *c)).map(|c| c.to_string()).collect();
+        runtime_theme = Some((raw_shell.theme.clone(), sanitize_attr_token_list(cap.html_theme.as_str())));
+        break;
+    }
     let mut total_unmapped_forms: usize = 0;
     let mut total_copy_buttons: usize = 0;
     let mut total_controlled_inputs: usize = 0;
-    let mut head_chunks_written: HashSet<String> = HashSet::new();
 
     for (route, html_res) in fetched_pages {
         let html = match html_res {
@@ -2730,107 +3715,86 @@ pub fn port_from_url_with_options(
             }
         };
 
-        let mut page_lang = site_lang.clone();
-        if let Some(hs) = html.to_ascii_lowercase().find("<html") {
-            if let Some(gt) = html[hs..].find('>') {
-                let htag = &html[hs..hs + gt + 1];
-                let raw_lang = extract_attr_value(htag, "lang");
-                if !raw_lang.trim().is_empty() {
-                    page_lang = sanitize_lang(raw_lang.as_str());
-                }
-                if pages_ported == 0 {
-                    site_lang = page_lang.clone();
-                    site_html_class = sanitize_attr_token_list(extract_attr_value(htag, "class").as_str());
-                    site_html_theme = sanitize_attr_token_list(extract_attr_value(htag, "data-theme").as_str());
-                }
+        let mut shell = extract_page_shell(html.as_str());
+        if pages_ported == 0 && !shell.lang.is_empty() {
+            site_lang = shell.lang.clone();
+        }
+        let page_lang = if shell.lang.is_empty() { site_lang.clone() } else { shell.lang.clone() };
+        if let Some(c) = rendered_map.get(&route) {
+            if !c.html_class.is_empty() { shell.html_class = sanitize_attr_token_list(c.html_class.as_str()); }
+            if !c.html_theme.is_empty() { shell.theme = sanitize_attr_token_list(c.html_theme.as_str()); }
+        } else {
+            let mut cls: Vec<String> = shell.html_class.split_whitespace().map(|c| c.to_string()).filter(|c| !runtime_removed.contains(c)).collect();
+            for c in &runtime_added {
+                if !cls.contains(c) { cls.push(c.clone()); }
+            }
+            shell.html_class = cls.join(" ");
+            if let Some((raw_theme, live_theme)) = &runtime_theme {
+                if shell.theme == *raw_theme { shell.theme = live_theme.clone(); }
             }
         }
-        if pages_ported == 0 {
-            if let Some(bs) = html.to_ascii_lowercase().find("<body") {
-                if let Some(gt) = html[bs..].find('>') {
-                    let btag = &html[bs..bs + gt + 1];
-                    site_body_id = sanitize_attr_token_list(extract_attr_value(btag, "id").as_str());
-                    site_body_class = sanitize_attr_token_list(extract_attr_value(btag, "class").as_str());
-                }
-            }
+        // A rendered snapshot shows the settled page: never `no-js`, always `motion-ok`
+        if render_active {
+            let mut cls: Vec<&str> = shell.html_class.split_whitespace().filter(|c| *c != "no-js").collect();
+            if !cls.contains(&"motion-ok") { cls.push("motion-ok"); }
+            shell.html_class = cls.join(" ");
         }
 
         let raw_title = security::decode_html_entities(extract_tag_inner(html.as_str(), "<title", "</title>").as_str());
-        let title = sanitize_single_line(raw_title.as_str());
+        let title = collapse_single_line(raw_title.as_str());
         if pages_ported == 0 && !title.is_empty() {
-            site_name = sanitize_single_line(title.split('|').next().unwrap_or(&title));
+            site_name = collapse_single_line(title.split('|').next().unwrap_or(&title));
         }
 
-        let desc = sanitize_single_line(security::decode_html_entities(extract_meta_description(html.as_str()).as_str()).as_str());
-        let (styles, ext_css, head_extras) = extract_styles_and_links(html.as_str(), base_origin.as_str());
+        let desc = collapse_single_line(security::decode_html_entities(extract_meta_description(html.as_str()).as_str()).as_str());
+        // Relative URLs on a page resolve against the address the site serves it from
+        let page_path = if route == "/" || route.contains('.') || trailing_slash != "always" { route.clone() } else { format!("{}/", route) };
+        let res = extract_page_resources(html.as_str(), base_origin.as_str(), page_path.as_str());
+        invalid_json_ld += res.invalid_json_ld;
 
-        let mut page_css_joined = String::new();
         let mut page_style_chunks: Vec<String> = Vec::new();
-        for st in styles {
-            page_css_joined.push_str(st.as_str());
-            page_css_joined.push('\n');
-            let h = std::crypto::sha256::str(st.as_str());
-            let fname = format!("c_{}.css", &h[..12]);
-            if !css_chunks_written.contains_key(&fname) {
-                let mut st_fixed = rewrite_a11y_css_for_zero_js(st.as_str());
-                if !render_active {
-                    st_fixed = resolve_scripting_media_for_zero_js(st_fixed.as_str());
-                }
-                let cpath = format!("{}/src/styles/{}", out_dir, fname);
-                std::fs::write(cpath.as_str(), st_fixed.as_str()).map_err(|e| format!("write {}: {}", cpath, e))?;
-                css_chunks_written.insert(fname.clone(), st_fixed.len());
-                total_css_bytes += st_fixed.len();
-            }
-            if !page_style_chunks.contains(&fname) {
-                page_style_chunks.push(fname);
-            }
+        for st in &res.inline_styles {
+            let fixed = prepare_ported_css(st.as_str(), page_path.as_str(), base_origin.as_str(), render_active);
+            collect_asset_paths("", fixed.as_str(), &mut all_assets);
+            collect_css_imports(fixed.as_str(), &mut all_assets);
+            write_css_chunk(out_dir, "c", fixed.as_str(), &mut css_chunks_written, &mut page_style_chunks)?;
         }
-        for css_url in ext_css {
-            let css_text = if let Some(cached) = fetched_ext_css.get(&css_url) {
-                cached.clone()
-            } else {
-                match fetch_text_checked(css_url.as_str(), base_origin.as_str()) {
-                    Ok(t) => {
-                        fetched_ext_css.insert(css_url.clone(), t.clone());
-                        t
+        for (sheet_ref, media) in &res.stylesheets {
+            let key = format!("{}\n{}", sheet_ref, media);
+            if let Some(known) = linked_css.get(&key).cloned() {
+                if !known.is_empty() && !page_style_chunks.contains(&known) { page_style_chunks.push(known); }
+                continue;
+            }
+            let css_url = format!("{}{}", base_origin, sheet_ref);
+            let fname = match fetch_text_checked(css_url.as_str(), base_origin.as_str()) {
+                Ok(css_text) => {
+                    let wrapped = wrap_css_in_media(css_text.as_str(), media.as_str());
+                    let fixed = prepare_ported_css(wrapped.as_str(), strip_query_frag(sheet_ref.as_str()), base_origin.as_str(), render_active);
+                    collect_asset_paths("", fixed.as_str(), &mut all_assets);
+                    collect_css_imports(fixed.as_str(), &mut all_assets);
+                    if fixed.trim().is_empty() {
+                        String::new()
+                    } else {
+                        write_css_chunk(out_dir, "c", fixed.as_str(), &mut css_chunks_written, &mut page_style_chunks)?
                     }
-                    Err(_) => String::new(),
+                }
+                Err(e) => {
+                    warnings.push(format!("stylesheet {} is missing from the port: {}", sheet_ref, e));
+                    String::new()
                 }
             };
-            if !css_text.is_empty() {
-                page_css_joined.push_str(css_text.as_str());
-                page_css_joined.push('\n');
-                let h = std::crypto::sha256::str(css_text.as_str());
-                let fname = format!("c_{}.css", &h[..12]);
-                if !css_chunks_written.contains_key(&fname) {
-                    let mut css_fixed = rewrite_a11y_css_for_zero_js(css_text.as_str());
-                    if !render_active {
-                        css_fixed = resolve_scripting_media_for_zero_js(css_fixed.as_str());
-                    }
-                    let cpath = format!("{}/src/styles/{}", out_dir, fname);
-                    std::fs::write(cpath.as_str(), css_fixed.as_str()).map_err(|e| format!("write {}: {}", cpath, e))?;
-                    css_chunks_written.insert(fname.clone(), css_fixed.len());
-                    total_css_bytes += css_fixed.len();
-                }
-                if !page_style_chunks.contains(&fname) {
-                    page_style_chunks.push(fname);
-                }
-            }
+            linked_css.insert(key, fname);
         }
 
         let (page_meta_tags, page_alternates, vp) = extract_page_head_meta(html.as_str(), base_origin.as_str(), &mut all_assets);
-        if pages_ported == 0 && !vp.is_empty() {
-            site_viewport = vp;
-        }
-        collect_asset_paths(html.as_str(), page_css_joined.as_str(), &mut all_assets);
+        shell.viewport = vp;
+        collect_asset_paths(html.as_str(), "", &mut all_assets);
 
         // Prefer rendered settled DOM when captured, AND ALWAYS fill missing mobile drawer / scrolled nav / canvas class from locale cache (R5)!
         let mut merged_cap_holder: Option<RenderedCapture> = None;
         let locale_fb = locale_drawer_cache.get(&page_lang).or_else(|| locale_drawer_cache.get("en"));
         let page_cap_opt: Option<&RenderedCapture> = if let Some(c) = rendered_map.get(&route) {
-            if pages_ported == 0 && !c.html_class.is_empty() {
-                site_html_class = sanitize_attr_token_list(c.html_class.as_str());
-            }
+
             total_unmapped_forms += c.unmapped_forms;
             total_copy_buttons += c.copy_buttons;
             total_controlled_inputs += c.controlled_inputs;
@@ -2911,42 +3875,17 @@ pub fn port_from_url_with_options(
             page_canvas_css,
         );
         total_widgets += wcount;
+        total_inert += note_page_gaps(route.as_str(), lowered_body.as_str(), isl, &mut gaps);
         if !widget_css.is_empty() {
-            let wh = std::crypto::sha256::str(widget_css.as_str());
-            let wname = format!("w_{}.css", &wh[..12]);
-            if !css_chunks_written.contains_key(&wname) {
-                let wpath = format!("{}/src/styles/{}", out_dir, wname);
-                std::fs::write(wpath.as_str(), widget_css.as_str()).map_err(|e| format!("write {}: {}", wpath, e))?;
-                css_chunks_written.insert(wname.clone(), widget_css.len());
-                total_css_bytes += widget_css.len();
-            }
-            if !page_style_chunks.contains(&wname) {
-                page_style_chunks.push(wname);
-            }
+            write_css_chunk(out_dir, "w", widget_css.as_str(), &mut css_chunks_written, &mut page_style_chunks)?;
         }
 
-        let mut page_json_ld = String::new();
-        for item in head_extras {
-            if item.starts_with("<script") {
-                page_json_ld.push_str(item.as_str());
-                page_json_ld.push('\n');
-            } else if !site_head_icons.contains(&item) {
-                site_head_icons.push(item);
-            }
+        let page_json_ld = res.json_ld.iter().map(|j| format!("{}\n", j)).collect::<Vec<String>>().join("");
+        for icon in &res.icons {
+            if !site_head_icons.contains(icon) { site_head_icons.push(icon.clone()); }
         }
-
-        let mut head_file_name = String::new();
-        if !page_meta_tags.is_empty() {
-            let h_joined = page_meta_tags.join("\n  ");
-            let hh = std::crypto::sha256::str(h_joined.as_str());
-            let hname = format!("h_{}.html", &hh[..12]);
-            if head_chunks_written.insert(hname.clone()) {
-                let hpath = format!("{}/src/head/{}", out_dir, hname);
-                std::fs::write(hpath.as_str(), format!("  {}\n", h_joined).as_bytes())
-                    .map_err(|e| format!("write {}: {}", hpath, e))?;
-            }
-            head_file_name = hname;
-        }
+        let head_file_name = write_head_chunk(out_dir, &page_meta_tags)?;
+        let layout_name = layouts.name_for(&shell);
 
         let page_rel_file = if route == "/404.html" {
             "404.click".to_string()
@@ -2957,10 +3896,10 @@ pub fn port_from_url_with_options(
         ensure_parent(page_file.as_str())?;
         let mut page_src = String::new();
         page_src.push_str("---\n");
-        page_src.push_str("layout = \"BaseLayout\"\n");
+        page_src.push_str(&format!("layout = \"{}\"\n", layout_name));
         page_src.push_str(&format!("lang = \"{}\"\n", page_lang));
-        page_src.push_str(&format!("title = \"{}\"\n", title));
-        page_src.push_str(&format!("description = \"{}\"\n", desc));
+        page_src.push_str(&format!("title = \"{}\"\n", escape_quoted_value(title.as_str())));
+        page_src.push_str(&format!("description = \"{}\"\n", escape_quoted_value(desc.as_str())));
         if lowered_body.contains("click-marquee-pause") && page_cap_opt.map(|c| c.mq_stride_desktop <= 40.0).unwrap_or(true) {
             warnings.push(format!("route '{}': marquee fell back to unmeasured loop estimate (run with --render for exact px/s)", route));
         }
@@ -2993,7 +3932,7 @@ pub fn port_from_url_with_options(
         pages_ported += 1;
     }
 
-    let css_bytes = total_css_bytes;
+    let css_bytes: usize = css_chunks_written.values().sum();
 
     // Copy local assets first, then parallel-fetch remaining remote assets (8 workers)
     let mut assets_copied: usize = 0;
@@ -3034,50 +3973,40 @@ pub fn port_from_url_with_options(
             let out_c = out_dir.to_string();
             handles.push(std::thread::spawn(move || {
                 let mut cnt: usize = 0;
+                let mut failed: Vec<String> = Vec::new();
                 for asset_rel in bucket {
                     let asset_url = format!("{}{}", origin_c, asset_rel);
-                    if let Ok(bytes) = fetch_bytes_checked(asset_url.as_str(), origin_c.as_str()) {
-                        let dest = format!("{}/public{}", out_c, asset_rel);
-                        if std::fs::write(dest.as_str(), &bytes).is_ok() {
-                            cnt += 1;
-                        }
+                    let dest = format!("{}/public{}", out_c, asset_rel);
+                    let saved = fetch_bytes_checked(asset_url.as_str(), origin_c.as_str())
+                        .and_then(|bytes| std::fs::write(dest.as_str(), &bytes).map_err(|e| format!("write {}: {}", dest, e)));
+                    match saved {
+                        Ok(_) => cnt += 1,
+                        // /favicon.ico is always tried, whether or not the site has one
+                        Err(e) => if asset_rel != "/favicon.ico" { failed.push(format!("asset {} is missing from the port: {}", asset_rel, e)); },
                     }
                 }
-                cnt
+                (cnt, failed)
             }));
         }
+        let mut failed_assets: Vec<String> = Vec::new();
         for h in handles {
             match h.join() {
-                Ok(c) => assets_copied += c,
+                Ok((c, mut failed)) => {
+                    assets_copied += c;
+                    failed_assets.append(&mut failed);
+                }
                 Err(_) => return Err("port asset fetch worker thread panicked".to_string()),
             }
         }
+        failed_assets.sort();
+        push_limited(&mut warnings, &failed_assets, "asset(s) could not be fetched");
     }
 
-    // Ensure no-js is removed and motion-ok is present when rendered snapshot was captured
-    if render_active {
-        let mut cls_parts: Vec<&str> = site_html_class.split_whitespace().filter(|c| *c != "no-js").collect();
-        if !cls_parts.contains(&"motion-ok") {
-            cls_parts.push("motion-ok");
-        }
-        site_html_class = cls_parts.join(" ");
-    }
-    let icons_block = site_head_icons.join("\n  ");
-    let layout_src = format!(
-        "<!doctype html>\n<html lang=\"{{lang}}\"{}{}>\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"{}\">\n  <title>{{title}}</title>\n  <meta name=\"description\" content=\"{{description}}\">\n  <link rel=\"canonical\" href=\"{{canonical}}\">\n  {}\n</head>\n<body{}{}>\n  <slot />\n</body>\n</html>\n",
-        if site_html_class.is_empty() { String::new() } else { format!(" class=\"{}\"", site_html_class) },
-        if site_html_theme.is_empty() { String::new() } else { format!(" data-theme=\"{}\"", site_html_theme) },
-        security::escape_html(site_viewport.as_str()),
-        icons_block,
-        if site_body_id.is_empty() { String::new() } else { format!(" id=\"{}\"", site_body_id) },
-        if site_body_class.is_empty() { String::new() } else { format!(" class=\"{}\"", site_body_class) }
-    );
-    std::fs::write(&format!("{}/src/layouts/BaseLayout.click", out_dir), layout_src.as_str())
-        .map_err(|e| format!("write BaseLayout.click: {}", e))?;
+    layouts.write_all(out_dir, &site_head_icons)?;
 
     let mut cfg_src = format!(
-        "name = \"{}\"\nsite_url = \"{}\"\ndefault_lang = \"{}\"\n\n[build]\ninline_css = true\npurge_css = true\npreload_fonts = true\nminify = true\nprecompress = true\ntrailing_slash = \"{}\"\n\n[security]\nzero_js = true\nhsts = true\nhsts_preload = true\n",
-        sanitize_single_line(site_name.as_str()),
+        "name = \"{}\"\nsite_url = \"{}\"\ndefault_lang = \"{}\"\n\n[build]\ninline_css = true\npurge_css = true\npreload_fonts = true\nminify = true\nprecompress = true\ntrailing_slash = \"{}\"\n\n[security]\nzero_js = true\nhsts = true\nhsts_preload = false\n",
+        escape_quoted_value(site_name.as_str()),
         sanitize_single_line(base_origin.as_str()),
         site_lang,
         trailing_slash
@@ -3112,6 +4041,12 @@ pub fn port_from_url_with_options(
     if total_copy_buttons > 0 {
         warnings.push(format!("{} clipboard copy button(s) hidden in zero-JS mode (snippets enabled with user-select:all)", total_copy_buttons));
     }
+    if total_inert > 0 {
+        warnings.push(format!("{} button(s) have no zero-JS action; see \"gaps\" in click-port-report.json", total_inert));
+    }
+    if invalid_json_ld > 0 {
+        warnings.push(format!("{} JSON-LD block(s) dropped: not valid JSON on the source site", invalid_json_ld));
+    }
     let reported_unmapped = if !opts.form_action.trim().is_empty() { 0 } else { total_unmapped_forms };
     let report_json = serde_json::json!({
         "framework": framework,
@@ -3125,6 +4060,7 @@ pub fn port_from_url_with_options(
         "controlled_inputs": total_controlled_inputs,
         "copy_buttons": total_copy_buttons,
         "warnings": warnings,
+        "gaps": gaps,
     });
     if let Ok(pretty) = serde_json::to_string_pretty(&report_json) {
         let _ = std::fs::write(&format!("{}/click-port-report.json", out_dir), pretty.as_bytes());
@@ -3146,6 +4082,7 @@ pub fn port_from_url_with_options(
         zero_js_widgets: total_widgets,
         css_bytes,
         warnings,
+        gaps,
         out_dir: out_dir.to_string(),
     })
 }
@@ -3280,7 +4217,102 @@ fn convert_source_markup_to_click(raw: &str, is_astro: bool) -> (String, String,
     let (clean, sc, _) = sanitize_body_html(body.as_str());
     scripts_stripped += sc;
 
-    (clean, sanitize_single_line(title.as_str()), sanitize_single_line(desc.as_str()), scripts_stripped, has_dynamic_jsx)
+    (clean, collapse_single_line(title.as_str()), collapse_single_line(desc.as_str()), scripts_stripped, has_dynamic_jsx)
+}
+
+/// First quoted value after `key` on a line that is not a comment.
+fn quoted_value_after(text: &str, key: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with("//") || t.starts_with('#') || t.starts_with('*') { continue; }
+        let mut pos = 0usize;
+        while let Some(rel) = t[pos..].find(key) {
+            let s = pos + rel;
+            let after = s + key.len();
+            pos = after;
+            let whole_word = s == 0 || !matches!(t.as_bytes()[s - 1], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-' | b'.');
+            let rest = t[after..].trim_start_matches(|c| c == '"' || c == '\'' || c == ' ');
+            if !whole_word || !(rest.starts_with(':') || rest.starts_with('=')) { continue; }
+            // Up to the end of the line: `routes = ["a.com/*", "b.com/*"]` holds several values
+            let mut chunk = &rest[1..];
+            while let Some(q_at) = chunk.find(|c| c == '"' || c == '\'' || c == '`') {
+                let q = chunk.as_bytes()[q_at] as char;
+                let Some(len) = chunk[q_at + 1..].find(q) else { break; };
+                found.push(chunk[q_at + 1..q_at + 1 + len].to_string());
+                chunk = &chunk[q_at + 2 + len..];
+            }
+            break;
+        }
+    }
+    found
+}
+
+fn canonical_href(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find("<link") {
+        let s = pos + rel;
+        let Some(tag) = open_tag_at(html, s) else { break; };
+        if extract_attr_value(tag, "rel").eq_ignore_ascii_case("canonical") {
+            return security::decode_html_entities(extract_attr_value(tag, "href").trim());
+        }
+        pos = s + tag.len();
+    }
+    String::new()
+}
+
+/// Public origin a URL belongs to, or "" for local previews and invalid values.
+fn public_origin(url: &str) -> String {
+    let origin = origin_of(url.trim());
+    if origin.is_empty() || is_private_host(host_of_origin(origin.as_str()).as_str()) { String::new() } else { origin }
+}
+
+/// Find the site's own address: a built page's canonical link, then `site` in the Astro config, then a
+/// Cloudflare route. Returns "" when the project does not say.
+fn detect_local_site_url(src: &str, html_files: &[(String, String)]) -> String {
+    for (_, path) in html_files.iter().take(20) {
+        let Ok(html) = std::fs::read_to_string(path.as_str()) else { continue; };
+        let origin = public_origin(canonical_href(html.as_str()).as_str());
+        if !origin.is_empty() { return origin; }
+    }
+    for ext in ["mjs", "ts", "js", "mts", "cjs"] {
+        let Ok(text) = std::fs::read_to_string(&format!("{}/astro.config.{}", src, ext)) else { continue; };
+        for v in quoted_value_after(text.as_str(), "site") {
+            let origin = public_origin(v.as_str());
+            if !origin.is_empty() { return origin; }
+        }
+    }
+    for name in ["wrangler.toml", "wrangler.jsonc", "wrangler.json"] {
+        let Ok(text) = std::fs::read_to_string(&format!("{}/{}", src, name)) else { continue; };
+        for key in ["pattern", "route", "routes"] {
+            for v in quoted_value_after(text.as_str(), key) {
+                let bare = v.trim_start_matches("https://").trim_start_matches("http://");
+                let host = bare.split('/').next().unwrap_or("");
+                if host.contains('.') && !host.contains('*') {
+                    let origin = public_origin(&format!("https://{}", host));
+                    if !origin.is_empty() { return origin; }
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+/// Copy one file of a build folder into `public/` unless it is already there.
+fn copy_build_file(build_root: &str, rel: &str, out_dir: &str) -> Result<bool, String> {
+    let dest = format!("{}/public{}", out_dir, rel);
+    if std::path::Path::new(dest.as_str()).exists() || check_no_symlink_ancestors(build_root, rel).is_err() {
+        return Ok(false);
+    }
+    let from = format!("{}{}", build_root, rel);
+    if !std::path::Path::new(from.as_str()).is_file() {
+        return Ok(false);
+    }
+    ensure_parent(dest.as_str())?;
+    let bytes = std::fs::read(from.as_str()).map_err(|e| format!("read {}: {}", from, e))?;
+    std::fs::write(dest.as_str(), &bytes).map_err(|e| format!("write {}: {}", dest, e))?;
+    Ok(true)
 }
 
 /// Port a local Astro or Next.js project directory directly from source (or prebuilt `dist/`/`out/` if present).
@@ -3291,33 +4323,35 @@ pub fn port_local_project(
     routes_csv: &str,
     max_pages: usize,
 ) -> Result<PortReport, String> {
+    let mut opts = PortOptions::defaults();
+    opts.from_url = from_url.to_string();
+    opts.routes_csv = routes_csv.to_string();
+    opts.max_pages = max_pages;
+    opts.use_render = false;
+    port_local_project_with_options(source_dir, out_dir, &opts)
+}
+
+/// Like `port_local_project`, with every option. With `from_url` set, pages come from that URL and files from `public/`.
+pub fn port_local_project_with_options(source_dir: &str, out_dir: &str, opts: &PortOptions) -> Result<PortReport, String> {
     let src = source_dir.trim_end_matches('/');
     check_no_symlink(src)?;
+    check_no_overlap(source_dir, out_dir)?;
 
     let pub_dir = format!("{}/public", src);
-    let lp_opt = if std::path::Path::new(pub_dir.as_str()).exists() {
-        check_no_symlink(pub_dir.as_str())?;
-        if std::path::Path::new(pub_dir.as_str()).is_dir() {
-            Some(pub_dir.as_str())
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    check_no_symlink(pub_dir.as_str())?;
+    let lp_opt = if std::path::Path::new(pub_dir.as_str()).is_dir() { Some(pub_dir.as_str()) } else { None };
 
-    if !from_url.is_empty() {
-        return port_from_url(from_url, out_dir, lp_opt, routes_csv, max_pages);
+    if !opts.from_url.trim().is_empty() {
+        return port_from_url_with_options(opts.from_url.trim(), out_dir, lp_opt, opts);
     }
 
-    check_out_dir_safe(out_dir)?;
+    let max_pages = page_limit(opts.max_pages);
+    check_out_dir_safe(out_dir, opts.force)?;
     let framework = detect_framework_from_dir(src);
-    std::fs::create_dir_all(&format!("{}/src/pages", out_dir)).map_err(|e| format!("mkdir: {}", e))?;
-    std::fs::create_dir_all(&format!("{}/src/layouts", out_dir)).map_err(|e| format!("mkdir: {}", e))?;
-    std::fs::create_dir_all(&format!("{}/src/styles", out_dir)).map_err(|e| format!("mkdir: {}", e))?;
-    std::fs::create_dir_all(&format!("{}/public", out_dir)).map_err(|e| format!("mkdir: {}", e))?;
+    prepare_out_dir(out_dir)?;
 
     let mut warnings: Vec<String> = Vec::new();
+    let mut gaps: Vec<String> = Vec::new();
     let mut assets_copied: usize = 0;
 
     // Copy public/ assets safely (M6: rejects symlinks!)
@@ -3329,11 +4363,9 @@ pub fn port_local_project(
             if !is_safe_asset_path(rel) { continue; }
             let dest = format!("{}/public{}", out_dir, rel);
             ensure_parent(dest.as_str())?;
-            if let Ok(bytes) = std::fs::read(pf.as_str()) {
-                if std::fs::write(dest.as_str(), &bytes).is_ok() {
-                    assets_copied += 1;
-                }
-            }
+            let bytes = std::fs::read(pf.as_str()).map_err(|e| format!("read {}: {}", pf, e))?;
+            std::fs::write(dest.as_str(), &bytes).map_err(|e| format!("write {}: {}", dest, e))?;
+            assets_copied += 1;
         }
     }
 
@@ -3350,29 +4382,29 @@ pub fn port_local_project(
             for bf in &bfiles {
                 if bf.ends_with(".html") {
                     let rel = &bf[bd.len()..];
-                    prebuilt_htmls.push((rel.to_string(), bf.clone()));
+                    // The home page comes first: it names the site, and a page cap must never drop it
+                    let at = if rel == "/index.html" { 0 } else { prebuilt_htmls.len() };
+                    prebuilt_htmls.insert(at, (rel.to_string(), bf.clone()));
                 }
             }
             if !prebuilt_htmls.is_empty() {
                 prebuilt_root = bd;
-                // Also copy static assets from prebuilt dir (`_astro/`, `_next/`, images, fonts)
+                // Also copy static assets from prebuilt dir (`_astro/`, `_next/`, images, fonts, media)
                 for bf in &bfiles {
                     let rel = &bf[prebuilt_root.len()..];
-                    if is_safe_asset_path(rel) && is_asset_ext(rel) {
-                        let dest = format!("{}/public{}", out_dir, rel);
-                        if !std::path::Path::new(dest.as_str()).exists() {
-                            ensure_parent(dest.as_str())?;
-                            if let Ok(bytes) = std::fs::read(bf.as_str()) {
-                                if std::fs::write(dest.as_str(), &bytes).is_ok() {
-                                    assets_copied += 1;
-                                }
-                            }
-                        }
+                    let wanted = is_asset_ext(rel) || matches!(rel, "/robots.txt" | "/llms.txt" | "/llms-full.txt");
+                    if is_safe_asset_path(rel) && wanted && copy_build_file(prebuilt_root.as_str(), rel, out_dir)? {
+                        assets_copied += 1;
                     }
                 }
                 break;
             }
         }
+    }
+
+    let site_url = detect_local_site_url(src, &prebuilt_htmls);
+    if site_url.is_empty() {
+        warnings.push("no site address found in canonical links, astro.config, or wrangler config; set site_url in click.toml before you deploy".to_string());
     }
 
     let mut css_seen: HashSet<String> = HashSet::new();
@@ -3381,63 +4413,82 @@ pub fn port_local_project(
     let mut scripts_stripped: usize = 0;
     let mut islands_unwrapped: usize = 0;
     let mut zero_js_widgets: usize = 0;
+    let mut total_inert: usize = 0;
+    let mut invalid_json_ld: usize = 0;
     let mut site_lang = "en".to_string();
-    let mut site_html_class = String::new();
-    let mut site_html_theme = String::new();
-    let mut site_body_id = String::new();
-    let mut site_body_class = String::new();
+    let mut site_name = "Ported Site".to_string();
+    let mut trailing_slash = "always";
+    let mut layouts = LayoutSet::new(true);
     let mut site_head_icons: Vec<String> = Vec::new();
 
     if !prebuilt_htmls.is_empty() {
+        // `about.html` is served as /about, `about/index.html` as /about/
+        let has_flat = prebuilt_htmls.iter().any(|(r, _)| !r.ends_with("/index.html") && r != "/404.html" && r != "/500.html");
+        let has_folders = prebuilt_htmls.iter().any(|(r, _)| r != "/index.html" && r.ends_with("/index.html"));
+        if has_flat && !has_folders { trailing_slash = "never"; }
+
+        if prebuilt_htmls.len() > max_pages {
+            warnings.push(format!("{} of {} built pages were not ported because of --max-pages {} (0 means no limit)", prebuilt_htmls.len() - max_pages, prebuilt_htmls.len(), max_pages));
+        }
+        let mut head_assets: HashSet<String> = HashSet::new();
         for (rel, path) in prebuilt_htmls {
             if pages_ported >= max_pages { break; }
-            let Ok(html) = std::fs::read_to_string(path.as_str()) else { continue; };
-            if pages_ported == 0 {
-                if let Some(hs) = html.to_ascii_lowercase().find("<html") {
-                    if let Some(gt) = html[hs..].find('>') {
-                        let htag = &html[hs..hs + gt + 1];
-                        site_lang = sanitize_lang(extract_attr_value(htag, "lang").as_str());
-                        site_html_class = sanitize_attr_token_list(extract_attr_value(htag, "class").as_str());
-                    site_html_theme = sanitize_attr_token_list(extract_attr_value(htag, "data-theme").as_str());
-                    }
-                }
-                if let Some(bs) = html.to_ascii_lowercase().find("<body") {
-                    if let Some(gt) = html[bs..].find('>') {
-                        let btag = &html[bs..bs + gt + 1];
-                    site_body_id = sanitize_attr_token_list(extract_attr_value(btag, "id").as_str());
-                    site_body_class = sanitize_attr_token_list(extract_attr_value(btag, "class").as_str());
-                    }
-                }
-            }
-
-            let title = sanitize_single_line(security::decode_html_entities(extract_tag_inner(html.as_str(), "<title", "</title>").as_str()).as_str());
-            let desc = sanitize_single_line(security::decode_html_entities(extract_meta_description(html.as_str()).as_str()).as_str());
-            let (styles, ext_css_paths, head_extras) = extract_styles_and_links(html.as_str(), "");
-
-            let mut page_font_styles = String::new();
-            for st in styles {
-                if st.contains("@font-face") && st.len() < 4096 {
-                    page_font_styles.push_str(&format!("<style>{}</style>\n", st));
+            let html = match std::fs::read_to_string(path.as_str()) {
+                Ok(h) => h,
+                Err(e) => {
+                    warnings.push(format!("skip {}: {}", rel, e));
                     continue;
                 }
-                let h = std::crypto::sha256::str(st.as_str());
-                if css_seen.insert(h) {
-                    css_blocks.push(st);
+            };
+            let mut shell = extract_page_shell(html.as_str());
+            if pages_ported == 0 && !shell.lang.is_empty() {
+                site_lang = shell.lang.clone();
+            }
+            if shell.lang.is_empty() { shell.lang = site_lang.clone(); }
+
+            let title = collapse_single_line(security::decode_html_entities(extract_tag_inner(html.as_str(), "<title", "</title>").as_str()).as_str());
+            if pages_ported == 0 && !title.is_empty() {
+                site_name = collapse_single_line(title.split('|').next().unwrap_or(&title));
+            }
+            let desc = collapse_single_line(security::decode_html_entities(extract_meta_description(html.as_str()).as_str()).as_str());
+            let res = extract_page_resources(html.as_str(), site_url.as_str(), rel.as_str());
+            invalid_json_ld += res.invalid_json_ld;
+
+            let mut page_font_styles = String::new();
+            for st in &res.inline_styles {
+                let fixed = prepare_ported_css(st.as_str(), rel.as_str(), site_url.as_str(), false);
+                if fixed.contains("@font-face") && fixed.len() < 4096 {
+                    page_font_styles.push_str(&format!("<style>{}</style>\n", fixed));
+                    continue;
+                }
+                if css_seen.insert(std::crypto::sha256::str(fixed.as_str())) {
+                    css_blocks.push(fixed);
                 }
             }
-            for css_rel in ext_css_paths {
-                if is_safe_asset_path(css_rel.as_str())
-                    && check_no_symlink_ancestors(prebuilt_root.as_str(), css_rel.as_str()).is_ok()
-                {
-                    let css_file = format!("{}{}", prebuilt_root, css_rel);
-                    if let Ok(css_txt) = std::fs::read_to_string(css_file.as_str()) {
-                        let h = std::crypto::sha256::str(css_txt.as_str());
-                        if css_seen.insert(h) {
-                            css_blocks.push(css_txt);
+            for (sheet_ref, media) in &res.stylesheets {
+                let css_rel = strip_query_frag(sheet_ref.as_str());
+                if check_no_symlink_ancestors(prebuilt_root.as_str(), css_rel).is_err() { continue; }
+                match std::fs::read_to_string(&format!("{}{}", prebuilt_root, css_rel)) {
+                    Ok(css_txt) => {
+                        let wrapped = wrap_css_in_media(css_txt.as_str(), media.as_str());
+                        let fixed = prepare_ported_css(wrapped.as_str(), css_rel, site_url.as_str(), false);
+                        if css_seen.insert(std::crypto::sha256::str(fixed.as_str())) {
+                            collect_css_imports(fixed.as_str(), &mut head_assets);
+                            css_blocks.push(fixed);
                         }
+                    }
+                    Err(e) => {
+                        let note = format!("stylesheet {} is missing from the port: {}", css_rel, e);
+                        if !warnings.contains(&note) { warnings.push(note); }
                     }
                 }
             }
+
+            let (page_meta_tags, page_alternates, vp) = extract_page_head_meta(html.as_str(), site_url.as_str(), &mut head_assets);
+            shell.viewport = vp;
+
+            let route = rel.trim_end_matches("/index.html").trim_end_matches(".html");
+            let route_norm = if route.is_empty() || route == "/index" { "/" } else { route };
 
             let body_inner = extract_tag_inner(html.as_str(), "<body", "</body>");
             let (clean, sc, isl) = sanitize_body_html(body_inner.as_str());
@@ -3445,38 +4496,45 @@ pub fn port_local_project(
             scripts_stripped += sc;
             islands_unwrapped += isl;
             zero_js_widgets += wc;
-            if !wcss.is_empty() {
-                let h = std::crypto::sha256::str(wcss.as_str());
-                if css_seen.insert(h) {
-                    css_blocks.push(wcss);
-                }
+            total_inert += note_page_gaps(route_norm, lowered.as_str(), isl, &mut gaps);
+            if !wcss.is_empty() && css_seen.insert(std::crypto::sha256::str(wcss.as_str())) {
+                css_blocks.push(wcss);
             }
 
-            let mut page_json_ld = String::new();
-            for item in head_extras {
-                if item.starts_with("<script") {
-                    page_json_ld.push_str(item.as_str());
-                    page_json_ld.push('\n');
-                } else if !site_head_icons.contains(&item) {
-                    site_head_icons.push(item);
-                }
+            for icon in &res.icons {
+                if !site_head_icons.contains(icon) { site_head_icons.push(icon.clone()); }
             }
+            let head_file_name = write_head_chunk(out_dir, &page_meta_tags)?;
+            let layout_name = layouts.name_for(&shell);
 
-            let route = rel.trim_end_matches("/index.html").trim_end_matches(".html");
-            let route_norm = if route.is_empty() { "/" } else { route };
             let out_page = format!("{}/src/pages/{}", out_dir, route_to_page_file(route_norm));
             ensure_parent(out_page.as_str())?;
             let mut content = format!(
-                "---\nlayout = \"BaseLayout\"\ntitle = \"{}\"\ndescription = \"{}\"\n---\n",
-                title, desc
+                "---\nlayout = \"{}\"\nlang = \"{}\"\ntitle = \"{}\"\ndescription = \"{}\"\n",
+                layout_name, shell.lang, escape_quoted_value(title.as_str()), escape_quoted_value(desc.as_str())
             );
-            if !page_font_styles.is_empty() { content.push_str(page_font_styles.as_str()); }
-            if !page_json_ld.is_empty() { content.push_str(page_json_ld.as_str()); }
+            if !head_file_name.is_empty() {
+                content.push_str(&format!("head_file = \"{}\"\n", head_file_name));
+            }
+            if !page_alternates.is_empty() {
+                let alt_str: Vec<String> = page_alternates.iter().map(|(l, h)| format!("{}={}", l, h)).collect();
+                content.push_str(&format!("alternates = \"{}\"\n", alt_str.join("|")));
+            }
+            content.push_str("---\n");
+            content.push_str(page_font_styles.as_str());
+            for ld in &res.json_ld {
+                content.push_str(ld.as_str());
+                content.push('\n');
+            }
             content.push_str(lowered.as_str());
             content.push('\n');
             std::fs::write(out_page.as_str(), content.as_str())
                 .map_err(|e| format!("write {}: {}", out_page, e))?;
             pages_ported += 1;
+        }
+        // Files named only in the head: feeds, manifests, and social images without a known extension
+        for rel in &head_assets {
+            if copy_build_file(prebuilt_root.as_str(), rel.as_str(), out_dir)? { assets_copied += 1; }
         }
     } else {
         // Direct source port: compute routes strictly relative to project roots (M12)
@@ -3492,11 +4550,9 @@ pub fn port_local_project(
 
         for f in &src_files {
             if f.ends_with(".css") {
-                if let Ok(c) = std::fs::read_to_string(f.as_str()) {
-                    let h = std::crypto::sha256::str(c.as_str());
-                    if css_seen.insert(h) {
-                        css_blocks.push(c);
-                    }
+                let c = std::fs::read_to_string(f.as_str()).map_err(|e| format!("read {}: {}", f, e))?;
+                if css_seen.insert(std::crypto::sha256::str(c.as_str())) {
+                    css_blocks.push(add_webkit_backdrop_filter(c.as_str()));
                 }
             }
         }
@@ -3506,9 +4562,9 @@ pub fn port_local_project(
         let next_root_app_prefix = format!("{}/app/", src);
         let next_src_pages_prefix = format!("{}/src/pages/", src);
         let next_root_pages_prefix = format!("{}/pages/", src);
+        let mut over_limit: usize = 0;
 
         for f in &src_files {
-            if pages_ported >= max_pages { break; }
             let mut route_opt: Option<(String, bool)> = None;
             if let Some(rel) = f.strip_prefix(astro_pages_prefix.as_str()) {
                 if rel.ends_with(".astro") {
@@ -3531,7 +4587,21 @@ pub fn port_local_project(
                 }
             }
             let Some((route_str, is_astro)) = route_opt else { continue; };
-            let Ok(raw) = std::fs::read_to_string(f.as_str()) else { continue; };
+            if route_str.contains('[') {
+                gaps.push(format!("route '{}': dynamic route skipped; its pages exist only after a build (build the site first, or pass --from-url)", route_str));
+                continue;
+            }
+            if pages_ported >= max_pages {
+                over_limit += 1;
+                continue;
+            }
+            let raw = match std::fs::read_to_string(f.as_str()) {
+                Ok(r) => r,
+                Err(e) => {
+                    warnings.push(format!("skip {}: {}", route_str, e));
+                    continue;
+                }
+            };
             let (clean, title, desc, sc, has_dyn) = convert_source_markup_to_click(raw.as_str(), is_astro);
             scripts_stripped += sc;
             if has_dyn {
@@ -3540,16 +4610,20 @@ pub fn port_local_project(
                     route_str
                 ));
             }
+            total_inert += note_page_gaps(route_str.as_str(), clean.as_str(), 0, &mut gaps);
             let out_page = format!("{}/src/pages/{}", out_dir, route_to_page_file(route_str.as_str()));
             ensure_parent(out_page.as_str())?;
-            let page_title = if title.is_empty() { sanitize_single_line(route_str.as_str()) } else { title };
+            let page_title = if title.is_empty() { route_str.clone() } else { title };
             let content = format!(
                 "---\nlayout = \"BaseLayout\"\ntitle = \"{}\"\ndescription = \"{}\"\n---\n<main id=\"main-content\">\n{}\n</main>\n",
-                page_title, desc, clean
+                escape_quoted_value(page_title.as_str()), escape_quoted_value(desc.as_str()), clean
             );
             std::fs::write(out_page.as_str(), content.as_str())
                 .map_err(|e| format!("write {}: {}", out_page, e))?;
             pages_ported += 1;
+        }
+        if over_limit > 0 {
+            warnings.push(format!("{} page(s) were not ported because of --max-pages {} (0 means no limit)", over_limit, max_pages));
         }
     }
 
@@ -3559,25 +4633,42 @@ pub fn port_local_project(
         std::fs::write(&format!("{}/src/styles/ported.css", out_dir), css_combined.as_str())
             .map_err(|e| format!("write ported.css: {}", e))?;
     }
+    layouts.write_all(out_dir, &site_head_icons)?;
 
-    let icons_block = site_head_icons.join("\n  ");
-    let layout_src = format!(
-        "<!doctype html>\n<html lang=\"{}\" class=\"{}\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <title>{{title}}</title>\n  <meta name=\"description\" content=\"{{description}}\">\n  <link rel=\"canonical\" href=\"{{canonical}}\">\n  {}\n</head>\n<body class=\"{}\">\n  <slot />\n</body>\n</html>\n",
-        site_lang, site_html_class, icons_block, site_body_class
-    );
-    std::fs::write(&format!("{}/src/layouts/BaseLayout.click", out_dir), layout_src.as_str())
-        .map_err(|e| format!("write BaseLayout.click: {}", e))?;
-
+    let site_url_line = if site_url.is_empty() {
+        "# site_url = \"https://your-domain\"".to_string()
+    } else {
+        format!("site_url = \"{}\"", site_url)
+    };
     let cfg_src = format!(
-        "name = \"Ported Site\"\nsite_url = \"https://example.com\"\ndefault_lang = \"{}\"\n\n[build]\ninline_css = true\npurge_css = true\npreload_fonts = true\nminify = true\nprecompress = true\n\n[security]\nzero_js = true\nhsts = true\nhsts_preload = true\n",
-        site_lang
+        "name = \"{}\"\n{}\ndefault_lang = \"{}\"\n\n[build]\ninline_css = true\npurge_css = true\npreload_fonts = true\nminify = true\nprecompress = true\ntrailing_slash = \"{}\"\n\n[security]\nzero_js = true\nhsts = true\nhsts_preload = false\n",
+        escape_quoted_value(site_name.as_str()), site_url_line, site_lang, trailing_slash
     );
     std::fs::write(&format!("{}/click.toml", out_dir), cfg_src.as_str())
         .map_err(|e| format!("write click.toml: {}", e))?;
 
+    if total_inert > 0 {
+        warnings.push(format!("{} button(s) have no zero-JS action; see \"gaps\" in click-port-report.json", total_inert));
+    }
+    if invalid_json_ld > 0 {
+        warnings.push(format!("{} JSON-LD block(s) dropped: not valid JSON on the source site", invalid_json_ld));
+    }
+    let mode = if !prebuilt_root.is_empty() { "prebuilt-html" } else { "direct-source" };
+    let report_json = serde_json::json!({
+        "framework": framework,
+        "mode": mode,
+        "pages_ported": pages_ported,
+        "trailing_slash": trailing_slash,
+        "warnings": warnings,
+        "gaps": gaps,
+    });
+    let pretty = serde_json::to_string_pretty(&report_json).map_err(|e| format!("click-port-report.json: {}", e))?;
+    std::fs::write(&format!("{}/click-port-report.json", out_dir), pretty.as_bytes())
+        .map_err(|e| format!("write click-port-report.json: {}", e))?;
+
     Ok(PortReport {
         framework,
-        mode: if !prebuilt_root.is_empty() { "prebuilt-html".to_string() } else { "direct-source".to_string() },
+        mode: mode.to_string(),
         pages_ported,
         assets_copied,
         scripts_stripped,
@@ -3585,6 +4676,7 @@ pub fn port_local_project(
         zero_js_widgets,
         css_bytes,
         warnings,
+        gaps,
         out_dir: out_dir.to_string(),
     })
 }
@@ -3606,15 +4698,8 @@ pub fn run_port_opts(source: &str, out_dir: &str, from_url: &str, routes_csv: &s
 pub fn run_port_with_options(source: &str, out_dir: &str, opts: &PortOptions) -> Result<PortReport, String> {
     if is_http_url(source) {
         port_from_url_with_options(source, out_dir, None, opts)
-    } else if !opts.from_url.trim().is_empty() && opts.use_sitemap {
-        let src_clean = source.trim_end_matches('/');
-        check_no_symlink(src_clean)?;
-        let local_pub = format!("{}/public", src_clean);
-        check_no_symlink(local_pub.as_str())?;
-        let pub_opt = if std::path::Path::new(local_pub.as_str()).is_dir() { Some(local_pub.as_str()) } else { None };
-        port_from_url_with_options(opts.from_url.as_str(), out_dir, pub_opt, opts)
     } else {
-        port_local_project(source, out_dir, opts.from_url.as_str(), opts.routes_csv.as_str(), opts.max_pages)
+        port_local_project_with_options(source, out_dir, opts)
     }
 }
 

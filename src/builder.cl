@@ -1,25 +1,31 @@
 // Click site compiler: atomic staging builds, symlink-escape rejection, parallel page builds,
-// public HTML/SVG security auditing, route collision detection, and Brotli-11/Zstd-19/Gzip-9 precompression.
+// public HTML/SVG security auditing, route collision detection, deploy-target profiles
+// (local/Cloudflare/AWS), and Brotli-11/Zstd-19/Gzip-9 precompression.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Instant;
-use crate::config::{load_config_checked, SiteConfig};
+use std::time::{Duration, Instant};
+use crate::config::{is_safe_path_segment, load_config_checked, strip_bom, SiteConfig};
 use crate::compress;
 use crate::css_purge;
 use crate::minify;
 use crate::security;
-use crate::template::{parse_click_doc, render_template, unseal, ParsedDoc, RenderContext};
+use crate::template::{parse_click_doc, parse_markdown_doc, render_template, seal, unseal, ParsedDoc, RenderContext};
 
 #[derive(Clone)]
 pub struct BuiltPage {
     pub route: String,
     pub out_path: String,
+    pub title: String,
+    pub description: String,
     pub raw_bytes: usize,
     pub br_bytes: usize,
     pub zst_bytes: usize,
     pub gz_bytes: usize,
+    pub br_ok: bool,
+    pub zst_ok: bool,
+    pub gz_ok: bool,
     pub css_bytes: usize,
     pub js_bytes: usize,
     pub etag: String,
@@ -38,35 +44,73 @@ pub struct BuildReport {
     pub total_js_bytes: usize,
 }
 
-fn check_no_symlink_path(path: &str) -> Result<(), String> {
-    if let Ok(m) = std::fs::symlink_metadata(path) {
-        if m.file_type().is_symlink() {
-            return Err(format!("refused symlink path: {}", path));
+#[derive(Clone)]
+pub struct BuildOptions {
+    pub fail_on_audit_error: bool,
+    pub fail_on_warning: bool,
+    pub publish_output: bool,
+    pub fast_compress: bool,
+    pub deploy_target_override: String,
+}
+
+impl BuildOptions {
+    pub fn defaults() -> BuildOptions {
+        BuildOptions {
+            fail_on_audit_error: true,
+            fail_on_warning: false,
+            publish_output: true,
+            fast_compress: false,
+            deploy_target_override: String::new(),
         }
     }
-    Ok(())
+}
+
+fn check_no_symlink_path(path: &str) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) => {
+            if m.file_type().is_symlink() {
+                return Err(format!("refused symlink path: {}", path));
+            }
+            Ok(())
+        }
+        Err(e) => {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                Ok(())
+            } else {
+                Err(format!("stat {}: {}", path, e))
+            }
+        }
+    }
 }
 
 fn check_rel_ancestors_no_symlink(base: &str, rel: &str) -> Result<(), String> {
     let mut cur = base.to_string();
     for seg in rel.split('/') {
         if seg.is_empty() { continue; }
+        if !is_safe_path_segment(seg) {
+            return Err(format!("unsafe or non-portable path segment '{}' in '{}'", seg, rel));
+        }
         cur = format!("{}/{}", cur, seg);
         check_no_symlink_path(cur.as_str())?;
     }
     Ok(())
 }
 
-fn collect_files_no_symlinks(dir: &str, out: &mut Vec<String>) -> Result<(), String> {
+fn collect_files_no_symlinks(dir: &str, required: bool, out: &mut Vec<String>) -> Result<(), String> {
     check_no_symlink_path(dir)?;
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Ok(());
+    let entries = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) => {
+            if !required && e.kind() == std::io::ErrorKind::NotFound {
+                return Ok(());
+            }
+            return Err(format!("read directory {}: {}", dir, e));
+        }
     };
     let mut names: Vec<String> = Vec::new();
     for entry in entries {
-        if let Ok(e) = entry {
-            names.push(e.file_name().to_string_lossy().to_string());
-        }
+        let e = entry.map_err(|e| format!("read entry in {}: {}", dir, e))?;
+        names.push(e.file_name().to_string_lossy().to_string());
     }
     names.sort();
     for name in names {
@@ -80,7 +124,7 @@ fn collect_files_no_symlinks(dir: &str, out: &mut Vec<String>) -> Result<(), Str
             return Err(format!("refused symlink in project tree: {}", full));
         }
         if meta.is_dir() {
-            collect_files_no_symlinks(full.as_str(), out)?;
+            collect_files_no_symlinks(full.as_str(), true, out)?;
         } else if meta.is_file() {
             out.push(full);
         }
@@ -90,8 +134,9 @@ fn collect_files_no_symlinks(dir: &str, out: &mut Vec<String>) -> Result<(), Str
 
 fn load_click_dir(dir: &str) -> Result<HashMap<String, ParsedDoc>, String> {
     let mut map: HashMap<String, ParsedDoc> = HashMap::new();
+    let mut origins: HashMap<String, String> = HashMap::new();
     let mut files: Vec<String> = Vec::new();
-    collect_files_no_symlinks(dir, &mut files)?;
+    collect_files_no_symlinks(dir, false, &mut files)?;
     for f in files {
         if !f.ends_with(".click") {
             continue;
@@ -101,6 +146,10 @@ fn load_click_dir(dir: &str) -> Result<HashMap<String, ParsedDoc>, String> {
         let stem = f.rsplit('/').next().unwrap_or("")
             .strip_suffix(".click").unwrap_or("").to_string();
         if !stem.is_empty() {
+            if let Some(prev) = origins.get(&stem) {
+                return Err(format!("duplicate template '{}' found in both {} and {}", stem, prev, f));
+            }
+            origins.insert(stem.clone(), f.clone());
             map.insert(stem, parse_click_doc(src.as_str()));
         }
     }
@@ -110,7 +159,10 @@ fn load_click_dir(dir: &str) -> Result<HashMap<String, ParsedDoc>, String> {
 fn page_file_to_route(pages_dir: &str, file_path: &str, trailing_slash: &str) -> String {
     let rel = file_path.strip_prefix(pages_dir).unwrap_or(file_path)
         .trim_start_matches('/');
-    let no_ext = rel.strip_suffix(".click").unwrap_or(rel);
+    let no_ext = rel
+        .strip_suffix(".click")
+        .or_else(|| rel.strip_suffix(".md"))
+        .unwrap_or(rel);
     let never = trailing_slash == "never";
     if no_ext == "index" {
         "/".to_string()
@@ -191,12 +243,12 @@ fn tag_has_exact_attr(tag: &str, attr_name: &str) -> bool {
 fn strip_exact_disabled_attr(tag: &str) -> String {
     let b = tag.as_bytes();
     let n = b.len();
-    let mut out = String::with_capacity(n);
-    let mut i = 0usize;
-    while i < n && !matches!(b[i], b' ' | b'\t' | b'\n' | b'\r' | b'>') {
-        out.push(b[i] as char);
+    let mut i = 1usize;
+    while i < n && !matches!(b[i], b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/') {
         i += 1;
     }
+    let mut out = String::with_capacity(n);
+    out.push_str(&tag[..i]);
     while i < n {
         let ws_s = i;
         while i < n && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') { i += 1; }
@@ -207,35 +259,31 @@ fn strip_exact_disabled_attr(tag: &str) -> String {
         let ks = i;
         while i < n && !matches!(b[i], b'=' | b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/') { i += 1; }
         let ke = i;
-        let mut ae = ke;
-        let mut j = i;
-        while j < n && matches!(b[j], b' ' | b'\t' | b'\n' | b'\r') { j += 1; }
-        if j < n && b[j] == b'=' {
-            j += 1;
-            while j < n && matches!(b[j], b' ' | b'\t' | b'\n' | b'\r') { j += 1; }
-            if j < n && (b[j] == b'"' || b[j] == b'\'') {
-                let q = b[j];
-                j += 1;
-                while j < n && b[j] != q { j += 1; }
-                if j < n { j += 1; }
+        let is_disabled = tag[ks..ke].eq_ignore_ascii_case("disabled");
+        while i < n && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') { i += 1; }
+        if i < n && b[i] == b'=' {
+            i += 1;
+            while i < n && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') { i += 1; }
+            if i < n && (b[i] == b'"' || b[i] == b'\'') {
+                let q = b[i];
+                i += 1;
+                while i < n && b[i] != q { i += 1; }
+                if i < n { i += 1; }
             } else {
-                while j < n && !matches!(b[j], b' ' | b'\t' | b'\n' | b'\r' | b'>') { j += 1; }
+                while i < n && !matches!(b[i], b' ' | b'\t' | b'\n' | b'\r' | b'>') { i += 1; }
             }
-            ae = j;
         }
-        if !tag[ks..ke].eq_ignore_ascii_case("disabled") {
-            out.push_str(&tag[ws_s..ae]);
+        if !is_disabled {
+            out.push_str(&tag[ws_s..i]);
         }
-        i = ae;
     }
     out
 }
 
 fn enable_submit_and_names_in_form(form_body: &str) -> String {
-    let mut out = String::with_capacity(form_body.len() + 32);
-    let mut pos = 0usize;
-    let b = form_body.as_bytes();
-    while pos < b.len() {
+    let mut out = String::with_capacity(form_body.len() + 64);
+    let mut pos: usize = 0;
+    while pos < form_body.len() {
         let Some(rel) = form_body[pos..].find('<') else {
             out.push_str(&form_body[pos..]);
             break;
@@ -248,12 +296,14 @@ fn enable_submit_and_names_in_form(form_body: &str) -> String {
         };
         let tag = &form_body[s..gt + 1];
         let tlow = tag.to_ascii_lowercase();
-        if tlow.starts_with("<button") && (tlow.contains("type=\"submit\"") || tlow.contains("type='submit'") || tlow.contains("type=submit")) {
+        if tlow.starts_with("<button")
+            && (tlow.contains("type=\"submit\"") || tlow.contains("type='submit'") || tlow.contains("type=submit"))
+            && !tag_has_exact_attr(tag, "data-click-keep-disabled")
+        {
             out.push_str(strip_exact_disabled_attr(tag).as_str());
         } else if (tlow.starts_with("<input") || tlow.starts_with("<textarea") || tlow.starts_with("<select"))
             && !tag_has_exact_attr(tag, "name") && tag_has_exact_attr(tag, "id")
         {
-            // Derive missing `name` attribute from `id` so native form submission includes the field
             if let Some(ip) = tlow.find(" id=\"") {
                 let vs = ip + 5;
                 if let Some(ve) = tag[vs..].find('"') {
@@ -326,8 +376,12 @@ fn apply_configured_forms(html: &str, route: &str, cfg: &SiteConfig) -> String {
             if !tag_has_exact_attr(open_tag, "method") {
                 patched.push_str(" method=\"post\"");
             }
-            let has_file = form_body.to_ascii_lowercase().contains("type=\"file\"")
-                || form_body.to_ascii_lowercase().contains("type='file'");
+            let fb_low = form_body.to_ascii_lowercase();
+            let has_file = fb_low.contains("type=\"file\"")
+                || fb_low.contains("type='file'")
+                || fb_low.contains("type=file ")
+                || fb_low.contains("type=file>")
+                || fb_low.contains("type=file/");
             if has_file && !tag_has_exact_attr(open_tag, "enctype") {
                 patched.push_str(" enctype=\"multipart/form-data\"");
             }
@@ -356,37 +410,82 @@ fn ensure_parent(path: &str) -> Result<(), String> {
 fn is_compressible_asset(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     lower.ends_with(".html")
+        || lower.ends_with(".htm")
         || lower.ends_with(".css")
         || lower.ends_with(".svg")
         || lower.ends_with(".xml")
         || lower.ends_with(".txt")
         || lower.ends_with(".json")
         || lower.ends_with(".webmanifest")
+        || lower.ends_with(".csv")
         || lower.ends_with(".js")
         || lower.ends_with(".mjs")
+}
+
+fn mime_for_aws(path: &str) -> &'static str {
+    let l = path.to_ascii_lowercase();
+    if l.ends_with(".html") || l.ends_with(".htm") { "text/html; charset=utf-8" }
+    else if l.ends_with(".css") { "text/css; charset=utf-8" }
+    else if l.ends_with(".svg") { "image/svg+xml" }
+    else if l.ends_with(".webp") { "image/webp" }
+    else if l.ends_with(".avif") { "image/avif" }
+    else if l.ends_with(".png") { "image/png" }
+    else if l.ends_with(".jpg") || l.ends_with(".jpeg") { "image/jpeg" }
+    else if l.ends_with(".gif") { "image/gif" }
+    else if l.ends_with(".ico") { "image/x-icon" }
+    else if l.ends_with(".woff2") { "font/woff2" }
+    else if l.ends_with(".woff") { "font/woff" }
+    else if l.ends_with(".ttf") { "font/ttf" }
+    else if l.ends_with(".otf") { "font/otf" }
+    else if l.ends_with(".mp4") { "video/mp4" }
+    else if l.ends_with(".webm") { "video/webm" }
+    else if l.ends_with(".mp3") { "audio/mpeg" }
+    else if l.ends_with(".xml") { "application/xml; charset=utf-8" }
+    else if l.ends_with(".json") || l.ends_with(".webmanifest") { "application/json; charset=utf-8" }
+    else if l.ends_with(".txt") { "text/plain; charset=utf-8" }
+    else if l.ends_with(".pdf") { "application/pdf" }
+    else { "application/octet-stream" }
 }
 
 fn copy_and_audit_public_assets(
     public_dir: &str,
     out_dir: &str,
     cfg: &SiteConfig,
+    emit_sidecars: bool,
     use_br: bool,
     use_zst: bool,
     use_gz: bool,
+    fast_compress: bool,
     cache_dir: &str,
     findings: &mut Vec<security::AuditFinding>,
-) -> Result<(usize, usize), String> {
+) -> Result<(usize, usize, Option<String>), String> {
     let mut files: Vec<String> = Vec::new();
-    collect_files_no_symlinks(public_dir, &mut files)?;
+    collect_files_no_symlinks(public_dir, false, &mut files)?;
     let mut count: usize = 0;
     let mut js_bytes: usize = 0;
+    let mut custom_headers: Option<String> = None;
+
     for src in files {
         let rel = src.strip_prefix(public_dir).unwrap_or(src.as_str()).trim_start_matches('/');
+        for seg in rel.split('/') {
+            if !is_safe_path_segment(seg) {
+                return Err(format!("public/{}: unsafe or non-portable filename segment '{}'", rel, seg));
+            }
+        }
         let lower = rel.to_ascii_lowercase();
-        let bytes = std::fs::read(src.as_str()).map_err(|e| format!("read {}: {}", src, e))?;
+        if rel == "_headers" && cfg.generate_cf_headers {
+            // Capture user-provided public/_headers so it merges AFTER generated Click headers (H11)
+            let user_h = std::fs::read_to_string(src.as_str())
+                .map_err(|e| format!("read {}: {}", src, e))?;
+            custom_headers = Some(strip_bom(user_h.as_str()).to_string());
+            continue;
+        }
 
-        // Track JS assets and audit public HTML/SVG assets
+        let dst = format!("{}/{}", out_dir, rel);
+        ensure_parent(dst.as_str())?;
+
         if lower.ends_with(".js") || lower.ends_with(".mjs") {
+            let bytes = std::fs::read(src.as_str()).map_err(|e| format!("read {}: {}", src, e))?;
             js_bytes += bytes.len();
             if !cfg.allow_unsafe_scripts {
                 findings.push(security::AuditFinding {
@@ -395,21 +494,35 @@ fn copy_and_audit_public_assets(
                     message: format!("/{}: JavaScript file forbidden in Zero-JS mode", rel),
                 });
             }
+            std::fs::write(dst.as_str(), &bytes).map_err(|e| format!("write {}: {}", dst, e))?;
         } else if lower.ends_with(".html") || lower.ends_with(".htm") || lower.ends_with(".svg") || lower.ends_with(".xml") || lower.ends_with(".xhtml") {
-            let text = String::from_utf8_lossy(&bytes);
-            let mut af = security::audit_markup_asset(&format!("/{}", rel), text.as_ref(), cfg);
-            findings.append(&mut af);
+            let bytes = std::fs::read(src.as_str()).map_err(|e| format!("read {}: {}", src, e))?;
+            // Reject invalid UTF-8 in public markup instead of lossy-auditing different bytes than published (P1.16)
+            match std::str::from_utf8(&bytes) {
+                Ok(text) => {
+                    let mut af = security::audit_markup_asset(&format!("/{}", rel), text, cfg);
+                    findings.append(&mut af);
+                }
+                Err(_) => {
+                    findings.push(security::AuditFinding {
+                        severity: "error".to_string(),
+                        rule: "utf8-markup".to_string(),
+                        message: format!("/{}: public markup asset is not valid UTF-8", rel),
+                    });
+                }
+            }
+            std::fs::write(dst.as_str(), &bytes).map_err(|e| format!("write {}: {}", dst, e))?;
+        } else {
+            // Stream-copy non-markup binary/media files directly without loading multi-hundred-MiB media into RAM (E3)
+            std::fs::copy(src.as_str(), dst.as_str()).map_err(|e| format!("copy {} -> {}: {}", src, dst, e))?;
         }
 
-        let dst = format!("{}/{}", out_dir, rel);
-        ensure_parent(dst.as_str())?;
-        std::fs::write(dst.as_str(), &bytes).map_err(|e| format!("write {}: {}", dst, e))?;
-        if cfg.precompress && is_compressible_asset(rel) {
-            let _ = compress::precompress_file(dst.as_str(), use_br, use_zst, use_gz, cache_dir);
+        if emit_sidecars && is_compressible_asset(rel) {
+            let _ = compress::precompress_file_ex(dst.as_str(), use_br, use_zst, use_gz, cache_dir, fast_compress);
         }
         count += 1;
     }
-    Ok((count, js_bytes))
+    Ok((count, js_bytes, custom_headers))
 }
 
 #[derive(Clone)]
@@ -430,13 +543,20 @@ fn compile_single_page(
     layouts: &HashMap<String, ParsedDoc>,
     global_css: &str,
     style_map: &HashMap<String, String>,
+    written_css_chunks: &Mutex<HashSet<String>>,
+    emit_sidecars: bool,
     use_br: bool,
     use_zst: bool,
     use_gz: bool,
+    fast_compress: bool,
 ) -> Result<PageBuildResult, String> {
     let source = std::fs::read_to_string(pf)
         .map_err(|e| format!("read {}: {}", pf, e))?;
-    let doc = parse_click_doc(source.as_str());
+    let doc = if pf.ends_with(".md") {
+        parse_markdown_doc(source.as_str())
+    } else {
+        parse_click_doc(source.as_str())
+    };
 
     let mut ctx = RenderContext {
         project_dir: project_dir.to_string(),
@@ -447,14 +567,13 @@ fn compile_single_page(
         seen_style_hashes: HashMap::new(),
     };
 
-    // Cascade order: per-page styles (if declared in frontmatter) OR global CSS -> layout CSS -> page & component CSS
     if let Some(style_list) = doc.frontmatter.get("styles") {
         for raw_name in style_list.split(',') {
             let nm = raw_name.trim();
             if nm.is_empty() {
                 continue;
             }
-            if nm.contains('/') || nm.contains('\\') || nm.contains("..") {
+            if !is_safe_path_segment(nm) {
                 return Err(format!("{}: unsafe style name '{}'", pf, nm));
             }
             let Some(css_chunk) = style_map.get(nm) else {
@@ -474,27 +593,38 @@ fn compile_single_page(
         for st in &layout_doc.styles {
             ctx.add_style(st.as_str());
         }
+        for st in &layout_doc.scoped_styles {
+            ctx.add_style(st.as_str());
+        }
         Some(layout_doc)
     } else {
         None
     };
 
     let mut scope_map = serde_json::Map::new();
+    let full_route = if cfg.base_path.is_empty() {
+        route.to_string()
+    } else if route == "/" {
+        format!("{}/", cfg.base_path)
+    } else {
+        format!("{}{}", cfg.base_path, route)
+    };
     scope_map.insert("site_name".to_string(), serde_json::Value::String(cfg.name.clone()));
     scope_map.insert("site_url".to_string(), serde_json::Value::String(cfg.site_url.clone()));
-    scope_map.insert("route".to_string(), serde_json::Value::String(route.to_string()));
-    scope_map.insert("canonical".to_string(), serde_json::Value::String(format!("{}{}", cfg.site_url, route)));
+    scope_map.insert("base_path".to_string(), serde_json::Value::String(cfg.base_path.clone()));
+    scope_map.insert("route".to_string(), serde_json::Value::String(full_route.clone()));
+    scope_map.insert("canonical".to_string(), serde_json::Value::String(format!("{}{}", cfg.site_url, full_route)));
     scope_map.insert("lang".to_string(), serde_json::Value::String(cfg.default_lang.clone()));
 
     if let Some(data_rel) = doc.frontmatter.get("data") {
-        if data_rel.starts_with('/') || data_rel.contains("..") {
+        if data_rel.starts_with('/') || data_rel.contains("..") || data_rel.contains('\\') || data_rel.contains(':') {
             return Err(format!("{}: unsafe data path '{}'", pf, data_rel));
         }
         check_rel_ancestors_no_symlink(project_dir, data_rel.as_str())?;
         let data_path = format!("{}/{}", project_dir, data_rel);
         let data_text = std::fs::read_to_string(data_path.as_str())
             .map_err(|e| format!("read data {}: {}", data_path, e))?;
-        let data_val: serde_json::Value = serde_json::from_str(data_text.as_str())
+        let data_val: serde_json::Value = serde_json::from_str(strip_bom(data_text.as_str()))
             .map_err(|e| format!("parse JSON {}: {}", data_path, e))?;
         if let Some(obj) = data_val.as_object() {
             for (k, v) in obj {
@@ -507,8 +637,15 @@ fn compile_single_page(
     }
     let scope = serde_json::Value::Object(scope_map);
 
-    let page_html = render_template(&mut ctx, doc.body.as_str(), &scope, "", 0)?;
+    let page_html = if pf.ends_with(".md") {
+        seal(doc.body.as_str())
+    } else {
+        render_template(&mut ctx, doc.body.as_str(), &scope, "", 0)?
+    };
     for st in &doc.styles {
+        ctx.add_style(st.as_str());
+    }
+    for st in &doc.scoped_styles {
         ctx.add_style(st.as_str());
     }
 
@@ -521,7 +658,7 @@ fn compile_single_page(
     if let Some(hf) = doc.frontmatter.get("head_file") {
         let nm = hf.trim();
         if !nm.is_empty() {
-            if nm.contains('/') || nm.contains('\\') || nm.contains("..") {
+            if !is_safe_path_segment(nm) {
                 return Err(format!("{}: unsafe head_file '{}'", pf, nm));
             }
             let hpath = format!("{}/head/{}", src_dir, nm);
@@ -529,7 +666,7 @@ fn compile_single_page(
             let hsrc = std::fs::read_to_string(hpath.as_str())
                 .map_err(|e| format!("read head_file {}: {}", hpath, e))?;
             if let Some(pos) = final_html.find("</head>") {
-                final_html = format!("{}{}{}", &final_html[..pos], hsrc, &final_html[pos..]);
+                final_html = format!("{}{}{}", &final_html[..pos], strip_bom(hsrc.as_str()), &final_html[pos..]);
             }
         }
     }
@@ -580,16 +717,23 @@ fn compile_single_page(
         let css_tag = if cfg.inline_css {
             format!("<style>{}</style>", escape_style_close(combined_css.as_str()))
         } else {
-            let hash = &std::crypto::sha256::str(combined_css.as_str())[..12];
+            let hash = std::crypto::sha256::str(combined_css.as_str())[..12].to_string();
             let css_rel = format!("_click/style.{}.css", hash);
-            let css_out = format!("{}/{}", staging_dir, css_rel);
-            ensure_parent(css_out.as_str())?;
-            std::fs::write(css_out.as_str(), combined_css.as_bytes())
-                .map_err(|e| format!("write {}: {}", css_out, e))?;
-            if cfg.precompress {
-                let _ = compress::precompress_file(css_out.as_str(), use_br, use_zst, use_gz, cache_dir);
+            let should_write = {
+                let mut guard = written_css_chunks.lock().unwrap_or_else(|e| e.into_inner());
+                guard.insert(hash)
+            };
+            // Single-producer guarantee prevents parallel workers racing on identical CSS chunks (P1.11)
+            if should_write {
+                let css_out = format!("{}/{}", staging_dir, css_rel);
+                ensure_parent(css_out.as_str())?;
+                std::fs::write(css_out.as_str(), combined_css.as_bytes())
+                    .map_err(|e| format!("write {}: {}", css_out, e))?;
+                if emit_sidecars {
+                    let _ = compress::precompress_file_ex(css_out.as_str(), use_br, use_zst, use_gz, cache_dir, fast_compress);
+                }
             }
-            format!("<link rel=\"stylesheet\" href=\"/{}\">", css_rel)
+            format!("<link rel=\"stylesheet\" href=\"{}/{}\">", cfg.base_path, css_rel)
         };
         if let Some(pos) = final_html.find("</head>") {
             final_html = format!("{}{}{}", &final_html[..pos], css_tag, &final_html[pos..]);
@@ -607,19 +751,30 @@ fn compile_single_page(
     std::fs::write(out_path.as_str(), final_html.as_bytes())
         .map_err(|e| format!("write {}: {}", out_path, e))?;
 
-    let cset = if cfg.precompress {
-        compress::precompress_file(out_path.as_str(), use_br, use_zst, use_gz, cache_dir)
+    let cset = if emit_sidecars {
+        compress::precompress_file_ex(out_path.as_str(), use_br, use_zst, use_gz, cache_dir, fast_compress)
     } else {
         compress::CompressedSet {
             raw_bytes: final_html.len(),
             br_bytes: final_html.len(),
             zst_bytes: final_html.len(),
             gz_bytes: final_html.len(),
+            br_ok: false,
+            zst_ok: false,
+            gz_ok: false,
         }
     };
 
-    let etag = format!("W/\"{}\"", &std::crypto::sha256::str(final_html.as_str())[..16]);
-    let findings = security::audit_html(route, final_html.as_str(), cset.br_bytes, cfg);
+    let etag = format!("W/\"{}\"", &std::crypto::sha256::str(final_html.as_str())[..32]);
+    // Use best available compressed size for IW10 budget check; pass 0 if no compressor ran so missing brotli doesn't falsely fail strict builds (H13)
+    let budget_bytes = if cset.br_ok {
+        cset.br_bytes
+    } else if cset.gz_ok {
+        cset.gz_bytes
+    } else {
+        0
+    };
+    let findings = security::audit_html(route, final_html.as_str(), budget_bytes, cfg);
     let mut alternates: Vec<(String, String)> = Vec::new();
     if let Some(alts) = doc.frontmatter.get("alternates") {
         for part in alts.split('|') {
@@ -633,23 +788,70 @@ fn compile_single_page(
         }
     }
     let lastmod = doc.frontmatter.get("lastmod").cloned().unwrap_or_default();
+    let title = doc.frontmatter.get("title").cloned().unwrap_or_else(|| cfg.name.clone());
+    let description = doc.frontmatter.get("description").cloned().unwrap_or_default();
 
     Ok(PageBuildResult {
         page: BuiltPage {
             route: route.to_string(),
-            out_path: out_path,
+            out_path,
+            title,
+            description,
             raw_bytes: cset.raw_bytes,
             br_bytes: cset.br_bytes,
             zst_bytes: cset.zst_bytes,
             gz_bytes: cset.gz_bytes,
-            css_bytes: css_bytes,
+            br_ok: cset.br_ok,
+            zst_ok: cset.zst_ok,
+            gz_ok: cset.gz_ok,
+            css_bytes,
             js_bytes: 0,
-            etag: etag,
-            alternates: alternates,
-            lastmod: lastmod,
+            etag,
+            alternates,
+            lastmod,
         },
-        findings: findings,
+        findings,
     })
+}
+
+fn rename_with_retry(src: &str, dst: &str) -> Result<(), String> {
+    let mut last_err = String::new();
+    for attempt in 0..4 {
+        match std::fs::rename(src, dst) {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                last_err = e.to_string();
+                if std::env::consts::OS == "windows" && attempt < 3 {
+                    thread::sleep(Duration::from_millis(40));
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    Err(last_err)
+}
+
+fn cleanup_stale_staging_dirs(project_dir: &str, out_dir_name: &str) {
+    let prefix = format!("{}.", out_dir_name.trim_matches('/'));
+    let Ok(rd) = std::fs::read_dir(project_dir) else { return; };
+    for entry in rd.flatten() {
+        if let Some(name) = entry.file_name().to_str() {
+            if name.starts_with(prefix.as_str()) && name.ends_with(".staging") {
+                // Only clean up stale dirs older than 5 minutes so concurrent builds are never touched
+                let stale = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.elapsed().ok())
+                    .map(|d| d.as_secs() > 300)
+                    .unwrap_or(false);
+                if stale {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+    }
 }
 
 pub fn build_site(project_dir: &str, fail_on_audit_error: bool) -> Result<BuildReport, String> {
@@ -657,8 +859,23 @@ pub fn build_site(project_dir: &str, fail_on_audit_error: bool) -> Result<BuildR
 }
 
 pub fn build_site_opts(project_dir: &str, fail_on_audit_error: bool, publish_output: bool) -> Result<BuildReport, String> {
+    build_site_ex(project_dir, &BuildOptions {
+        fail_on_audit_error,
+        fail_on_warning: false,
+        publish_output,
+        fast_compress: false,
+        deploy_target_override: String::new(),
+    })
+}
+
+pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildReport, String> {
     let t0 = Instant::now();
     let cfg: SiteConfig = load_config_checked(project_dir)?;
+    let deploy_target = if !opts.deploy_target_override.is_empty() {
+        opts.deploy_target_override.to_ascii_lowercase()
+    } else {
+        cfg.deploy_target.to_ascii_lowercase()
+    };
     let src_dir = format!("{}/{}", project_dir, cfg.src_dir);
     let pages_dir = format!("{}/pages", src_dir);
     let components_dir = format!("{}/components", src_dir);
@@ -667,7 +884,12 @@ pub fn build_site_opts(project_dir: &str, fail_on_audit_error: bool, publish_out
     let public_dir = format!("{}/{}", project_dir, cfg.public_dir);
     let out_dir = format!("{}/{}", project_dir, cfg.out_dir);
     let cache_dir = format!("{}/.click-cache", project_dir);
-    let staging_dir = format!("{}.{}.staging", out_dir, std::process::id());
+
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let staging_dir = format!("{}.{}.{}.staging", out_dir, std::process::id(), nonce % 1_000_000);
 
     let _ = std::fs::remove_dir_all(staging_dir.as_str());
     std::fs::create_dir_all(staging_dir.as_str()).map_err(|e| format!("mkdir {}: {}", staging_dir, e))?;
@@ -678,39 +900,56 @@ pub fn build_site_opts(project_dir: &str, fail_on_audit_error: bool, publish_out
     let layouts = match load_click_dir(layouts_dir.as_str()) { Ok(v) => Arc::new(v), Err(e) => { let _ = std::fs::remove_dir_all(staging_dir.as_str()); return Err(e); } };
 
     let mut global_style_files: Vec<String> = Vec::new();
-    if let Err(e) = collect_files_no_symlinks(styles_dir.as_str(), &mut global_style_files) { let _ = std::fs::remove_dir_all(staging_dir.as_str()); return Err(e); }
+    if let Err(e) = collect_files_no_symlinks(styles_dir.as_str(), false, &mut global_style_files) { let _ = std::fs::remove_dir_all(staging_dir.as_str()); return Err(e); }
     global_style_files.sort();
     let mut global_css = String::new();
     let mut style_map_raw: HashMap<String, String> = HashMap::new();
     let styles_prefix = format!("{}/", styles_dir.trim_end_matches('/'));
     for sf in &global_style_files {
         if sf.ends_with(".css") {
-            if let Ok(c) = std::fs::read_to_string(sf.as_str()) {
-                let rel_key = sf.strip_prefix(styles_prefix.as_str()).unwrap_or(sf.as_str());
-                if !rel_key.contains('/') {
-                    style_map_raw.insert(rel_key.to_string(), c.clone());
-                }
-                global_css.push_str(c.as_str());
-                global_css.push('\n');
+            let raw_c = std::fs::read_to_string(sf.as_str()).map_err(|e| {
+                let _ = std::fs::remove_dir_all(staging_dir.as_str());
+                format!("read {}: {}", sf, e)
+            })?;
+            let c = strip_bom(raw_c.as_str()).to_string();
+            let rel_key = sf.strip_prefix(styles_prefix.as_str()).unwrap_or(sf.as_str());
+            if !rel_key.contains('/') {
+                style_map_raw.insert(rel_key.to_string(), c.clone());
             }
+            global_css.push_str(c.as_str());
+            global_css.push('\n');
         }
     }
     let shared_css = Arc::new(global_css);
     let shared_style_map = Arc::new(style_map_raw);
     let shared_cfg = Arc::new(cfg.clone());
+    let written_css_chunks = Arc::new(Mutex::new(HashSet::<String>::new()));
 
-    let use_br = cfg.precompress && compress::has_tool("brotli");
-    let use_zst = cfg.precompress && compress::has_tool("zstd");
-    let use_gz = cfg.precompress && compress::has_tool("gzip");
+    // Cloudflare Pages/Workers compresses at edge automatically -> skip redundant sidecars to stay 4x below 20k-file cap (M8, E10)
+    let emit_sidecars = cfg.precompress && deploy_target != "cloudflare";
+    let use_br = emit_sidecars && compress::has_tool("brotli");
+    let use_zst = emit_sidecars && compress::has_tool("zstd");
+    let use_gz = emit_sidecars && compress::has_tool("gzip");
+    let fast_compress = opts.fast_compress;
 
     let mut all_findings: Vec<security::AuditFinding> = Vec::new();
-    let (assets_copied, total_js_bytes) = match copy_and_audit_public_assets(
+    if !cfg.site_url_explicit && deploy_target != "local" {
+        all_findings.push(security::AuditFinding {
+            severity: "info".to_string(),
+            rule: "site-url".to_string(),
+            message: "click.toml has no explicit site_url; canonicals and sitemap default to http://127.0.0.1:4321".to_string(),
+        });
+    }
+
+    let (assets_copied, total_js_bytes, custom_headers) = match copy_and_audit_public_assets(
         public_dir.as_str(),
         staging_dir.as_str(),
         &cfg,
+        emit_sidecars,
         use_br,
         use_zst,
         use_gz,
+        fast_compress,
         cache_dir.as_str(),
         &mut all_findings,
     ) {
@@ -721,41 +960,52 @@ pub fn build_site_opts(project_dir: &str, fail_on_audit_error: bool, publish_out
         }
     };
 
+    // Require readable pages directory (never silently replace a site with an empty build, P0.5)
     let mut page_files: Vec<String> = Vec::new();
-    if let Err(e) = collect_files_no_symlinks(pages_dir.as_str(), &mut page_files) {
+    if let Err(e) = collect_files_no_symlinks(pages_dir.as_str(), true, &mut page_files) {
         let _ = std::fs::remove_dir_all(staging_dir.as_str());
         return Err(e);
     }
 
-    // Detect route collisions up front
     let mut page_jobs: Vec<(String, String)> = Vec::new();
     let mut seen_routes: HashMap<String, String> = HashMap::new();
+    let mut seen_out_files: HashMap<String, String> = HashMap::new();
     for pf in page_files {
-        if !pf.ends_with(".click") {
+        if !pf.ends_with(".click") && !pf.ends_with(".md") {
             continue;
         }
         let route = page_file_to_route(pages_dir.as_str(), pf.as_str(), cfg.trailing_slash.as_str());
+        let out_key = route_to_out_file("", route.as_str(), cfg.trailing_slash.as_str()).to_ascii_lowercase();
         if let Some(prev) = seen_routes.get(&route) {
             let _ = std::fs::remove_dir_all(staging_dir.as_str());
             return Err(format!("route collision for '{}': both {} and {}", route, prev, pf));
         }
+        if let Some(prev) = seen_out_files.get(&out_key) {
+            let _ = std::fs::remove_dir_all(staging_dir.as_str());
+            return Err(format!("case-insensitive output collision for '{}': both {} and {}", out_key, prev, pf));
+        }
         seen_routes.insert(route.clone(), pf.clone());
+        seen_out_files.insert(out_key, pf.clone());
         page_jobs.push((pf, route));
     }
+    if page_jobs.is_empty() {
+        let _ = std::fs::remove_dir_all(staging_dir.as_str());
+        return Err(format!("no .click or .md pages found in {}", pages_dir));
+    }
 
-    // Compile pages in parallel when multiple pages exist
     let mut results: Vec<Result<PageBuildResult, String>> = Vec::new();
     if page_jobs.len() <= 2 {
         for (pf, route) in &page_jobs {
             results.push(compile_single_page(
                 project_dir, src_dir.as_str(), staging_dir.as_str(), cache_dir.as_str(),
                 &cfg, pf.as_str(), route.as_str(), components.as_ref(), layouts.as_ref(),
-                shared_css.as_str(), shared_style_map.as_ref(), use_br, use_zst, use_gz,
+                shared_css.as_str(), shared_style_map.as_ref(), written_css_chunks.as_ref(),
+                emit_sidecars, use_br, use_zst, use_gz, fast_compress,
             ));
         }
     } else {
-        // Bounded worker pool (max 8 concurrent workers) prevents FD exhaustion on large multi-hundred-page sites
-        let workers = std::cmp::min(8usize, page_jobs.len());
+        let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        let workers = std::cmp::min(cpus.clamp(2, 8), page_jobs.len());
         let mut buckets: Vec<Vec<(String, String)>> = vec![Vec::new(); workers];
         for (i, job) in page_jobs.into_iter().enumerate() {
             buckets[i % workers].push(job);
@@ -771,6 +1021,7 @@ pub fn build_site_opts(project_dir: &str, fail_on_audit_error: bool, publish_out
             let lay_arc = Arc::clone(&layouts);
             let css_arc = Arc::clone(&shared_css);
             let smap_arc = Arc::clone(&shared_style_map);
+            let wcss_arc = Arc::clone(&written_css_chunks);
             handles.push(thread::spawn(move || {
                 let mut local_res: Vec<Result<PageBuildResult, String>> = Vec::with_capacity(bucket.len());
                 for (pf, route) in bucket {
@@ -778,7 +1029,8 @@ pub fn build_site_opts(project_dir: &str, fail_on_audit_error: bool, publish_out
                         p_dir.as_str(), s_dir.as_str(), st_dir.as_str(), c_dir.as_str(),
                         cfg_arc.as_ref(), pf.as_str(), route.as_str(),
                         comp_arc.as_ref(), lay_arc.as_ref(), css_arc.as_str(),
-                        smap_arc.as_ref(), use_br, use_zst, use_gz,
+                        smap_arc.as_ref(), wcss_arc.as_ref(),
+                        emit_sidecars, use_br, use_zst, use_gz, fast_compress,
                     ));
                 }
                 local_res
@@ -812,7 +1064,6 @@ pub fn build_site_opts(project_dir: &str, fail_on_audit_error: bool, publish_out
     }
     built_pages.sort_by(|a, b| a.route.cmp(&b.route));
 
-    // Always emit 404.html so static hosts return HTTP 404 instead of SPA-falling back to index.html
     let not_found_out = format!("{}/404.html", staging_dir);
     if std::fs::metadata(not_found_out.as_str()).is_err() {
         let default_404 = format!(
@@ -821,8 +1072,8 @@ pub fn build_site_opts(project_dir: &str, fail_on_audit_error: bool, publish_out
             security::escape_html(cfg.name.as_str())
         );
         std::fs::write(not_found_out.as_str(), default_404.as_bytes()).map_err(|e| format!("write 404.html: {}", e))?;
-        if cfg.precompress {
-            let _ = compress::precompress_file(not_found_out.as_str(), use_br, use_zst, use_gz, cache_dir.as_str());
+        if emit_sidecars {
+            let _ = compress::precompress_file_ex(not_found_out.as_str(), use_br, use_zst, use_gz, cache_dir.as_str(), fast_compress);
         }
     }
 
@@ -837,7 +1088,7 @@ pub fn build_site_opts(project_dir: &str, fail_on_audit_error: bool, publish_out
             if p.route == "/404.html" {
                 continue;
             }
-            let loc = if p.route == "/" { format!("{}/", cfg.site_url) } else { format!("{}{}", cfg.site_url, p.route) };
+            let loc = if p.route == "/" { format!("{}{}/", cfg.site_url, cfg.base_path) } else { format!("{}{}{}", cfg.site_url, cfg.base_path, p.route) };
             if p.alternates.is_empty() && p.lastmod.is_empty() {
                 sm.push_str(&format!("  <url><loc>{}</loc></url>\n", security::escape_html(loc.as_str())));
             } else {
@@ -858,21 +1109,104 @@ pub fn build_site_opts(project_dir: &str, fail_on_audit_error: bool, publish_out
         sm.push_str("</urlset>\n");
         let sm_path = format!("{}/sitemap.xml", staging_dir);
         std::fs::write(sm_path.as_str(), sm.as_bytes()).map_err(|e| format!("write sitemap: {}", e))?;
-        if cfg.precompress {
-            let _ = compress::precompress_file(sm_path.as_str(), use_br, use_zst, use_gz, cache_dir.as_str());
+        if emit_sidecars {
+            let _ = compress::precompress_file_ex(sm_path.as_str(), use_br, use_zst, use_gz, cache_dir.as_str(), fast_compress);
+        }
+    }
+
+    if cfg.generate_rss {
+        let mut rss = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rss version=\"2.0\">\n<channel>\n  <title>{}</title>\n  <link>{}/</link>\n  <description>{}</description>\n",
+            security::escape_html(cfg.name.as_str()),
+            security::escape_html(cfg.site_url.as_str()),
+            security::escape_html(cfg.name.as_str()),
+        );
+        for p in &built_pages {
+            if p.route == "/404.html" { continue; }
+            let link = if p.route == "/" { format!("{}{}/", cfg.site_url, cfg.base_path) } else { format!("{}{}{}", cfg.site_url, cfg.base_path, p.route) };
+            rss.push_str(&format!(
+                "  <item>\n    <title>{}</title>\n    <link>{}</link>\n    <description>{}</description>\n  </item>\n",
+                security::escape_html(p.title.as_str()),
+                security::escape_html(link.as_str()),
+                security::escape_html(p.description.as_str()),
+            ));
+        }
+        rss.push_str("</channel>\n</rss>\n");
+        let rss_path = format!("{}/rss.xml", staging_dir);
+        std::fs::write(rss_path.as_str(), rss.as_bytes()).map_err(|e| format!("write rss.xml: {}", e))?;
+        if emit_sidecars {
+            let _ = compress::precompress_file_ex(rss_path.as_str(), use_br, use_zst, use_gz, cache_dir.as_str(), fast_compress);
         }
     }
 
     let robots_path = format!("{}/robots.txt", staging_dir);
-    if cfg.generate_robots && std::fs::metadata(robots_path.as_str()).is_err() {
-        let robots = format!("User-agent: *\nAllow: /\nSitemap: {}/sitemap.xml\n", cfg.site_url);
-        std::fs::write(robots_path.as_str(), robots.as_bytes()).map_err(|e| format!("write robots.txt: {}", e))?;
+    if cfg.generate_robots {
+        if let Ok(existing) = std::fs::read_to_string(robots_path.as_str()) {
+            // Rewrite ported Astro `sitemap-index.xml` reference to Click's `sitemap.xml` (M9)
+            if cfg.generate_sitemap && existing.contains("sitemap-index.xml") {
+                let updated = existing.replace("sitemap-index.xml", "sitemap.xml");
+                std::fs::write(robots_path.as_str(), updated.as_bytes()).map_err(|e| format!("write robots.txt: {}", e))?;
+            }
+        } else {
+            let robots = format!("User-agent: *\nAllow: /\nSitemap: {}{}/sitemap.xml\n", cfg.site_url, cfg.base_path);
+            std::fs::write(robots_path.as_str(), robots.as_bytes()).map_err(|e| format!("write robots.txt: {}", e))?;
+        }
     }
 
-    if cfg.generate_cf_headers {
-        let cf_headers = security::build_cloudflare_headers(&cfg);
+    if cfg.generate_cf_headers && deploy_target != "aws" {
+        let mut cf_headers = security::build_cloudflare_headers(&cfg);
+        if let Some(user_h) = custom_headers {
+            if !user_h.trim().is_empty() {
+                cf_headers.push_str("\n# Custom headers from public/_headers\n");
+                cf_headers.push_str(user_h.trim());
+                cf_headers.push('\n');
+            }
+        }
         let h_path = format!("{}/_headers", staging_dir);
         std::fs::write(h_path.as_str(), cf_headers.as_bytes()).map_err(|e| format!("write _headers: {}", e))?;
+    }
+
+    // Emit AWS S3 + CloudFront deployment manifest when targeting AWS (M3, E10)
+    if deploy_target == "aws" {
+        let mut all_staged: Vec<String> = Vec::new();
+        collect_files_no_symlinks(staging_dir.as_str(), true, &mut all_staged)?;
+        let mut objects: Vec<serde_json::Value> = Vec::new();
+        let st_prefix = format!("{}/", staging_dir.trim_end_matches('/'));
+        for f in &all_staged {
+            let rel = f.strip_prefix(st_prefix.as_str()).unwrap_or(f.as_str());
+            if rel.ends_with(".br") || rel.ends_with(".zst") || rel.ends_with(".gz") {
+                continue;
+            }
+            let immutable = rel.starts_with("_click/") || rel.starts_with("_astro/");
+            let cache_ctrl = if immutable {
+                "public, max-age=31536000, immutable"
+            } else {
+                "public, max-age=0, must-revalidate"
+            };
+            objects.push(serde_json::json!({
+                "key": rel,
+                "content_type": mime_for_aws(rel),
+                "cache_control": cache_ctrl,
+                "has_br": std::fs::metadata(format!("{}.br", f).as_str()).is_ok(),
+                "has_gz": std::fs::metadata(format!("{}.gz", f).as_str()).is_ok(),
+            }));
+        }
+        let aws_manifest = serde_json::json!({
+            "framework": "click",
+            "version": crate::update::VERSION,
+            "target": "aws-s3-cloudfront",
+            "security_headers": {
+                "Content-Security-Policy": security::build_csp_ex(&cfg, true),
+                "Strict-Transport-Security": if !cfg.hsts { serde_json::Value::Null } else if cfg.hsts_preload { serde_json::Value::String("max-age=63072000; includeSubDomains; preload".to_string()) } else { serde_json::Value::String("max-age=31536000".to_string()) },
+                "X-Content-Type-Options": "nosniff",
+                "X-Frame-Options": "DENY",
+                "Referrer-Policy": "strict-origin-when-cross-origin",
+            },
+            "objects": objects,
+        });
+        let aws_path = format!("{}/aws-deploy-manifest.json", staging_dir);
+        std::fs::write(aws_path.as_str(), serde_json::to_string_pretty(&aws_manifest).unwrap_or_else(|_| "{}".to_string()))
+            .map_err(|e| format!("write aws-deploy-manifest.json: {}", e))?;
     }
 
     let mut routes_json: Vec<serde_json::Value> = Vec::new();
@@ -892,66 +1226,88 @@ pub fn build_site_opts(project_dir: &str, fail_on_audit_error: bool, publish_out
     let manifest = serde_json::json!({
         "framework": "click",
         "version": crate::update::VERSION,
+        "deploy_target": deploy_target,
         "duration_ms": duration_ms,
         "total_js_bytes": total_js_bytes,
         "pages": routes_json
     });
-    let manifest_path = format!("{}/click-manifest.json", staging_dir);
-    let _ = std::fs::write(manifest_path.as_str(), serde_json::to_string_pretty(&manifest).unwrap_or("{}".to_string()));
+    let manifest_text = serde_json::to_string_pretty(&manifest).unwrap_or_else(|_| "{}".to_string());
+    // Defer writing cache ownership record until AFTER out_dir ownership is verified & published
+    if deploy_target != "cloudflare" {
+        let manifest_path = format!("{}/click-manifest.json", staging_dir);
+        std::fs::write(manifest_path.as_str(), manifest_text.as_str())
+            .map_err(|e| format!("write click-manifest.json: {}", e))?;
+    }
+    std::fs::write(format!("{}/.click-owned", staging_dir).as_str(), "click\n")
+        .map_err(|e| format!("write .click-owned: {}", e))?;
 
+    // Evaluate BOTH audit errors AND strict warnings BEFORE publishing output (P0.3)
     let error_count = all_findings.iter().filter(|f| f.severity == "error").count();
-    if fail_on_audit_error && error_count > 0 {
+    let warn_count = all_findings.iter().filter(|f| f.severity == "warn").count();
+    if (opts.fail_on_audit_error && error_count > 0) || (opts.fail_on_warning && warn_count > 0) {
         let _ = std::fs::remove_dir_all(staging_dir.as_str());
-        let mut msg = format!("build failed security/a11y audit ({} errors):\n", error_count);
+        let mut msg = format!("build failed security/a11y audit ({} errors, {} warnings):\n", error_count, warn_count);
         for f in &all_findings {
-            if f.severity == "error" {
-                msg.push_str(&format!("  [{}] {}\n", f.rule, f.message));
+            if f.severity == "error" || (opts.fail_on_warning && f.severity == "warn") {
+                msg.push_str(&format!("  [{}] [{}] {}\n", f.severity.to_uppercase(), f.rule, f.message));
             }
         }
         return Err(msg);
     }
 
-    if !publish_output {
+    // Keep compression cache bounded so it never accumulates unbounded debris (L1)
+    let cache_cap = std::cmp::max(4000usize, built_pages.len().saturating_mul(6));
+    compress::prune_cache(cache_dir.as_str(), cache_cap);
+
+    if !opts.publish_output {
         let _ = std::fs::remove_dir_all(staging_dir.as_str());
         return Ok(BuildReport {
             pages: built_pages,
-            assets_copied: assets_copied,
-            duration_ms: duration_ms,
+            assets_copied,
+            duration_ms,
             findings: all_findings,
-            total_raw_html: total_raw_html,
-            total_br_html: total_br_html,
-            total_js_bytes: total_js_bytes,
+            total_raw_html,
+            total_br_html,
+            total_js_bytes,
         });
     }
-    // Guard: refuse to overwrite an existing non-empty out_dir that was not created by Click
+
+    // Guard: refuse to overwrite an existing non-empty out_dir not owned by Click
     let had_prev = std::fs::symlink_metadata(out_dir.as_str()).is_ok();
     if had_prev {
         let manifest_marker = format!("{}/click-manifest.json", out_dir);
+        let dot_marker = format!("{}/.click-owned", out_dir);
         let is_empty_dir = std::fs::read_dir(out_dir.as_str()).map(|mut rd| rd.next().is_none()).unwrap_or(false);
-        if !is_empty_dir && std::fs::metadata(manifest_marker.as_str()).is_err() {
+        let looks_like_click = std::fs::metadata(manifest_marker.as_str()).is_ok() || std::fs::metadata(dot_marker.as_str()).is_ok();
+        if !is_empty_dir && !looks_like_click {
             let _ = std::fs::remove_dir_all(staging_dir.as_str());
             return Err(format!("refused to overwrite non-empty out_dir '{}' without click-manifest.json", out_dir));
         }
     }
-    // Atomic swap: move old dist aside, move staging into dist, delete old dist
-    let prev_dir = format!("{}.{}.prev", out_dir, std::process::id());
+
+    let prev_dir = format!("{}.{}.{}.prev", out_dir, std::process::id(), nonce % 1_000_000);
     let _ = std::fs::remove_dir_all(prev_dir.as_str());
     if had_prev {
-        if let Err(e) = std::fs::rename(out_dir.as_str(), prev_dir.as_str()) {
+        if let Err(e) = rename_with_retry(out_dir.as_str(), prev_dir.as_str()) {
             let _ = std::fs::remove_dir_all(staging_dir.as_str());
             return Err(format!("swap out_dir {}: {}", out_dir, e));
         }
     }
-    if let Err(e) = std::fs::rename(staging_dir.as_str(), out_dir.as_str()) {
+    if let Err(e) = rename_with_retry(staging_dir.as_str(), out_dir.as_str()) {
+        let mut rb_note = String::new();
         if had_prev {
-            let _ = std::fs::rename(prev_dir.as_str(), out_dir.as_str());
+            if let Err(rbe) = rename_with_retry(prev_dir.as_str(), out_dir.as_str()) {
+                rb_note = format!(" (rollback from {} also failed: {})", prev_dir, rbe);
+            }
         }
         let _ = std::fs::remove_dir_all(staging_dir.as_str());
-        return Err(format!("publish {}: {}", out_dir, e));
+        return Err(format!("publish {}: {}{}", out_dir, e, rb_note));
     }
     if had_prev {
         let _ = std::fs::remove_dir_all(prev_dir.as_str());
     }
+    let _ = std::fs::create_dir_all(cache_dir.as_str());
+    let _ = std::fs::write(format!("{}/last-manifest.json", cache_dir).as_str(), manifest_text.as_str());
 
     for bp in &mut built_pages {
         if let Some(rest) = bp.out_path.strip_prefix(staging_dir.as_str()) {
@@ -960,15 +1316,14 @@ pub fn build_site_opts(project_dir: &str, fail_on_audit_error: bool, publish_out
     }
     Ok(BuildReport {
         pages: built_pages,
-        assets_copied: assets_copied,
-        duration_ms: duration_ms,
+        assets_copied,
+        duration_ms,
         findings: all_findings,
-        total_raw_html: total_raw_html,
-        total_br_html: total_br_html,
-        total_js_bytes: total_js_bytes,
+        total_raw_html,
+        total_br_html,
+        total_js_bytes,
     })
 }
-
 
 fn escape_style_close(css: &str) -> String {
     let lower = css.to_ascii_lowercase();

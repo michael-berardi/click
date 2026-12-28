@@ -33,6 +33,7 @@ pub struct CapturedPreset {
 pub struct RenderedCapture {
     pub ok: bool,
     pub html_class: String,
+    pub html_theme: String,
     pub body_html: String,
     pub mq_stride_desktop: f64,
     pub mq_stride_mobile: f64,
@@ -48,6 +49,8 @@ pub struct RenderedCapture {
     pub mobile_close_label: String,
     pub scrolled_nav_selector: String,
     pub scrolled_nav_added: Vec<String>,
+    pub scrolled_nav_bg: String,
+    pub scrolled_nav_backdrop: String,
     pub scrolled_cta_selector: String,
     pub scrolled_cta_bg: String,
     pub scrolled_cta_border: String,
@@ -81,8 +84,51 @@ pub fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
     idx
 }
 
-/// Run a child command with a hard wall-clock timeout and deadlock-free stdout/stderr draining.
-pub fn run_cmd_timeout(mut cmd: Command, timeout_secs: u64) -> Option<std::process::Output> {
+/// Largest stdout a helper process may return before its result is refused.
+const MAX_STDOUT_BYTES: usize = 64 * 1024 * 1024;
+/// Largest stderr kept from a helper process; the rest is read and dropped.
+const MAX_STDERR_BYTES: usize = 1024 * 1024;
+
+/// Private temporary folder, unique per process and call, removed when it goes out of scope.
+pub struct ScratchDir {
+    pub path: String,
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.path.as_str());
+    }
+}
+
+/// Create a new folder under the system temp directory. An existing path (or symlink) is never reused.
+pub fn create_scratch_dir(prefix: &str) -> Option<ScratchDir> {
+    let base = std::env::temp_dir().to_string_lossy().replace('\\', "/");
+    let root = base.trim_end_matches('/').to_string();
+    for attempt in 0..16u32 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = format!("{}/{}-{}-{}-{}", root, prefix, std::process::id(), nanos, attempt);
+        if std::fs::create_dir(path.as_str()).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(path.as_str(), std::fs::Permissions::from_mode(0o700));
+            }
+            return Some(ScratchDir { path });
+        }
+    }
+    None
+}
+
+/// Run a child command with a hard wall-clock timeout, bounded output, and deadlock-free draining.
+pub fn run_cmd_timeout(cmd: Command, timeout_secs: u64) -> Option<std::process::Output> {
+    run_cmd_bounded(cmd, timeout_secs, MAX_STDOUT_BYTES)
+}
+
+/// Like `run_cmd_timeout`, but refuses the result once stdout passes `max_stdout` bytes.
+pub fn run_cmd_bounded(mut cmd: Command, timeout_secs: u64, max_stdout: usize) -> Option<std::process::Output> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().ok()?;
     let mut out_pipe = child.stdout.take();
@@ -90,14 +136,35 @@ pub fn run_cmd_timeout(mut cmd: Command, timeout_secs: u64) -> Option<std::proce
     let out_h = std::thread::spawn(move || {
         let mut buf: Vec<u8> = Vec::new();
         if let Some(ref mut r) = out_pipe {
-            let _ = std::io::Read::read_to_end(r, &mut buf);
+            let mut chunk = vec![0u8; 65536];
+            loop {
+                match std::io::Read::read(r, &mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        // Returning closes the pipe, so a runaway child stops instead of filling memory.
+                        if buf.len() + n > max_stdout { return (buf, true); }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    Err(_) => break,
+                }
+            }
         }
-        buf
+        (buf, false)
     });
     let err_h = std::thread::spawn(move || {
         let mut buf: Vec<u8> = Vec::new();
         if let Some(ref mut r) = err_pipe {
-            let _ = std::io::Read::read_to_end(r, &mut buf);
+            let mut chunk = vec![0u8; 16384];
+            loop {
+                match std::io::Read::read(r, &mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let room = MAX_STDERR_BYTES.saturating_sub(buf.len());
+                        buf.extend_from_slice(&chunk[..n.min(room)]);
+                    }
+                    Err(_) => break,
+                }
+            }
         }
         buf
     });
@@ -120,8 +187,14 @@ pub fn run_cmd_timeout(mut cmd: Command, timeout_secs: u64) -> Option<std::proce
             }
         }
     };
-    let stdout = out_h.join().unwrap_or_default();
+    let (stdout, too_large) = match out_h.join() {
+        Ok(v) => v,
+        Err(_) => (Vec::new(), true),
+    };
     let stderr = err_h.join().unwrap_or_default();
+    if too_large {
+        return None;
+    }
     status.map(|st| std::process::Output { status: st, stdout, stderr })
 }
 
@@ -152,6 +225,8 @@ pub fn measure_marquee_speed_from_js(origin: &str, raw_html: &str) -> f64 {
                         "--max-redirs", "0",
                         "--max-filesize", "2097152",
                         "--max-time", "5",
+                        "--proto", "=http,https",
+                        "--",
                         url.as_str(),
                     ]);
                     if let Some(out) = run_cmd_timeout(cmd, 8) {
@@ -332,7 +407,8 @@ const DESKTOP_PROBE_JS: &str = r##"
   await new Promise(r => setTimeout(r, 60));
   const nav = initNav || document.querySelector("header nav, nav, header");
   const navBeforeCls = initNav ? initNavCls : (nav ? new Set(Array.from(nav.classList)) : new Set());
-  const navSel = nav && nav.classList.length > 0 ? "." + nav.classList[0] : (nav ? nav.tagName.toLowerCase() : "");
+  const esc = s => (window.CSS && CSS.escape) ? CSS.escape(s) : s.replace(/[^a-zA-Z0-9_-]/g, c => "\\" + c);
+  const navSel = nav && nav.classList.length > 0 ? "." + esc(nav.classList[0]) : (nav ? nav.tagName.toLowerCase() : "");
   const navLinks = initNav ? initNavLinks : (nav ? Array.from(nav.querySelectorAll("a[class]")) : []);
   const beforeLinkCls = initNav ? initLinkCls : navLinks.map(a => a.className);
   window.scrollTo(0, 140);
@@ -344,6 +420,18 @@ const DESKTOP_PROBE_JS: &str = r##"
       if (!navBeforeCls.has(c)) navAdded.push(c);
     }
   }
+  // Background of the scrolled header, for browsers without scroll-driven animations
+  let navBg = "", navBackdrop = "";
+  if (nav) {
+    const isClear = c => !c || c === "transparent" || /^rgba\(.*,\s*0\)$/.test(c);
+    const layers = [getComputedStyle(nav), getComputedStyle(nav, "::before"), getComputedStyle(document.body), getComputedStyle(document.documentElement)];
+    const solid = layers.find(s => !isClear(s.backgroundColor));
+    if (solid) navBg = solid.backgroundColor;
+    for (const s of layers.slice(0, 2)) {
+      const f = s.backdropFilter || s.webkitBackdropFilter || "";
+      if (f && f !== "none") { navBackdrop = f; break; }
+    }
+  }
   let ctaSel = "", ctaBg = "", ctaBorder = "", ctaShadow = "", ctaColor = "";
   for (let i = 0; i < navLinks.length; i++) {
     if (navLinks[i].className !== beforeLinkCls[i]) {
@@ -353,7 +441,7 @@ const DESKTOP_PROBE_JS: &str = r##"
       const removed = [...beforeSet].find(c => !afterSet.has(c));
       const added = [...afterSet].find(c => !beforeSet.has(c));
       if (added) navAdded.push(added);
-      ctaSel = removed ? (navSel + " a." + removed) : (navSel + " a[href=\"" + (a.getAttribute("href") || "") + "\"]");
+      ctaSel = removed ? (navSel + " a." + esc(removed)) : (navSel + " a[href=\"" + (a.getAttribute("href") || "").replace(/["\\]/g, c => "\\" + c) + "\"]");
       const cs = getComputedStyle(a);
       ctaBg = cs.backgroundImage && cs.backgroundImage !== "none" ? cs.backgroundImage : cs.backgroundColor;
       ctaBorder = cs.borderColor;
@@ -485,6 +573,7 @@ const DESKTOP_PROBE_JS: &str = r##"
 
   return JSON.stringify({
     html_class: document.documentElement.className || "",
+    html_theme: document.documentElement.getAttribute("data-theme") || "",
     body_html: document.body.innerHTML,
     mq_stride_desktop: mqStrideDesktop,
     mq_pause_label: mqPauseLabel,
@@ -494,6 +583,8 @@ const DESKTOP_PROBE_JS: &str = r##"
     tab_active_underline: tabActiveUnderline,
     scrolled_nav_selector: navSel,
     scrolled_nav_added: navAdded,
+    scrolled_nav_bg: navBg,
+    scrolled_nav_backdrop: navBackdrop,
     scrolled_cta_selector: ctaSel,
     scrolled_cta_bg: ctaBg,
     scrolled_cta_border: ctaBorder,
@@ -567,6 +658,7 @@ pub fn capture_rendered_page(url: &str, origin: &str, raw_html: &str, capture_mo
     };
     cap.ok = true;
     cap.html_class = v.get("html_class").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    cap.html_theme = v.get("html_theme").and_then(|x| x.as_str()).unwrap_or("").to_string();
     cap.body_html = v.get("body_html").and_then(|x| x.as_str()).unwrap_or("").to_string();
     cap.mq_stride_desktop = v.get("mq_stride_desktop").and_then(|x| x.as_f64()).unwrap_or(0.0);
     cap.mq_pause_label = v.get("mq_pause_label").and_then(|x| x.as_str()).unwrap_or("").to_string();
@@ -596,6 +688,8 @@ pub fn capture_rendered_page(url: &str, origin: &str, raw_html: &str, capture_mo
             }
         }
     }
+    cap.scrolled_nav_bg = v.get("scrolled_nav_bg").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    cap.scrolled_nav_backdrop = v.get("scrolled_nav_backdrop").and_then(|x| x.as_str()).unwrap_or("").to_string();
     cap.scrolled_cta_selector = v.get("scrolled_cta_selector").and_then(|x| x.as_str()).unwrap_or("").to_string();
     cap.scrolled_cta_bg = v.get("scrolled_cta_bg").and_then(|x| x.as_str()).unwrap_or("").to_string();
     cap.scrolled_cta_border = v.get("scrolled_cta_border").and_then(|x| x.as_str()).unwrap_or("").to_string();

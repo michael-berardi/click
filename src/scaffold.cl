@@ -1,6 +1,20 @@
-// `click new <dir>` starter project generator.
+// `click new <dir>` starter project generator with safe non-destructive creation.
 
 pub fn create_project(target_dir: &str) -> Result<(), String> {
+    create_project_opts(target_dir, false)
+}
+
+pub fn create_project_opts(target_dir: &str, force: bool) -> Result<(), String> {
+    if !force {
+        if let Ok(rd) = std::fs::read_dir(target_dir) {
+            if !rd.is_empty() {
+                return Err(format!(
+                    "refusing to overwrite non-empty directory '{}' (pass --force to overwrite)",
+                    target_dir
+                ));
+            }
+        }
+    }
     let dirs = [
         format!("{}/src/pages", target_dir),
         format!("{}/src/layouts", target_dir),
@@ -75,11 +89,12 @@ body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:var(--bg
 .nav{max-width:68rem;margin:0 auto;display:flex;justify-content:space-between;align-items:center}
 .brand{font-weight:700;color:var(--fg);text-decoration:none}
 .nav-links{display:flex;gap:1.5rem}
-.nav-links a{color:var(--muted);text-decoration:none}
+.nav-links a{color:var(--muted);text-decoration:none;min-height:44px;display:inline-flex;align-items:center}
 .nav-links a:hover{color:var(--fg)}
 main{max-width:68rem;margin:0 auto;padding:4rem 1.5rem}
-.site-footer{max-width:68rem;margin:3rem auto 0;padding:2rem 1.5rem;border-top:1px solid rgba(255,255,255,.08);display:flex;gap:1.5rem;flex-wrap:wrap;font-size:.875rem;color:var(--muted)}
-.site-footer a,.a11y-btn{color:var(--muted);background:none;border:none;padding:0;font:inherit;cursor:pointer;text-decoration:underline}
+.site-footer{max-width:68rem;margin:3rem auto 0;padding:2rem 1.5rem;border-top:1px solid rgba(255,255,255,.08);display:flex;gap:1.5rem;flex-wrap:wrap;align-items:center;font-size:.875rem;color:var(--muted)}
+.site-footer a,.a11y-btn{color:var(--muted);background:none;border:none;padding:.65rem .25rem;min-height:44px;display:inline-flex;align-items:center;font:inherit;cursor:pointer;text-decoration:underline}
+a:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 </style>
 ";
 

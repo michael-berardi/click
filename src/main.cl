@@ -19,15 +19,15 @@ fn print_help() {
     println!("click {} — Zero-JavaScript, Clack-native web framework", update::VERSION);
     println!("");
     println!("Usage:");
-    println!("  click new <dir>                         Scaffold a zero-JS Click site");
-    println!("  click port <src-dir|url> [out] [opts]   Port an Astro or Next.js site to Zero-JS Click");
-    println!("  click build [dir] [--strict]            Compile pages, inline CSS, precompress (br/zst/gz)");
-    println!("  click serve [dir] [--host H] [--port P] Serve pre-baked HTTP wire responses from RAM");
-    println!("  click dev   [dir] [--host H] [--port P] Build, serve, and live-rebuild on file change");
-    println!("  click check [dir]                       Run zero-JS, security, WCAG 2.1 AA, and IW10 audits");
-    println!("  click bench <url> [-n REQS] [-c CONC]   Benchmark p50/p95/p99 latency and throughput");
+    println!("  click new <dir> [--force]                      Scaffold a zero-JS Click site");
+    println!("  click port <src-dir|url> [out] [opts]          Port an Astro or Next.js site to Zero-JS Click");
+    println!("  click build [dir] [--strict] [--target T]      Compile pages, inline CSS, precompress (all|cloudflare|aws|local)");
+    println!("  click serve [dir] [--host H] [--port P] [opts] Serve pre-baked HTTP wire responses from RAM");
+    println!("  click dev   [dir] [--host H] [--port P] [opts] Build, serve, and live-rebuild on file change");
+    println!("  click check [dir]                              Run zero-JS, security, WCAG 2.1 AA, and IW10 audits");
+    println!("  click bench <url> [-n REQS] [-c CONC]          Benchmark p50/p95/p99 latency and throughput");
     println!("  click update [--check|--skip|--auto on|off|status|--rollback]");
-    println!("  click --version                         Print version");
+    println!("  click --version                                Print version");
 }
 
 fn parse_flag_str(args: &[String], flag: &str, default: &str) -> String {
@@ -41,34 +41,71 @@ fn parse_flag_str(args: &[String], flag: &str, default: &str) -> String {
     default.to_string()
 }
 
-fn parse_flag_usize(args: &[String], flag: &str, default: usize) -> usize {
+fn parse_flag_all(args: &[String], flag: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
     let mut i: usize = 0;
     while i < args.len() {
         if args[i] == flag && i + 1 < args.len() {
-            if let Ok(v) = args[i + 1].parse::<usize>() {
-                return v;
+            for item in args[i + 1].split(",") {
+                let t = item.trim();
+                if !t.is_empty() {
+                    out.push(t.to_string());
+                }
             }
+            i += 2;
+            continue;
         }
         i += 1;
     }
-    default
+    out
+}
+
+fn parse_flag_usize_checked(args: &[String], flag: &str, default: usize, min: usize, max: usize) -> Result<usize, String> {
+    let mut i: usize = 0;
+    while i < args.len() {
+        if args[i] == flag {
+            let Some(val) = args.get(i + 1) else {
+                return Err(format!("missing value for {}", flag));
+            };
+            let parsed = val.parse::<usize>()
+                .map_err(|_| format!("invalid integer {} for {}", val, flag))?;
+            if parsed < min || parsed > max {
+                return Err(format!("value {} for {} out of range ({}..={})", parsed, flag, min, max));
+            }
+            return Ok(parsed);
+        }
+        i += 1;
+    }
+    Ok(default)
 }
 
 fn first_positional(args: &[String], default: &str) -> String {
     let mut i: usize = 0;
     while i < args.len() {
         let a = args[i].as_str();
-        if a == "--host" || a == "--port" || a == "-n" || a == "-c" || a == "-e" {
+        if matches!(
+            a,
+            "--host" | "--port" | "-n" | "-c" | "-e" | "--target"
+            | "--max-conns" | "--max-conns-per-ip" | "--trusted-proxy"
+        ) {
             i += 2;
             continue;
         }
-        if a.starts_with('-') {
+        if a.starts_with("-") {
             i += 1;
             continue;
         }
         return a.to_string();
     }
     default.to_string()
+}
+
+fn fmt_codec(bytes: usize, ok: bool) -> String {
+    if ok {
+        format!("{:5} B", bytes)
+    } else {
+        "    n/a".to_string()
+    }
 }
 
 fn main() {
@@ -97,6 +134,7 @@ fn main() {
             let mut use_render = true;
             let mut strict_port = false;
             let mut capture_canvas = false;
+            let mut force_port = false;
             while idx < rest.len() {
                 let a = rest[idx].as_str();
                 if a == "--sitemap" {
@@ -124,6 +162,11 @@ fn main() {
                     idx += 1;
                     continue;
                 }
+                if a == "--force" {
+                    force_port = true;
+                    idx += 1;
+                    continue;
+                }
                 if a.starts_with("--") {
                     idx += 2;
                     continue;
@@ -134,7 +177,7 @@ fn main() {
             if pos_args.is_empty() {
                 eprintln!("click port: provide an Astro/Next.js project directory or live URL");
                 eprintln!("  example: click port ./my-astro-site ./my-click-site");
-                eprintln!("  example: click port https://example.com ./my-click-site --sitemap --max-pages 200");
+                eprintln!("  example: click port https://example.com ./my-click-site --sitemap");
                 2
             } else {
                 let source = pos_args[0].as_str();
@@ -142,40 +185,50 @@ fn main() {
                 let from_url = parse_flag_str(&rest, "--from-url", "");
                 let routes_csv = parse_flag_str(&rest, "--routes", "");
                 let form_action = parse_flag_str(&rest, "--form-action", "");
-                let max_pages = parse_flag_usize(&rest, "--max-pages", 12);
-                let opts = port::PortOptions {
-                    from_url: from_url,
-                    routes_csv: routes_csv,
-                    max_pages: max_pages,
-                    use_sitemap: use_sitemap,
-                    use_render: use_render,
-                    strict: strict_port,
-                    capture_canvas: capture_canvas,
-                    form_action: form_action,
-                };
-                match port::run_port_with_options(source, out_dir, &opts) {
-                    Ok(rep) => {
-                        println!("click port complete ({}, mode: {}) -> {}", rep.framework, rep.mode, rep.out_dir);
-                        println!("  pages ported     : {}", rep.pages_ported);
-                        println!("  assets localized : {}", rep.assets_copied);
-                        println!("  scripts stripped : {} (client JS -> 0 B)", rep.scripts_stripped);
-                        println!("  islands unwrapped: {}", rep.islands_unwrapped);
-                        println!("  zero-JS widgets  : {}", rep.zero_js_widgets);
-                        println!("  raw CSS captured : {} B (auto tree-shaken per page on `click build`)", rep.css_bytes);
-                        for w in &rep.warnings { eprintln!("  [warn] {}", w); }
-                        println!("Next: click build {} && click serve {}", rep.out_dir, rep.out_dir);
-                        0
-                    }
+                match parse_flag_usize_checked(&rest, "--max-pages", 0, 0, 100_000) {
                     Err(e) => {
                         eprintln!("click port: {}", e);
-                        1
+                        2
+                    }
+                    Ok(max_pages) => {
+                        let opts = port::PortOptions {
+                            from_url,
+                            routes_csv,
+                            max_pages,
+                            use_sitemap,
+                            use_render,
+                            strict: strict_port,
+                            capture_canvas,
+                            form_action,
+                            force: force_port,
+                        };
+                        match port::run_port_with_options(source, out_dir, &opts) {
+                            Ok(rep) => {
+                                println!("click port complete ({}, mode: {}) -> {}", rep.framework, rep.mode, rep.out_dir);
+                                println!("  pages ported     : {}", rep.pages_ported);
+                                println!("  assets localized : {}", rep.assets_copied);
+                                println!("  scripts stripped : {} (client JS -> 0 B)", rep.scripts_stripped);
+                                println!("  islands unwrapped: {}", rep.islands_unwrapped);
+                                println!("  zero-JS widgets  : {}", rep.zero_js_widgets);
+                                println!("  raw CSS captured : {} B (auto tree-shaken per page on `click build`)", rep.css_bytes);
+                                for w in &rep.warnings { eprintln!("  [warn] {}", w); }
+                                for g in &rep.gaps { eprintln!("  [gap]  {}", g); }
+                                println!("Next: click build {} && click serve {}", rep.out_dir, rep.out_dir);
+                                0
+                            }
+                            Err(e) => {
+                                eprintln!("click port: {}", e);
+                                1
+                            }
+                        }
                     }
                 }
             }
         }
         "new" => {
             let target = first_positional(&rest, "my-click-site");
-            match scaffold::create_project(target.as_str()) {
+            let force = rest.iter().any(|a| a == "--force");
+            match scaffold::create_project_opts(target.as_str(), force) {
                 Ok(_) => {
                     println!("Created zero-JS Click project in {}", target);
                     println!("Next: click dev {}", target);
@@ -190,35 +243,46 @@ fn main() {
         "build" => {
             let dir = first_positional(&rest, ".");
             let strict = rest.iter().any(|a| a == "--strict");
-            match builder::build_site(dir.as_str(), true) {
-                Ok(rep) => {
-                    println!(
-                        "click build: {} pages, {} assets in {} ms (JS: {} B)",
-                        rep.pages.len(),
-                        rep.assets_copied,
-                        rep.duration_ms,
-                        rep.total_js_bytes
-                    );
-                    for p in &rep.pages {
+            let target = parse_flag_str(&rest, "--target", "");
+            if !target.is_empty() && !matches!(target.to_ascii_lowercase().as_str(), "all" | "cloudflare" | "aws" | "local") {
+                eprintln!("click build: --target must be one of: all, cloudflare, aws, local");
+                2
+            } else {
+                let bopts = builder::BuildOptions {
+                    fail_on_audit_error: true,
+                    fail_on_warning: strict,
+                    publish_output: true,
+                    fast_compress: false,
+                    deploy_target_override: target,
+                };
+                match builder::build_site_ex(dir.as_str(), &bopts) {
+                    Ok(rep) => {
                         println!(
-                            "  {:24} raw={:6} B  br={:5} B  zst={:5} B  gz={:5} B  js=0 B",
-                            p.route, p.raw_bytes, p.br_bytes, p.zst_bytes, p.gz_bytes
+                            "click build: {} pages, {} assets in {} ms (JS: {} B)",
+                            rep.pages.len(),
+                            rep.assets_copied,
+                            rep.duration_ms,
+                            rep.total_js_bytes
                         );
-                    }
-                    let warns = rep.findings.iter().filter(|f| f.severity == "warn").count();
-                    for f in &rep.findings {
-                        eprintln!("  [{}] {}: {}", f.severity, f.rule, f.message);
-                    }
-                    if strict && warns > 0 {
-                        eprintln!("click build --strict failed with {} warning(s)", warns);
-                        1
-                    } else {
+                        for p in &rep.pages {
+                            println!(
+                                "  {:24} raw={:6} B  br={}  zst={}  gz={}  js=0 B",
+                                p.route,
+                                p.raw_bytes,
+                                fmt_codec(p.br_bytes, p.br_ok),
+                                fmt_codec(p.zst_bytes, p.zst_ok),
+                                fmt_codec(p.gz_bytes, p.gz_ok)
+                            );
+                        }
+                        for f in &rep.findings {
+                            eprintln!("  [{}] {}: {}", f.severity, f.rule, f.message);
+                        }
                         0
                     }
-                }
-                Err(e) => {
-                    eprintln!("click build: {}", e);
-                    1
+                    Err(e) => {
+                        eprintln!("click build: {}", e);
+                        1
+                    }
                 }
             }
         }
@@ -243,45 +307,63 @@ fn main() {
                 }
             }
         }
-        "serve" | "preview" => {
+        "serve" | "preview" | "dev" => {
             let dir = first_positional(&rest, ".");
             let host = parse_flag_str(&rest, "--host", "127.0.0.1");
-            let port = parse_flag_usize(&rest, "--port", 4321) as u16;
-            match server::serve(dir.as_str(), host.as_str(), port, false) {
-                Ok(_) => 0,
-                Err(e) => {
-                    eprintln!("click serve: {}", e);
-                    1
+            let dev_watch = cmd == "dev";
+            let behind_tls = rest.iter().any(|a| a == "--behind-tls");
+            let trusted_proxies = parse_flag_all(&rest, "--trusted-proxy");
+            match (
+                parse_flag_usize_checked(&rest, "--port", 4321, 1, 65535),
+                parse_flag_usize_checked(&rest, "--max-conns", 512, 1, 65535),
+                parse_flag_usize_checked(&rest, "--max-conns-per-ip", 128, 0, 65535),
+            ) {
+                (Ok(port), Ok(max_conns), Ok(max_conns_per_ip)) => {
+                    let sopts = server::ServerOptions {
+                        max_conns,
+                        max_conns_per_ip,
+                        trusted_proxies,
+                        behind_tls,
+                        dev_watch,
+                    };
+                    match server::serve_opts(dir.as_str(), host.as_str(), port as u16, &sopts) {
+                        Ok(_) => 0,
+                        Err(e) => {
+                            eprintln!("click {}: {}", cmd, e);
+                            1
+                        }
+                    }
                 }
-            }
-        }
-        "dev" => {
-            let dir = first_positional(&rest, ".");
-            let host = parse_flag_str(&rest, "--host", "127.0.0.1");
-            let port = parse_flag_usize(&rest, "--port", 4321) as u16;
-            match server::serve(dir.as_str(), host.as_str(), port, true) {
-                Ok(_) => 0,
-                Err(e) => {
-                    eprintln!("click dev: {}", e);
-                    1
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                    eprintln!("click {}: {}", cmd, e);
+                    2
                 }
             }
         }
         "bench" => {
             let url = first_positional(&rest, "http://127.0.0.1:4321/");
-            let reqs = parse_flag_usize(&rest, "-n", 2000);
-            let conc = parse_flag_usize(&rest, "-c", 16);
             let enc = parse_flag_str(&rest, "-e", "br, gzip");
-            match bench::run_bench(url.as_str(), reqs, conc, enc.as_str()) {
-                Ok(_) => 0,
-                Err(e) => {
+            match (
+                parse_flag_usize_checked(&rest, "-n", 2000, 1, 10_000_000),
+                parse_flag_usize_checked(&rest, "-c", 16, 1, 4096),
+            ) {
+                (Ok(reqs), Ok(conc)) => {
+                    match bench::run_bench(url.as_str(), reqs, conc, enc.as_str()) {
+                        Ok(_) => 0,
+                        Err(e) => {
+                            eprintln!("click bench: {}", e);
+                            1
+                        }
+                    }
+                }
+                (Err(e), _) | (_, Err(e)) => {
                     eprintln!("click bench: {}", e);
-                    1
+                    2
                 }
             }
         }
         _ => {
-            eprintln!("click: unknown command '{}'", cmd);
+            eprintln!("click: unknown command {}", cmd);
             print_help();
             2
         }
@@ -547,13 +629,15 @@ fn test_port_local_astro_and_nextjs_zero_js() {
     let nhtml = std::fs::read_to_string(&nbuild.pages[0].out_path).unwrap();
     assert!(nhtml.contains("class=\"box\""));
     assert!(nhtml.contains("<a href=\"/\">Home</a>"));
-    // M6: symlink inside public/ must be refused
-    let sym_in = format!("{}/sym-in", base);
-    let sym_out = format!("{}/sym-out", base);
-    std::fs::create_dir_all(&format!("{}/src/pages", sym_in)).unwrap();
-    let _ = std::os::unix::fs::symlink("/etc", &format!("{}/public", sym_in));
-    let sym_res = port::run_port(sym_in.as_str(), sym_out.as_str(), "", "", 5);
-    assert!(sym_res.is_err(), "symlink public/ must be refused");
+    #[cfg(unix)]
+    {
+        let sym_in = format!("{}/sym-in", base);
+        let sym_out = format!("{}/sym-out", base);
+        std::fs::create_dir_all(&format!("{}/src/pages", sym_in)).unwrap();
+        let _ = std::os::unix::fs::symlink("/etc", &format!("{}/public", sym_in));
+        let sym_res = port::run_port(sym_in.as_str(), sym_out.as_str(), "", "", 5);
+        assert!(sym_res.is_err(), "symlink public/ must be refused");
+    }
 
     // M7: font URL with quote/tag breakout must NOT produce unescaped preload tag
     let m7_dir = format!("{}/m7", base);
@@ -691,13 +775,15 @@ fn test_m6_m12_m13_symlink_prebuilt_groups_and_cache() {
     assert!(std::path::Path::new(&format!("{}/public/_astro/pic.webp", p_out)).exists());
     let b = builder::build_site(p_out.as_str(), true).unwrap();
     assert_eq!(b.pages.len(), 1);
-    // M6: symlink inside public/ must be refused
-    let sym_in = format!("{}/sym-in", base);
-    let sym_out = format!("{}/sym-out", base);
-    std::fs::create_dir_all(&format!("{}/src/pages", sym_in)).unwrap();
-    let _ = std::os::unix::fs::symlink("/etc", &format!("{}/public", sym_in));
-    let sym_res = port::run_port(sym_in.as_str(), sym_out.as_str(), "", "", 5);
-    assert!(sym_res.is_err(), "symlink public/ must be refused");
+    #[cfg(unix)]
+    {
+        let sym_in = format!("{}/sym-in", base);
+        let sym_out = format!("{}/sym-out", base);
+        std::fs::create_dir_all(&format!("{}/src/pages", sym_in)).unwrap();
+        let _ = std::os::unix::fs::symlink("/etc", &format!("{}/public", sym_in));
+        let sym_res = port::run_port(sym_in.as_str(), sym_out.as_str(), "", "", 5);
+        assert!(sym_res.is_err(), "symlink public/ must be refused");
+    }
 
     // M7: font URL with quote/tag breakout must NOT produce unescaped preload tag
     let m7_dir = format!("{}/m7", base);
@@ -964,17 +1050,19 @@ fn test_v021_adversarial_security_and_utf8_bounds() {
     assert!(builder::build_site(base, true).is_err(), "traversal style name must fail build");
     let _ = std::fs::remove_dir_all(base);
 
-    // 6. Trailing-slash symlinked source root must be rejected in run_port_opts
-    let sym_base = "/tmp/click-test-sym-slash";
-    let _ = std::fs::remove_dir_all(sym_base);
-    std::fs::create_dir_all(&format!("{}/real/public", sym_base)).unwrap();
-    let sym_link = format!("{}/link", sym_base);
-    let _ = std::process::Command::new("ln").args(["-s", &format!("{}/real", sym_base), &sym_link]).status();
-    let sym_with_slash = format!("{}/", sym_link);
-    let out_tmp = format!("{}/out", sym_base);
-    let res = port::run_port_opts(sym_with_slash.as_str(), out_tmp.as_str(), "https://example.com", "", 1, true);
-    assert!(res.is_err(), "trailing-slash symlinked source must be rejected");
-    let _ = std::fs::remove_dir_all(sym_base);
+    #[cfg(unix)]
+    {
+        let sym_base = portable_tmp("click-test-sym-slash");
+        let _ = std::fs::remove_dir_all(&sym_base);
+        std::fs::create_dir_all(&format!("{}/real/public", sym_base)).unwrap();
+        let sym_link = format!("{}/link", sym_base);
+        let _ = std::process::Command::new("ln").args(["-s", &format!("{}/real", sym_base), &sym_link]).status();
+        let sym_with_slash = format!("{}/", sym_link);
+        let out_tmp = format!("{}/out", sym_base);
+        let res = port::run_port_opts(sym_with_slash.as_str(), out_tmp.as_str(), "https://example.com", "", 1, true);
+        assert!(res.is_err(), "trailing-slash symlinked source must be rejected");
+        let _ = std::fs::remove_dir_all(&sym_base);
+    }
 }
 
 
@@ -1172,17 +1260,20 @@ fn test_zero_js_shader_stage_adapter() {
     assert!(!ok3 && rep3.contains("<canvas></canvas>"));
 
     // MF3: Symlink escape rejection
-    let sym_base = "/tmp/click-test-shader-sym";
-    let sym_target = "/tmp/click-test-shader-sym-ext";
-    let _ = std::fs::remove_dir_all(sym_base);
-    let _ = std::fs::remove_dir_all(sym_target);
-    std::fs::create_dir_all(&format!("{}/public", sym_base)).unwrap();
-    std::fs::create_dir_all(sym_target).unwrap();
-    let _ = std::process::Command::new("ln").args(["-s", sym_target, &format!("{}/public/_click", sym_base)]).status();
-    assert!(port_shader::check_no_symlink_ancestors(sym_base, "public/_click/stage-band-50.webp").is_err(), "symlinked public/_click must fail closed");
-    assert!(port_shader::capture_and_adapt_shader_stage("https://example.com/", sym_base, "stage-bg").is_none(), "capture must fail closed on symlinked public/_click");
-    let _ = std::fs::remove_dir_all(sym_base);
-    let _ = std::fs::remove_dir_all(sym_target);
+    #[cfg(unix)]
+    {
+        let sym_base = portable_tmp("click-test-shader-sym");
+        let sym_target = portable_tmp("click-test-shader-sym-ext");
+        let _ = std::fs::remove_dir_all(&sym_base);
+        let _ = std::fs::remove_dir_all(&sym_target);
+        std::fs::create_dir_all(&format!("{}/public", sym_base)).unwrap();
+        std::fs::create_dir_all(&sym_target).unwrap();
+        let _ = std::process::Command::new("ln").args(["-s", sym_target.as_str(), &format!("{}/public/_click", sym_base)]).status();
+        assert!(port_shader::check_no_symlink_ancestors(&sym_base, "public/_click/stage-band-50.webp").is_err(), "symlinked public/_click must fail closed");
+        assert!(port_shader::capture_and_adapt_shader_stage("https://example.com/", &sym_base, "stage-bg").is_none(), "capture must fail closed on symlinked public/_click");
+        let _ = std::fs::remove_dir_all(&sym_base);
+        let _ = std::fs::remove_dir_all(&sym_target);
+    }
 
     // Defense-in-depth scheme rejection
     assert!(port_shader::capture_and_adapt_shader_stage("file:///etc/passwd", "/tmp", "").is_none());
@@ -1302,4 +1393,449 @@ fn test_zero_js_shader_stage_adapter() {
     assert!(min_css.contains("data:image/svg+xml") && min_css.contains("@property --cs-0"));
     let findings = security::audit_html("/", full_html.as_str(), 1000, &config::SiteConfig::defaults());
     assert!(findings.is_empty(), "shader stage must pass strict zero-JS audit: {:?}", findings);
+}
+
+fn portable_tmp(name: &str) -> String {
+    let base = std::env::temp_dir().to_string_lossy().replace('\\', "/");
+    format!("{}/{}-{}", base.trim_end_matches('/'), name, std::process::id())
+}
+
+#[test]
+fn test_v050_port_hardening_ssrf_css_utf8() {
+    let p = css_purge::purge_css("@keyframes é{from{opacity:0}}@keyframes éé{from{opacity:.1}}@keyframes a\\62 {from{opacity:.2}}.x{animation:éé 1s}", "<p class=\"x\">ééé</p>");
+    assert!(p.contains("@keyframes éé{"), "{}", p);
+    assert!(!p.contains("opacity:0}"), "{}", p);
+    let ff = css_purge::purge_css("@font-face{font-family:\"My Font\";src:url(/a.woff2)}@font-face{font-family:Dead;src:url(/b.woff2)}.x{font-family:'my font'}", "<p class=\"x\">a</p>");
+    assert!(ff.contains("/a.woff2") && !ff.contains("/b.woff2"), "{}", ff);
+
+    for h in ["[::ffff:127.0.0.1]", "[::ffff:7f00:1]", "0177.0.0.1", "0x7f000001", "2130706433", "127.1", "169.254.169.254", "0.0.0.0", "224.0.0.1", "[fe80::1]", "[ff02::1]", "metadata.google.internal", "[64:ff9b::7f00:1]", "%31.2.3.4", "255.255.255.255"] {
+        assert!(port::is_private_host(h), "private {}", h);
+        assert!(port::is_forbidden_host(h), "forbidden {}", h);
+    }
+    for h in ["example.com", "8.8.8.8", "172.32.0.1", "100.128.0.1", "[2606:4700::1111]", "münchen.de"] {
+        assert!(!port::is_private_host(h), "public {}", h);
+    }
+
+    // 1xx interim + proxy CONNECT framing
+    let two = b"HTTP/1.1 200 Connection established\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/2 103 Early\r\nlink: </a>\r\n\r\nHTTP/2 200\r\nct: x\r\n\r\nHTTP/1.1 500 fake\r\n\r\nbody";
+    let (st, body) = port::parse_curl_response(two).unwrap();
+    assert_eq!(st, 200);
+    assert!(String::from_utf8_lossy(&body).starts_with("HTTP/1.1 500 fake"));
+
+    // Relative CSS URL rewriting & webkit backdrop-filter & print media wrapping
+    let css = "@import 'base.css';.a{background:url(../img/a.png?v=1#f)}.b{src:url(\"./f.woff2\")}.c{background:url(data:image/png;base64,AA)}";
+    let r = port::rewrite_css_urls(css, "/_astro/css/s.css", "https://ex.test");
+    assert!(r.contains("url(/_astro/img/a.png?v=1#f)") && r.contains("url(\"/_astro/css/f.woff2\")"));
+    assert_eq!(port::wrap_css_in_media(".a{b:c}", "print"), "@media print{.a{b:c}}");
+    assert!(port::add_webkit_backdrop_filter(".a{backdrop-filter:blur(2px)}").contains("-webkit-backdrop-filter:blur(2px)"));
+    assert!(port::sanitize_json_ld("{bad").is_none());
+    assert!(port::sanitize_json_ld("{\"a\":\"</script>\"}").unwrap().contains("\\u003c/script"));
+
+    // Malformed multi-byte HTML never panics
+    for bad in ["<!-- é", "<a onclick={'\\é", "<img srcset=é>", "<a x=\"é", "<noscript>é", "<é"] {
+        let (a, _, _) = port::sanitize_body_html(bad);
+        let _ = port::lower_interactive_widgets(a.as_str());
+        let _ = port::find_inert_controls(bad);
+    }
+    let (ns, _, _) = port::sanitize_body_html("<noscript><img src=\"/a.png\" alt=\"A\" onerror=x()><p>Call us</p></noscript>");
+    assert_eq!(ns, "<img src=\"/a.png\" alt=\"A\"><p>Call us</p>");
+}
+
+#[test]
+fn test_v050_local_port_22_pages_rtl_and_dir_guards() {
+    let b = portable_tmp("click-v050-local");
+    let _ = std::fs::remove_dir_all(&b);
+    let wr = |p: &str, s: &str| {
+        if let Some((d, _)) = p.rsplit_once('/') { std::fs::create_dir_all(d).unwrap(); }
+        std::fs::write(p, s).unwrap();
+    };
+    let src = format!("{}/site", b);
+    wr(&format!("{}/astro.config.mjs", src), "export default { site: 'https://conf.test/' };\n");
+    let mk_page = |lang: &str, dir: &str, body: &str| format!(
+        "<!doctype html><html lang=\"{}\"{}><head><title>He said \"go\"</title><meta name=\"description\" content=\"A &quot;b&quot;\"><meta property=\"og:title\" content=\"OG\"><link rel=\"stylesheet\" href=\"/_astro/css/s.css\"><style media=\"print\">.p{{display:none}}</style></head><body>{}</body></html>",
+        lang, dir, body
+    );
+    wr(&format!("{}/dist/index.html", src), &mk_page("en", "", "<main><video poster=\"/v/p.jpg\" src=\"/v/a.mp4\"></video><button>Play</button></main>"));
+    wr(&format!("{}/dist/ar.html", src), &mk_page("ar", " dir=\"rtl\"", "<main>مرحبا</main>"));
+    for i in 0..20 {
+        wr(&format!("{}/dist/p{}.html", src, i), &mk_page("en", "", "<main>p</main>"));
+    }
+    wr(&format!("{}/dist/_astro/css/s.css", src), "@font-face{font-family:F;src:url(../f/f.ttf)}.x{font-family:F;backdrop-filter:blur(2px)}");
+    for f in ["_astro/f/f.ttf", "v/p.jpg", "v/a.mp4"] {
+        wr(&format!("{}/dist/{}", src, f), "ok");
+    }
+
+    // Refuse non-empty foreign directory without --force (P0.2)
+    let foreign = format!("{}/foreign", b);
+    wr(&format!("{}/src/app.rs", foreign), "x");
+    assert!(port::run_port(&src, &foreign, "", "", 0).is_err());
+
+    // Unlimited local port ports all 22 pages (B5), extracts site_url, preserves RTL & media
+    let out = format!("{}/out", b);
+    let r = port::run_port(&src, &out, "", "", 0).unwrap();
+    assert_eq!(r.pages_ported, 22);
+    let toml = std::fs::read_to_string(format!("{}/click.toml", out)).unwrap();
+    assert!(toml.contains("https://conf.test"), "toml={}", toml);
+    assert!(toml.contains("hsts_preload = false") || !toml.contains("hsts_preload = true"));
+
+    let bl = builder::build_site(&out, true).unwrap();
+    assert_eq!(bl.pages.len(), 22);
+    let ar_html = std::fs::read_to_string(format!("{}/dist/ar.html", out))
+        .or_else(|_| std::fs::read_to_string(format!("{}/dist/ar/index.html", out)))
+        .unwrap();
+    assert!(ar_html.contains("dir=\"rtl\"") && ar_html.contains("lang=\"ar\""), "ar={}", ar_html);
+    let _ = std::fs::remove_dir_all(&b);
+}
+
+#[test]
+fn test_v050_adversarial_security_vs_nextjs_and_astro() {
+    let cfg = config::SiteConfig::defaults();
+
+    // 1. JSON-LD validation rejects non-JSON and </script> breakouts (P1.15)
+    let bad_ld = "<!doctype html><html lang=\"en\"><head><title>T</title><script type=\"application/ld+json\">not json</script></head><body><main><h1>Hi</h1></main></body></html>";
+    let f_ld = security::audit_html("/", bad_ld, 100, &cfg);
+    assert!(f_ld.iter().any(|f| f.severity == "error"), "non-JSON ld+json must fail");
+
+    // 2. Dangerous elements blocked: <base>, <object>, <embed>, <iframe srcdoc>, SVG <foreignObject>, <meta set-cookie>
+    for payload in [
+        "<base href=\"https://evil.test/\">",
+        "<object data=\"https://evil.test/x.swf\"></object>",
+        "<embed src=\"https://evil.test/x\">",
+        "<iframe srcdoc=\"<script>alert(1)</script>\"></iframe>",
+        "<svg><foreignObject><body onload=alert(1)></foreignObject></svg>",
+        "<meta http-equiv=\"set-cookie\" content=\"a=b\">",
+        "<form><button formaction=\"javascript:alert(1)\">Go</button></form>",
+    ] {
+        let html = format!("<!doctype html><html lang=\"en\"><head><title>T</title></head><body><main><h1>H</h1>{}</main></body></html>", payload);
+        let findings = security::audit_html("/", html.as_str(), 100, &cfg);
+        assert!(findings.iter().any(|f| f.severity == "error"), "payload must fail audit: {}", payload);
+    }
+
+    // 3. Trojan-Source bidi & NUL byte rejection
+    let bidi = "<!doctype html><html lang=\"en\"><head><title>T</title></head><body><main><h1>Hi\u{202E}</h1></main></body></html>";
+    assert!(security::audit_html("/", bidi, 100, &cfg).iter().any(|f| f.severity == "error"));
+
+    // 4. Windows/POSIX portable path traversal & reserved device names blocked (P1.9)
+    for bad_path in ["/..\\etc/passwd", "/%252e%252e/secret", "/C:/windows/win.ini", "/NUL", "/CON.html", "/a/PRN/b"] {
+        assert!(security::normalize_request_path(bad_path).is_none(), "must reject path: {}", bad_path);
+    }
+
+    // 5. Turnstile CSP mode allows ONLY challenges.cloudflare.com (never unsafe-inline/unsafe-eval) (B3)
+    let mut tcfg = config::SiteConfig::defaults();
+    tcfg.turnstile = true;
+    let csp = security::build_csp_ex(&tcfg, true);
+    assert!(csp.contains("https://challenges.cloudflare.com"), "csp={}", csp);
+    assert!(csp.contains("media-src 'self'"), "csp={}", csp);
+    assert!(csp.contains("script-src https://challenges.cloudflare.com;") && !csp.contains("unsafe-eval"), "csp={}", csp);
+
+    // 6. Cloudflare _headers uses `! Cache-Control` override so immutable caching works cleanly (H10)
+    let cfh = security::build_cloudflare_headers(&tcfg);
+    assert!(cfh.contains("! Cache-Control"), "cfh={}", cfh);
+
+    // 7. Entity decoding preserves uppercase &Eacute; and decodes &euro; (L9)
+    assert_eq!(security::decode_html_entities("&Eacute; &euro;"), "É €");
+}
+
+#[test]
+fn test_v050_pure_clack_gzip_markdown_slots_scoped_css_and_targets() {
+    // 1. Pure-Clack RFC 1952 Gzip compresses real HTML cleanly with valid magic header & deterministic output
+    let sample = "<!doctype html><html><body><h1>Hello Click!</h1><p>Zero-JS web framework in Clack. ".repeat(25);
+    let gz1 = compress::native_gzip_compress(sample.as_bytes());
+    let gz2 = compress::native_gzip_compress(sample.as_bytes());
+    assert_eq!(gz1, gz2, "gzip must be deterministic");
+    assert!(gz1.len() < sample.len() / 2, "gzip ratio too weak: {} vs {}", gz1.len(), sample.len());
+    assert_eq!(&gz1[0..3], &[0x1f, 0x8b, 0x08]);
+
+    // 2. Platform asset naming supports macOS, Linux, AND Windows
+    assert_eq!(update::platform_asset_name_for("windows", "x86_64").unwrap(), "click-windows-x86_64.exe");
+    assert_eq!(update::platform_asset_name_for("linux", "aarch64").unwrap(), "click-linux-arm64");
+    assert_eq!(update::platform_asset_name_for("macos", "x86_64").unwrap(), "click-darwin-x86_64");
+
+    // 3. Scaffold refuses non-empty directory without --force (P0.1), succeeds with --force
+    let dir = portable_tmp("click-v050-features");
+    let _ = std::fs::remove_dir_all(&dir);
+    scaffold::create_project(&dir).unwrap();
+    assert!(scaffold::create_project(&dir).is_err());
+
+    // 4. Add nested component with scoped CSS, named slot, fallback slot, prose `x < y`, and a .md page!
+    std::fs::write(
+        format!("{}/src/components/Box.click", dir),
+        "<div class=\"box\"><div class=\"hd\"><slot name=\"head\">Default Head</slot></div><div class=\"bd\"><slot /></div></div><style scoped>.box{border:1px solid #fff}</style>",
+    ).unwrap();
+    std::fs::write(
+        format!("{}/src/pages/blog.md", dir),
+        "---\nlayout = \"BaseLayout\"\ntitle = \"Blog Post\"\ndescription = \"Markdown page\"\n---\n# Hello Markdown\n\nCheck `x < y` and **bold** and [safe](https://example.com) and [xss](javascript:alert(1)).\n",
+    ).unwrap();
+    std::fs::write(
+        format!("{}/src/pages/nested.click", dir),
+        "---\nlayout = \"BaseLayout\"\ntitle = \"Nested\"\ndescription = \"Nested components\"\n---\n<p>Math: 1 < 2 and {title}</p><Box><span slot=\"head\">Top</span><Box>Inner</Box></Box>",
+    ).unwrap();
+
+    // Test Cloudflare deploy target (no .br/.gz sidecars, no public click-manifest.json)
+    let mut bopts = builder::BuildOptions::defaults();
+    bopts.deploy_target_override = "cloudflare".to_string();
+    let rep_cf = builder::build_site_ex(&dir, &bopts).unwrap();
+    assert_eq!(rep_cf.pages.len(), 5);
+    assert!(!std::path::Path::new(&format!("{}/dist/index.html.gz", dir)).exists());
+    assert!(!std::path::Path::new(&format!("{}/dist/click-manifest.json", dir)).exists());
+
+    // Check rendered Markdown, nested components, scoped CSS, and prose `<`
+    let blog_html = std::fs::read_to_string(format!("{}/dist/blog/index.html", dir)).unwrap();
+    assert!(blog_html.contains("<h1>Hello Markdown</h1>") && !blog_html.contains("javascript:"));
+    let nested_html = std::fs::read_to_string(format!("{}/dist/nested/index.html", dir)).unwrap();
+    assert!(nested_html.contains("Top") && nested_html.contains("Default Head") && nested_html.contains("Inner") && nested_html.contains("data-ck-"));
+
+    // Test AWS deploy target (emits aws-deploy-manifest.json + sidecars)
+    bopts.deploy_target_override = "aws".to_string();
+    let _ = builder::build_site_ex(&dir, &bopts).unwrap();
+    assert!(std::path::Path::new(&format!("{}/dist/aws-deploy-manifest.json", dir)).exists());
+    assert!(std::path::Path::new(&format!("{}/dist/index.html.gz", dir)).exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v050_live_http_rfc9112_smuggling_range_head_304_healthz_and_gzip() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    // Build a real site and verify pure-Clack Gzip decompresses identically
+    let dir = portable_tmp("click-v050-http");
+    let _ = std::fs::remove_dir_all(&dir);
+    scaffold::create_project(&dir).unwrap();
+    // Add a media-like binary asset for Range 206 testing
+    std::fs::write(format!("{}/public/clip.mp4", dir), b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ").unwrap();
+    builder::build_site(&dir, true).unwrap();
+
+    // Find a free ephemeral port
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let dir_bg = dir.clone();
+    std::thread::spawn(move || {
+        let mut opts = server::ServerOptions::defaults();
+        opts.behind_tls = true;
+        let _ = server::serve_opts(dir_bg.as_str(), "127.0.0.1", port, &opts);
+    });
+    // Wait briefly for listener
+    let mut ready = false;
+    for _ in 0..40 {
+        if TcpStream::connect(format!("127.0.0.1:{}", port)).is_ok() {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(ready, "server failed to bind");
+
+    let send_raw = |req: &str| -> String {
+        let mut s = TcpStream::connect(format!("127.0.0.1:{}", port)).unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+        s.write_all(req.as_bytes()).unwrap();
+        let mut buf = Vec::new();
+        let _ = s.read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).to_string()
+    };
+
+    // 1. /healthz returns 200 ok + Date header + HSTS (behind_tls)
+    let hz = send_raw(&format!("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", port));
+    assert!(hz.starts_with("HTTP/1.1 200 OK\r\n"), "hz={}", hz);
+    assert!(hz.contains("Date: ") && hz.contains("\r\n\r\nok\n"), "hz={}", hz);
+
+    // 2. HTTP Request Smuggling (Transfer-Encoding + Content-Length) rejected with 400 BEFORE method dispatch!
+    let smuggle = send_raw(&format!("POST / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\nConnection: close\r\n\r\n0\r\n\r\n", port));
+    assert!(smuggle.starts_with("HTTP/1.1 400 "), "smuggle={}", smuggle);
+
+    // 3. Invalid Host port rejected with 400 (P1.1)
+    let bad_host = send_raw("GET / HTTP/1.1\r\nHost: example.com:notaport\r\nConnection: close\r\n\r\n");
+    assert!(bad_host.starts_with("HTTP/1.1 400 "), "bad_host={}", bad_host);
+
+    // 4. Oversized headers (>8192 bytes) rejected with 431 (P1.7)
+    let big = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Pad: {}\r\n\r\n", port, "a".repeat(9000));
+    let r431 = send_raw(&big);
+    assert!(r431.starts_with("HTTP/1.1 431 "), "r431={}", r431);
+
+    // 5. Absolute-form URI supported (P1.3)
+    let abs = send_raw(&format!("GET http://127.0.0.1:{}/about/ HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", port, port));
+    assert!(abs.starts_with("HTTP/1.1 200 OK\r\n"), "abs={}", abs);
+
+    // 6. Content negotiation respects q-values (gzip;q=1, br;q=0.1 -> gzip wins!) (P1.5)
+    let qneg = send_raw(&format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept-Encoding: gzip;q=1, br;q=0.1\r\nConnection: close\r\n\r\n", port));
+    assert!(qneg.contains("Content-Encoding: gzip\r\n"), "qneg={}", &qneg[..qneg.len().min(600)]);
+
+    // 7. HEAD matches selected encoding Content-Length and sends zero body; conditional 304 omits Content-Length: 0 (P1.4)
+    let head = send_raw(&format!("HEAD / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n", port));
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n") && head.contains("Content-Encoding: gzip\r\n"), "head={}", head);
+    let etag_line = head.lines().find(|l| l.starts_with("ETag: ")).unwrap();
+    let etag = etag_line.trim_start_matches("ETag: ").trim();
+    let r304 = send_raw(&format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nIf-None-Match: {}\r\nConnection: close\r\n\r\n", port, etag));
+    assert!(r304.starts_with("HTTP/1.1 304 Not Modified\r\n"), "r304={}", r304);
+    assert!(!r304.contains("Content-Length: 0"), "304 must not emit Content-Length: 0: {}", r304);
+
+    // 8. HTTP Range 206 Partial Content for iOS Safari media (M1)
+    let rng = send_raw(&format!("GET /clip.mp4 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nRange: bytes=0-9\r\nConnection: close\r\n\r\n", port));
+    assert!(rng.starts_with("HTTP/1.1 206 Partial Content\r\n"), "rng={}", rng);
+    assert!(rng.contains("Content-Range: bytes 0-9/36\r\n") && rng.ends_with("\r\n\r\n0123456789"), "rng={}", rng);
+
+    // 9. Out-of-bounds Range returns 416
+    let rng416 = send_raw(&format!("GET /clip.mp4 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nRange: bytes=500-600\r\nConnection: close\r\n\r\n", port));
+    assert!(rng416.starts_with("HTTP/1.1 416 "), "rng416={}", rng416);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v050_round2_tri_model_review_regressions() {
+    let dir = portable_tmp("click-v050-r2");
+    let _ = std::fs::remove_dir_all(&dir);
+    scaffold::create_project(&dir).unwrap();
+
+    // 1. JSON data containing U+0002 / U+0001 must NEVER bypass HTML escaping via unseal()!
+    std::fs::write(
+        format!("{}/evil.json", dir),
+        r#"{"e": "\u0002meta http-equiv=refresh content=0;url=https://evil.test/>", "k": "\u0001title}"}"#,
+    ).unwrap();
+    std::fs::write(
+        format!("{}/src/pages/json-xss.click", dir),
+        "---\nlayout = \"BaseLayout\"\ntitle = \"JSON Test\"\ndescription = \"JSON U+0002 test\"\ndata = \"evil.json\"\n---\n<p>{e} | {k}</p>",
+    ).unwrap();
+
+    // 2. Markdown code containing {title} and {#each ...} must stay literal, never evaluated as template syntax!
+    std::fs::write(
+        format!("{}/src/pages/md-code.md", dir),
+        "---\nlayout = \"BaseLayout\"\ntitle = \"SECRET_TITLE\"\ndescription = \"MD literal\"\n---\nUse `{title}` and `{#each items as x}` safely.\n",
+    ).unwrap();
+
+    // 3. Scoped CSS must descend into @media and not corrupt :is(a, b) selectors!
+    std::fs::write(
+        format!("{}/src/components/Resp.click", dir),
+        "<div class=\"r\"><a href=\"/\">Go</a></div><style scoped>@media (min-width:600px){.r :is(a, span){color:red}}</style>",
+    ).unwrap();
+    std::fs::write(
+        format!("{}/src/pages/resp.click", dir),
+        "---\nlayout = \"BaseLayout\"\ntitle = \"Resp\"\ndescription = \"Scoped media\"\n---\n<Resp />",
+    ).unwrap();
+
+    // 4. Unrelated pre-existing dist/ containing _headers must NOT be overwritten on cloudflare target!
+    std::fs::create_dir_all(format!("{}/dist", dir)).unwrap();
+    std::fs::write(format!("{}/dist/_headers", dir), "/*\n  X-Foreign: 1\n").unwrap();
+    let mut bopts = builder::BuildOptions::defaults();
+    bopts.deploy_target_override = "cloudflare".to_string();
+    assert!(builder::build_site_ex(&dir, &bopts).is_err(), "must refuse unrelated dist/ containing only _headers");
+    let _ = std::fs::remove_dir_all(format!("{}/dist", dir));
+
+    // Now build cleanly and verify all 3 security/template regressions
+    let rep = builder::build_site_ex(&dir, &bopts).unwrap();
+    assert!(rep.pages.len() >= 6);
+    // Subsequent cloudflare rebuild MUST succeed because owned-out.txt was written after publish!
+    assert!(builder::build_site_ex(&dir, &bopts).is_ok());
+
+    let jhtml = std::fs::read_to_string(format!("{}/dist/json-xss/index.html", dir)).unwrap();
+    assert!(!jhtml.contains("<meta http-equiv=refresh"), "U+0002 bypass detected: {}", jhtml);
+
+    let mhtml = std::fs::read_to_string(format!("{}/dist/md-code/index.html", dir)).unwrap();
+    assert!(mhtml.contains("<code>{title}</code>"), "MD literal broken: {}", mhtml);
+    assert!(!mhtml.contains("<code>SECRET_TITLE</code>"), "MD interpolated template expr: {}", mhtml);
+
+    let rhtml = std::fs::read_to_string(format!("{}/dist/resp/index.html", dir)).unwrap();
+    assert!(rhtml.contains("@media") && rhtml.contains("[data-ck-") && rhtml.contains(":is(a,span)"), "scoped media broken: {}", rhtml);
+
+    // 5. AWS manifest respects security.hsts = false!
+    let toml = std::fs::read_to_string(format!("{}/click.toml", dir)).unwrap().replace("hsts = true", "hsts = false");
+    std::fs::write(format!("{}/click.toml", dir), toml).unwrap();
+    bopts.deploy_target_override = "aws".to_string();
+    builder::build_site_ex(&dir, &bopts).unwrap();
+    let aws_json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{}/dist/aws-deploy-manifest.json", dir)).unwrap()).unwrap();
+    assert!(aws_json["security_headers"]["Strict-Transport-Security"].is_null(), "AWS manifest leaked HSTS when hsts=false");
+
+    // 6. .xhtml DTD ATTLIST must be rejected by XML audit
+    let cfg = config::SiteConfig::defaults();
+    let xhtml_findings = security::audit_markup_asset("/bad.xhtml", "<!DOCTYPE html [<!ATTLIST a onload CDATA #IMPLIED>]><html xmlns=\"http://www.w3.org/1999/xhtml\"/>", &cfg);
+    assert!(xhtml_findings.iter().any(|f| f.severity == "error"), "xhtml DTD must fail audit");
+
+    // 7. Pure-Clack Gzip round-trip decompression check via external gzip -dc on Unix
+    #[cfg(unix)]
+    {
+        let payload = "<!doctype html><html><body>Roundtrip check: café 日本語 12345 ".repeat(40);
+        let gz = compress::native_gzip_compress(payload.as_bytes());
+        let gz_file = format!("{}/rt.gz", dir);
+        std::fs::write(&gz_file, &gz).unwrap();
+        if let Ok(out) = std::process::Command::new("gzip").args(["-dc", "--", gz_file.as_str()]).output() {
+            assert!(out.status.success(), "gzip -dc rejected pure-Clack gzip stream");
+            assert_eq!(out.stdout, payload.as_bytes(), "decompressed bytes mismatch");
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v050_round3_scoped_comments_base_path_and_ownership() {
+    let dir = portable_tmp("click-v050-r3");
+    let _ = std::fs::remove_dir_all(&dir);
+    scaffold::create_project(&dir).unwrap();
+
+    // 1. Component scoped CSS with comment BEFORE @media and apostrophe INSIDE comment
+    std::fs::write(
+        format!("{}/src/components/Comm.click", dir),
+        "<div class=\"k\"><span class=\"m\">hi</span><span class=\"after\">ok</span></div><style scoped>/* phones */ @media (min-width:600px){.m{color:green}} .k{/* it's */color:red;content:\"\\é\"} .after{color:blue}</style>",
+    ).unwrap();
+    // 2. Layout & page with `<style scoped>` must NOT drop styles!
+    let lay = std::fs::read_to_string(format!("{}/src/layouts/BaseLayout.click", dir)).unwrap();
+    std::fs::write(
+        format!("{}/src/layouts/BaseLayout.click", dir),
+        format!("{}\n<style scoped>.lay-marker{{opacity:.99}}</style>", lay),
+    ).unwrap();
+    std::fs::write(
+        format!("{}/src/pages/comm.click", dir),
+        "---\nlayout = \"BaseLayout\"\ntitle = \"Comm\"\ndescription = \"Comments & scoped\"\n---\n<div class=\"lay-marker pg-marker\"><Comm /></div><style scoped>.pg-marker{padding:2px}</style>",
+    ).unwrap();
+    // 3. Configure base_path = "/docs" + inline_css = false
+    let toml = std::fs::read_to_string(format!("{}/click.toml", dir)).unwrap()
+        .replace("inline_css = true", "inline_css = false")
+        .replace("lang = \"en\"", "lang = \"en\"\nbase_path = \"/docs\"");
+    std::fs::write(format!("{}/click.toml", dir), toml).unwrap();
+
+    let mut bopts = builder::BuildOptions::defaults();
+    bopts.deploy_target_override = "cloudflare".to_string();
+    builder::build_site_ex(&dir, &bopts).unwrap();
+
+    // Verify scoped CSS comments didn't corrupt @media or .after, and layout/page scoped styles survived!
+    let chtml = std::fs::read_to_string(format!("{}/dist/comm/index.html", dir)).unwrap();
+    let link_start = chtml.find("href=\"/docs/_click/style.").expect("base_path CSS link missing");
+    let css_rel = &chtml[link_start + 12..]; // skip `href="/docs/`
+    let css_file = &css_rel[..css_rel.find('"').unwrap()];
+    let css_body = std::fs::read_to_string(format!("{}/dist/{}", dir, css_file)).unwrap();
+    assert!(!css_body.contains("] @media"), "comment broke @media scoping: {}", css_body);
+    assert!(css_body.contains("@media") && css_body.contains(".lay-marker") && css_body.contains(".pg-marker"), "scoped styles missing: {}", css_body);
+    assert!(css_body.contains(".after{color:blue}") && css_body.matches('[').count() >= 3, "apostrophe comment broke later scoping: {}", css_body);
+
+    // 4. RouteTable serves base_path prefixed page AND stylesheet!
+    let rt = server::load_route_table(&dir).unwrap();
+    assert!(rt.routes.contains_key("/docs/"), "missing /docs/ route");
+    assert!(rt.routes.contains_key(&format!("/docs/{}", css_file)), "missing /docs/ stylesheet route");
+
+    // 5. Recreated unrelated directory at dist/ (without .click-owned) is REFUSED even after a previous successful build!
+    let _ = std::fs::remove_dir_all(format!("{}/dist", dir));
+    std::fs::create_dir_all(format!("{}/dist", dir)).unwrap();
+    std::fs::write(format!("{}/dist/foreign.txt", dir), "keep me").unwrap();
+    assert!(builder::build_site_ex(&dir, &bopts).is_err(), "must refuse recreated foreign dist/");
+    assert!(std::path::Path::new(&format!("{}/dist/foreign.txt", dir)).exists());
+
+    // 6. prune_cache preserves non-codec and .tmp files while capping .gz codec blobs
+    let pcache = format!("{}/pcache", dir);
+    std::fs::create_dir_all(&pcache).unwrap();
+    std::fs::write(format!("{}/keep.json", pcache), "{}").unwrap();
+    std::fs::write(format!("{}/active.tmp", pcache), "in-flight").unwrap();
+    for idx in 0..5 {
+        std::fs::write(format!("{}/b{}.gz", pcache, idx), b"\x1f\x8b\x08dummy").unwrap();
+    }
+    compress::prune_cache(&pcache, 2);
+    assert!(std::path::Path::new(&format!("{}/keep.json", pcache)).exists());
+    assert!(std::path::Path::new(&format!("{}/active.tmp", pcache)).exists());
+    let gz_left = std::fs::read_dir(&pcache).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().ends_with(".gz")).count();
+    assert_eq!(gz_left, 2, "expected 2 gz blobs left, got {}", gz_left);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

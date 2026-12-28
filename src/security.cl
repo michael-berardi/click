@@ -2,7 +2,14 @@
 // HTML/SVG tag-tokenizer static auditor (entity-decoded URLs, every on* handler, srcdoc, strict JSON-LD),
 // URL/path guards, fail-closed CSRF verification, and strict HTTP headers.
 
-use crate::config::SiteConfig;
+use crate::config::{self, SiteConfig};
+
+const TURNSTILE_ORIGIN: &str = "https://challenges.cloudflare.com";
+
+/// Weak across content codings; identical to the validator in the build manifest.
+pub fn weak_etag(data: &[u8]) -> String {
+    format!("W/\"{}\"", &std::crypto::sha256::hex(data)[..32])
+}
 
 /// Escape text for safe interpolation in HTML body and quoted attribute contexts.
 pub fn escape_html(input: &str) -> String {
@@ -112,7 +119,23 @@ fn decode_single_entity(ent: &str) -> Option<char> {
         let code = dec_s.parse::<u32>().ok()?;
         return char::from_u32(code);
     }
-    match ent.to_ascii_lowercase().as_str() {
+    let decoded = match ent.to_ascii_lowercase().as_str() {
+        "euro" => Some('€'),
+        "atilde" => Some('ã'),
+        "aring" => Some('å'),
+        "aelig" => Some('æ'),
+        "euml" => Some('ë'),
+        "igrave" => Some('ì'),
+        "icirc" => Some('î'),
+        "iuml" => Some('ï'),
+        "ograve" => Some('ò'),
+        "ocirc" => Some('ô'),
+        "otilde" => Some('õ'),
+        "oslash" => Some('ø'),
+        "ugrave" => Some('ù'),
+        "ucirc" => Some('û'),
+        "yacute" => Some('ý'),
+        "yuml" => Some('ÿ'),
         "amp" => Some('&'),
         "lt" => Some('<'),
         "gt" => Some('>'),
@@ -154,11 +177,20 @@ fn decode_single_entity(ent: &str) -> Option<char> {
         "laquo" => Some('«'),
         "raquo" => Some('»'),
         _ => None,
+    }?;
+    if ent.as_bytes()[0].is_ascii_uppercase() && decoded.is_alphabetic() {
+        return decoded.to_uppercase().next();
     }
+    Some(decoded)
 }
 
 /// Validate that a URL for href/src/action/xlink:href cannot execute scripts.
 pub fn is_safe_url(raw: &str) -> bool {
+    safe_url_for(raw, false)
+}
+
+// SVG data URLs are inert in an HTML image context, not in navigable contexts.
+fn safe_url_for(raw: &str, img_src: bool) -> bool {
     let decoded = decode_html_entities(raw);
     let mut cleaned = String::new();
     for ch in decoded.chars() {
@@ -184,7 +216,8 @@ pub fn is_safe_url(raw: &str) -> bool {
         return false;
     }
     if cleaned.starts_with("data:") {
-        return cleaned.starts_with("data:image/png;")
+        return (img_src && (cleaned.starts_with("data:image/svg+xml;") || cleaned.starts_with("data:image/svg+xml,")))
+            || cleaned.starts_with("data:image/png;")
             || cleaned.starts_with("data:image/webp;")
             || cleaned.starts_with("data:image/avif;")
             || cleaned.starts_with("data:image/jpeg;")
@@ -193,7 +226,7 @@ pub fn is_safe_url(raw: &str) -> bool {
     if let Some(colon_pos) = cleaned.find(':') {
         let before = &cleaned[..colon_pos];
         if !before.contains('/') && !before.contains('?') && !before.contains('#') {
-            return before == "https" || before == "http" || before == "mailto" || before == "tel";
+            return before == "https" || before == "http" || before == "mailto" || before == "tel" || before == "sms";
         }
     }
     true
@@ -215,32 +248,19 @@ pub fn normalize_request_path(raw: &str) -> Option<String> {
         return None;
     }
     let decoded = percent_decode_strict(path_only)?;
-    if decoded.contains('\0') || decoded.contains('\\') {
+    // Never leave a second layer of percent escapes for another path decoder.
+    if decoded.as_bytes().windows(3).any(|w| w[0] == b'%' && w[1].is_ascii_hexdigit() && w[2].is_ascii_hexdigit()) {
         return None;
     }
-    let mut clean_parts: Vec<String> = Vec::new();
+    let mut out = String::with_capacity(decoded.len());
     for seg in decoded.split('/') {
-        if seg.is_empty() {
-            continue;
-        }
-        if seg == "." || seg == ".." {
-            return None;
-        }
-        clean_parts.push(seg.to_string());
+        if seg.is_empty() { continue; }
+        if !config::is_safe_path_segment(seg) { return None; }
+        out.push('/');
+        out.push_str(seg);
     }
-    if clean_parts.is_empty() {
-        Some("/".to_string())
-    } else {
-        let mut out = String::new();
-        for p in &clean_parts {
-            out.push('/');
-            out.push_str(p.as_str());
-        }
-        if decoded.ends_with('/') {
-            out.push('/');
-        }
-        Some(out)
-    }
+    if out.is_empty() || decoded.ends_with('/') { out.push('/'); }
+    Some(out)
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -284,66 +304,84 @@ pub fn build_csp(cfg: &SiteConfig) -> String {
     build_csp_ex(cfg, true)
 }
 
+// Only concrete HTTP(S) origins can grant script execution or be inferred from
+// form URLs. In particular never interpolate wildcards, paths or CSP keywords.
+fn csp_origin(url: &str) -> Option<String> {
+    let origin = config::extract_origin(&url.trim().to_ascii_lowercase())?;
+    let (_, auth) = origin.split_once("://")?;
+    if !auth.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':' | b'[' | b']')) {
+        return None;
+    }
+    let mut host = auth;
+    if !auth.ends_with(']') {
+        if let Some((h, port)) = auth.rsplit_once(':') {
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().is_err() {
+                return None;
+            }
+            host = h;
+        }
+    }
+    if host.is_empty() { return None; }
+    if host.starts_with('[') {
+        if !host.ends_with(']') || host[1..host.len() - 1].parse::<std::net::Ipv6Addr>().is_err() { return None; }
+    } else if host.contains(':') || host.contains('[') || host.contains(']') { return None; }
+    Some(origin)
+}
+
+fn script_sources(cfg: &SiteConfig) -> Vec<String> {
+    if cfg.turnstile { return vec![TURNSTILE_ORIGIN.to_string()]; }
+    let mut sources = Vec::new();
+    if cfg.allow_unsafe_scripts { sources.push("'self'".to_string()); }
+    for token in cfg.csp_extra_script.split_whitespace() {
+        if let Some(origin) = csp_origin(token) {
+            if token.trim_end_matches('/').eq_ignore_ascii_case(&origin) && !sources.contains(&origin) {
+                sources.push(origin);
+            }
+        }
+    }
+    sources
+}
+
+fn directive(base: &str, extra: &str) -> String {
+    if extra.trim().is_empty() { base.to_string() } else { format!("{} {}", base, extra.trim()) }
+}
+
 pub fn build_csp_ex(cfg: &SiteConfig, https_mode: bool) -> String {
     let mut parts: Vec<String> = Vec::new();
     parts.push("default-src 'none'".to_string());
-    if cfg.allow_unsafe_scripts {
-        parts.push("script-src 'self'".to_string());
-    }
-    let style_src = if cfg.csp_extra_style.is_empty() {
-        "style-src 'self' 'unsafe-inline'".to_string()
+    let scripts = script_sources(cfg);
+    if !scripts.is_empty() { parts.push(format!("script-src {}", scripts.join(" "))); }
+    parts.push(directive("style-src 'self' 'unsafe-inline'", &cfg.csp_extra_style));
+    parts.push(directive("img-src 'self' data:", &cfg.csp_extra_img));
+    parts.push(directive("font-src 'self'", &cfg.csp_extra_font));
+    parts.push(directive("media-src 'self'", &cfg.csp_extra_media));
+    if cfg.turnstile {
+        parts.push(format!("frame-src {}", TURNSTILE_ORIGIN));
+        parts.push(format!("connect-src {}", TURNSTILE_ORIGIN));
     } else {
-        format!("style-src 'self' 'unsafe-inline' {}", cfg.csp_extra_style)
-    };
-    parts.push(style_src);
-    let img_src = if cfg.csp_extra_img.is_empty() {
-        "img-src 'self' data:".to_string()
-    } else {
-        format!("img-src 'self' data: {}", cfg.csp_extra_img)
-    };
-    parts.push(img_src);
-    let font_src = if cfg.csp_extra_font.is_empty() {
-        "font-src 'self'".to_string()
-    } else {
-        format!("font-src 'self' {}", cfg.csp_extra_font)
-    };
-    parts.push(font_src);
-    let connect_src = if cfg.csp_extra_connect.is_empty() {
-        "connect-src 'self'".to_string()
-    } else {
-        format!("connect-src 'self' {}", cfg.csp_extra_connect)
-    };
-    parts.push(connect_src);
-    if !cfg.csp_extra_media.is_empty() {
-        parts.push(format!("media-src {}", cfg.csp_extra_media));
+        if !cfg.csp_extra_frame.trim().is_empty() {
+            parts.push(directive("frame-src", &cfg.csp_extra_frame));
+        }
+        parts.push(directive("connect-src 'self'", &cfg.csp_extra_connect));
     }
     let mut fa_tokens: Vec<String> = vec!["'self'".to_string()];
-    if !cfg.csp_extra_form_action.is_empty() {
-        for tok in cfg.csp_extra_form_action.split_whitespace() {
-            if !tok.is_empty() && !fa_tokens.iter().any(|x| x == tok) {
-                fa_tokens.push(tok.to_string());
-            }
-        }
+    for tok in cfg.csp_extra_form_action.split_whitespace() {
+        if !fa_tokens.iter().any(|x| x == tok) { fa_tokens.push(tok.to_string()); }
     }
+    let mut origins = Vec::new();
     for act in cfg.forms.values() {
-        let a = act.trim();
-        if let Some(scheme_end) = a.find("://") {
-            let rest = &a[scheme_end + 3..];
-            let host_end = rest.find('/').unwrap_or(rest.len());
-            let orig = &a[..scheme_end + 3 + host_end];
-            if (orig.starts_with("https://") || orig.starts_with("http://")) && !fa_tokens.iter().any(|x| x == orig) {
-                fa_tokens.push(orig.to_string());
-            }
+        if let Some(origin) = csp_origin(act) {
+            if !fa_tokens.contains(&origin) && !origins.contains(&origin) { origins.push(origin); }
         }
     }
+    origins.sort();
+    fa_tokens.extend(origins);
     parts.push(format!("form-action {}", fa_tokens.join(" ")));
     parts.push("base-uri 'none'".to_string());
     parts.push("frame-ancestors 'none'".to_string());
     parts.push("object-src 'none'".to_string());
     parts.push("manifest-src 'self'".to_string());
-    if https_mode {
-        parts.push("upgrade-insecure-requests".to_string());
-    }
+    if https_mode { parts.push("upgrade-insecure-requests".to_string()); }
     parts.join("; ")
 }
 
@@ -376,7 +414,7 @@ pub fn build_security_headers_http(cfg: &SiteConfig, _is_html: bool, https_mode:
     h
 }
 
-/// Generate Cloudflare Pages / Workers `_headers` (immutable caching strictly for content-hashed `/_click/*`).
+/// Generate Cloudflare Pages / Workers `_headers` (immutable caching for hashed Click and Astro assets).
 pub fn build_cloudflare_headers(cfg: &SiteConfig) -> String {
     let mut out = String::new();
     out.push_str("# Generated by Click framework (Zero-JS strict security policy)\n");
@@ -393,9 +431,9 @@ pub fn build_cloudflare_headers(cfg: &SiteConfig) -> String {
     out.push_str("  Cross-Origin-Resource-Policy: same-origin\n");
     out.push_str("  X-DNS-Prefetch-Control: off\n");
     out.push_str("  Cache-Control: public, max-age=0, must-revalidate\n\n");
-    out.push_str("/_click/*\n");
+    out.push_str("/_click/*\n  ! Cache-Control\n");
     out.push_str("  Cache-Control: public, max-age=31536000, immutable\n\n");
-    out.push_str("/_astro/fonts/*\n");
+    out.push_str("/_astro/*\n  ! Cache-Control\n");
     out.push_str("  Cache-Control: public, max-age=31536000, immutable\n");
     out
 }
@@ -492,11 +530,11 @@ fn parse_tag_attrs(doc: &str, bytes: &[u8], start: usize) -> (usize, Vec<(String
     (i, attrs)
 }
 
-/// Tokenize HTML5 or XML(SVG) opening tags into (lowercase local tag name, Vec<(lowercase attr name, raw attr value)>).
-fn tokenize_open_tags(doc: &str, is_xml: bool) -> Vec<(String, Vec<(String, String)>)> {
+/// Tokenize HTML5 or XML(SVG) opening tags into (lowercase local tag name, Vec<(lowercase attr name, raw attr value)>, foreign).
+fn tokenize_open_tags(doc: &str, is_xml: bool) -> Vec<(String, Vec<(String, String)>, bool)> {
     let bytes = doc.as_bytes();
     let n = bytes.len();
-    let mut tags: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    let mut tags: Vec<(String, Vec<(String, String)>, bool)> = Vec::new();
     let mut i: usize = 0;
     let mut foreign_depth: usize = 0;
 
@@ -630,7 +668,7 @@ fn tokenize_open_tags(doc: &str, is_xml: bool) -> Vec<(String, Vec<(String, Stri
         } else {
             None
         };
-        tags.push((tag_name, attrs));
+        tags.push((tag_name, attrs, is_xml || foreign_depth > 0));
         if let Some(close_tok) = raw_close {
             let close_b = close_tok.as_bytes();
             while i + close_b.len() <= n {
@@ -658,112 +696,135 @@ fn tokenize_open_tags(doc: &str, is_xml: bool) -> Vec<(String, Vec<(String, Stri
     tags
 }
 
-/// Fail-closed raw byte scan: catches ANY `<script` or `<prefix:script` anywhere in HTML/SVG
-/// regardless of HTML5/XML parser differentials (comments, CDATA, foreignObject, noscript, RCDATA, etc.).
-/// In HTML, only an exact attribute-clean `<script type="application/ld+json">` (no src/href/on*, no `<` in body) is permitted.
-fn fail_closed_script_scan(route: &str, markup: &str, is_xml: bool) -> Vec<AuditFinding> {
-    let mut findings: Vec<AuditFinding> = Vec::new();
-    if is_xml {
-        let lower = markup.to_ascii_lowercase();
-        if lower.contains("<!doctype") || lower.contains("<!entity") || lower.contains("<!attlist") {
-            findings.push(AuditFinding {
-                severity: "error".to_string(),
-                rule: "zero-js".to_string(),
-                message: format!("{}: XML DTD declarations (DOCTYPE/ENTITY/ATTLIST) forbidden in SVG/XML assets", route),
-            });
-        }
+/// Scan independently of HTML comment and raw-text states. Scripts in XML are
+/// always forbidden. JSON-LD must be valid JSON with all literal '<' escaped.
+fn audit_scripts(route: &str, markup: &str, is_xml: bool, cfg: &SiteConfig) -> Vec<AuditFinding> {
+    let mut findings = Vec::new();
+    let lower = markup.to_ascii_lowercase();
+    if is_xml && (lower.contains("<!doctype") || lower.contains("<!entity") || lower.contains("<!attlist")) {
+        findings.push(AuditFinding {
+            severity: "error".to_string(), rule: "zero-js".to_string(),
+            message: format!("{}: XML DTD declarations forbidden in SVG/XML assets", route),
+        });
     }
+    let sources = script_sources(cfg);
     let bytes = markup.as_bytes();
-    let n = bytes.len();
-    let mut i: usize = 0;
-
-    while i < n {
-        if bytes[i] != b'<' {
-            i += 1;
-            continue;
-        }
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'<' { i += 1; continue; }
         let mut j = i + 1;
-        // Skip optional XML namespace prefix (any valid XML name chars up to ':')
-        let mut name_start = j;
-        while j < n && !is_ascii_ws(bytes[j]) && bytes[j] != b'>' && bytes[j] != b'/' && bytes[j] != b'<' {
-            if bytes[j] == b':' {
-                name_start = j + 1;
-            }
+        let mut local = j;
+        while j < bytes.len() && !is_ascii_ws(bytes[j]) && !matches!(bytes[j], b'>' | b'/' | b'<') {
+            if bytes[j] == b':' { local = j + 1; }
             j += 1;
         }
-        let local = markup[name_start..j].to_ascii_lowercase();
-        if local == "script" {
-            // In XML/SVG, NEVER allow any script tag at all.
-            let mut allowed_json_ld = false;
-            if !is_xml && name_start == i + 1 {
-                let (tag_end, attrs) = parse_tag_attrs(markup, bytes, j);
-                let mut has_json_ld = false;
-                let mut clean_attrs = true;
-                for (k, v) in &attrs {
-                    if k == "type" && v.trim().eq_ignore_ascii_case("application/ld+json") {
-                        has_json_ld = true;
-                    } else if k == "id" {
-                        // benign id attribute
-                    } else {
-                        clean_attrs = false;
-                    }
-                }
-                let open_tag_safe = !markup[i + 1..tag_end].contains('<');
-                if has_json_ld && clean_attrs && open_tag_safe {
-                    // Verify closing </script> exists and body contains no raw '<'
-                    let rest_lower = markup[tag_end..].to_ascii_lowercase();
-                    if let Some(close_rel) = rest_lower.find("</script>") {
-                        let body = &markup[tag_end..tag_end + close_rel];
-                        if !body.contains('<') {
-                            allowed_json_ld = true;
-                            i = tag_end + close_rel + 9;
-                            continue;
+        if &lower[local..j] != "script" { i = j; continue; }
+        let (end, attrs) = parse_tag_attrs(markup, bytes, j);
+        let json = attrs.iter().any(|(k, v)| k == "type" && v.trim().eq_ignore_ascii_case("application/ld+json"));
+        let mut allowed = false;
+        if !is_xml && local == i + 1 && !markup[i + 1..end].contains('<') {
+            if !json && cfg.allow_unsafe_scripts && !cfg.turnstile { i = end; continue; }
+            if let Some(pos) = lower[end..].find('<') {
+                let close = end + pos;
+                if lower[close..].starts_with("</script>") {
+                    let body = &markup[end..close];
+                    if json {
+                        let clean = attrs.iter().all(|(k, v)| k == "id" || (k == "type" && v.trim().eq_ignore_ascii_case("application/ld+json")));
+                        allowed = clean && serde_json::from_str::<serde_json::Value>(body).is_ok();
+                    } else if body.trim().is_empty() && !sources.is_empty() {
+                        let mut count = 0;
+                        for (k, v) in &attrs {
+                            if k == "src" {
+                                count += 1;
+                                if let Some(origin) = csp_origin(&decode_html_entities(v)) {
+                                    allowed = sources.contains(&origin);
+                                }
+                            }
                         }
+                        allowed = allowed && count == 1;
                     }
+                    if allowed { i = close + 9; continue; }
                 }
-            }
-            if !allowed_json_ld {
-                findings.push(AuditFinding {
-                    severity: "error".to_string(),
-                    rule: "zero-js".to_string(),
-                    message: format!("{}: executable <script> sequence forbidden in Zero-JS mode", route),
-                });
             }
         }
-        i += 1;
+        findings.push(AuditFinding {
+            severity: "error".to_string(), rule: "zero-js".to_string(),
+            message: if json { format!("{}: invalid or unsafe JSON-LD script", route) }
+                else { format!("{}: executable <script> sequence forbidden in Zero-JS mode", route) },
+        });
+        break;
     }
     findings
 }
 
-/// Audit a public SVG (XML mode) or HTML asset strictly for scripts, event handlers, srcdoc, and unsafe URLs.
-pub fn audit_markup_asset(route: &str, markup: &str, cfg: &SiteConfig) -> Vec<AuditFinding> {
-    let is_xml = route.to_ascii_lowercase().ends_with(".svg") || route.to_ascii_lowercase().ends_with(".xml");
-    let mut findings: Vec<AuditFinding> = Vec::new();
-    if !cfg.allow_unsafe_scripts {
-        findings.append(&mut fail_closed_script_scan(route, markup, is_xml));
-    }
-    let tags = tokenize_open_tags(markup, is_xml);
-    for (tag, attrs) in &tags {
-        if tag == "script" && !cfg.allow_unsafe_scripts {
-            let mut is_json_ld = false;
-            let mut has_src = false;
-            for (k, v) in attrs {
-                if !is_xml && k == "type" && v.trim().eq_ignore_ascii_case("application/ld+json") {
-                    is_json_ld = true;
-                }
-                if k == "src" || k == "href" || k == "xlink:href" {
-                    has_src = true;
-                }
-            }
-            if (!is_json_ld || has_src) && !findings.iter().any(|f| f.rule == "zero-js") {
-                findings.push(AuditFinding {
-                    severity: "error".to_string(),
-                    rule: "zero-js".to_string(),
-                    message: format!("{}: executable <script> tag forbidden in Zero-JS mode", route),
-                });
+fn csp_permits_src(raw: &str, frame: bool, cfg: &SiteConfig) -> bool {
+    let decoded = decode_html_entities(raw);
+    let url = decoded.trim().to_ascii_lowercase().replace('\\', "/");
+    let site = csp_origin(&cfg.site_url);
+    let absolute = if url.starts_with("//") {
+        let scheme = if cfg.site_url.starts_with("http:") { "http:" } else { "https:" };
+        format!("{}{}", scheme, url)
+    } else { url };
+    let origin = csp_origin(&absolute);
+    let same_site = if origin.is_some() { origin == site } else {
+        !absolute.split('/').next().unwrap_or("").contains(':') && !absolute.starts_with("//")
+    };
+    if frame && cfg.turnstile { return origin.as_deref() == Some(TURNSTILE_ORIGIN); }
+    if !frame && same_site { return true; }
+    let list = if frame { &cfg.csp_extra_frame } else { &cfg.csp_extra_media };
+    for token in list.split_whitespace() {
+        if token == "*" || (same_site && token == "'self'") { return true; }
+        if token.ends_with(':') && absolute.starts_with(token) { return true; }
+        if let Some(ref value) = origin {
+            if value.eq_ignore_ascii_case(token.trim_end_matches('/')) { return true; }
+            if let Some((scheme, suffix)) = token.split_once("://*.") {
+                if value.starts_with(&format!("{}://", scheme)) && value.ends_with(&format!(".{}", suffix)) { return true; }
             }
         }
+    }
+    false
+}
+
+/// Audit a public SVG (XML mode) or HTML asset.
+pub fn audit_markup_asset(route: &str, markup: &str, cfg: &SiteConfig) -> Vec<AuditFinding> {
+    let lower = route.to_ascii_lowercase();
+    let is_xml = lower.ends_with(".svg") || lower.ends_with(".xml") || lower.ends_with(".xhtml");
+    let tags = tokenize_open_tags(markup, is_xml);
+    audit_tags(route, markup, cfg, is_xml, &tags)
+}
+
+fn audit_tags(route: &str, markup: &str, cfg: &SiteConfig, is_xml: bool,
+              tags: &[(String, Vec<(String, String)>, bool)]) -> Vec<AuditFinding> {
+    let mut findings = audit_scripts(route, markup, is_xml, cfg);
+    if markup.chars().any(|c| c == '\0' || ('\u{202a}' <= c && c <= '\u{202e}') || ('\u{2066}' <= c && c <= '\u{2069}')) {
+        findings.push(AuditFinding {
+            severity: "error".to_string(), rule: "markup-controls".to_string(),
+            message: format!("{}: NUL or bidirectional control character in markup", route),
+        });
+    }
+    for (tag, attrs, foreign) in tags {
+        if matches!(tag.as_str(), "base" | "object" | "embed" | "applet" | "foreignobject" | "animate" | "set" |
+            "handler" | "animatemotion" | "animatetransform" | "animatecolor" | "mpath") || (*foreign && tag == "script") {
+            findings.push(AuditFinding {
+                severity: "error".to_string(), rule: "zero-js".to_string(),
+                message: format!("{}: forbidden element <{}>", route, tag),
+            });
+        }
         for (k, v) in attrs {
+            let frame = tag == "iframe";
+            if k == "src" && (frame || matches!(tag.as_str(), "video" | "audio" | "source" | "track")) && !csp_permits_src(v, frame, cfg) {
+                let directive = if frame { "frame-src" } else { "media-src" };
+                findings.push(AuditFinding {
+                    severity: "warn".to_string(), rule: format!("csp-{}", directive),
+                    message: format!("{}: <{}> origin blocked by CSP {}", route, tag, directive),
+                });
+            }
+            if tag == "meta" && k == "http-equiv" && decode_html_entities(v).trim().eq_ignore_ascii_case("set-cookie") {
+                findings.push(AuditFinding {
+                    severity: "error".to_string(), rule: "no-meta-cookie".to_string(),
+                    message: format!("{}: forbidden meta http-equiv=set-cookie", route),
+                });
+            }
             if k.starts_with("on") && k.len() > 2 {
                 findings.push(AuditFinding {
                     severity: "error".to_string(),
@@ -779,36 +840,12 @@ pub fn audit_markup_asset(route: &str, markup: &str, cfg: &SiteConfig) -> Vec<Au
                 });
             }
             if k == "href" || k == "src" || k == "action" || k == "formaction" || k == "xlink:href" || k == "poster" || k == "data" {
-                if !is_safe_url(v.as_str()) {
+                if !safe_url_for(v, tag == "img" && k == "src" && !*foreign) {
                     findings.push(AuditFinding {
                         severity: "error".to_string(),
                         rule: "safe-urls".to_string(),
                         message: format!("{}: unsafe URL in {} on <{}>", route, k, tag),
                     });
-                }
-            }
-            if matches!(tag.as_str(), "animate" | "set" | "animatemotion" | "animatetransform" | "mpath") {
-                if k == "attributename" {
-                    let target = decode_html_entities(v.as_str()).trim().to_ascii_lowercase();
-                    if target == "href" || target == "xlink:href" || target == "src" || target == "action" || target == "formaction" || target.starts_with("on") {
-                        findings.push(AuditFinding {
-                            severity: "error".to_string(),
-                            rule: "zero-js".to_string(),
-                            message: format!("{}: SMIL <{}> targeting '{}' forbidden", route, tag, target),
-                        });
-                    }
-                }
-                if k == "to" || k == "from" || k == "by" || k == "values" {
-                    for part in v.split(';') {
-                        let p = part.trim();
-                        if !p.is_empty() && !is_safe_url(p) {
-                            findings.push(AuditFinding {
-                                severity: "error".to_string(),
-                                rule: "safe-urls".to_string(),
-                                message: format!("{}: unsafe URL in SMIL {} on <{}>", route, k, tag),
-                            });
-                        }
-                    }
                 }
             }
         }
@@ -857,7 +894,8 @@ pub fn audit_markup_asset(route: &str, markup: &str, cfg: &SiteConfig) -> Vec<Au
 
 /// Full static security + zero-JS + WCAG 2.1 AA + IW10 performance budget audit of compiled HTML.
 pub fn audit_html(route: &str, html: &str, brotli_bytes: usize, cfg: &SiteConfig) -> Vec<AuditFinding> {
-    let mut findings = audit_markup_asset(route, html, cfg);
+    let tags = tokenize_open_tags(html, false);
+    let mut findings = audit_tags(route, html, cfg, false, &tags);
     if html.contains("cf-error-details") || html.contains("cf-footer-ip") || html.contains("Sorry, you have been blocked") {
         findings.push(AuditFinding {
             severity: "error".to_string(),
@@ -865,14 +903,12 @@ pub fn audit_html(route: &str, html: &str, brotli_bytes: usize, cfg: &SiteConfig
             message: format!("{}: contains captured WAF block/error page markup", route),
         });
     }
-    let tags = tokenize_open_tags(html, false);
-
     let mut has_html_lang = false;
     let mut has_main = false;
     let mut has_title = false;
     let mut has_meta_desc = false;
 
-    for (tag, attrs) in &tags {
+    for (tag, attrs, _) in &tags {
         if tag == "html" {
             for (k, v) in attrs {
                 if k == "lang" && !v.trim().is_empty() {

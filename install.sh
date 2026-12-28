@@ -7,6 +7,11 @@ BINDIR="$PREFIX/bin"
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 ARCH="$(uname -m)"
 
+case "$OS" in
+  darwin|linux) ;;
+  *) echo "click install: unsupported OS $OS (use install.ps1 on Windows)" >&2; exit 1 ;;
+esac
+
 case "$ARCH" in
   arm64|aarch64) ARCH="arm64" ;;
   x86_64|amd64) ARCH="x86_64" ;;
@@ -14,7 +19,7 @@ case "$ARCH" in
 esac
 
 ASSET="click-${OS}-${ARCH}"
-TAG="${CLICK_VERSION:-$(curl -q -fsSL --proto '=https' --tlsv1.2 "https://api.github.com/repos/$REPO/releases/latest" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)}"
+TAG="${CLICK_VERSION:-$(curl -q -fsSL --proto '=https' --tlsv1.2 -- "https://api.github.com/repos/$REPO/releases/latest" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)}"
 if [ -z "$TAG" ]; then
   echo "click install: could not resolve latest release tag" >&2
   exit 1
@@ -25,19 +30,19 @@ TMP="$(mktemp -d "$BINDIR/.click-install.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
 BASE_URL="https://github.com/$REPO/releases/download/$TAG"
-curl -q -fsSL --proto '=https' --tlsv1.2 "$BASE_URL/$ASSET" -o "$TMP/click"
-curl -q -fsSL --proto '=https' --tlsv1.2 "$BASE_URL/SHA256SUMS" -o "$TMP/SHA256SUMS"
+curl -q -fsSL --proto '=https' --tlsv1.2 -o "$TMP/click" -- "$BASE_URL/$ASSET"
+curl -q -fsSL --proto '=https' --tlsv1.2 -o "$TMP/SHA256SUMS" -- "$BASE_URL/SHA256SUMS"
 
-EXPECTED="$(grep " $ASSET\$" "$TMP/SHA256SUMS" | awk '{print $1}')"
+EXPECTED="$(awk -v asset="$ASSET" '$2 == asset { print tolower($1); exit }' "$TMP/SHA256SUMS")"
 if [ -z "$EXPECTED" ]; then
   echo "click install: checksum entry missing for $ASSET" >&2
   exit 1
 fi
 
 if command -v shasum >/dev/null 2>&1; then
-  ACTUAL="$(shasum -a 256 "$TMP/click" | awk '{print $1}')"
+  ACTUAL="$(shasum -a 256 "$TMP/click" | awk '{print tolower($1)}')"
 else
-  ACTUAL="$(sha256sum "$TMP/click" | awk '{print $1}')"
+  ACTUAL="$(sha256sum "$TMP/click" | awk '{print tolower($1)}')"
 fi
 
 if [ "$ACTUAL" != "$EXPECTED" ]; then
@@ -55,6 +60,11 @@ fi
 mkdir -p "$CACHE_DIR"
 if [ -x "$BINDIR/click" ]; then
   cp "$BINDIR/click" "$CACHE_DIR/click.rollback"
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$CACHE_DIR/click.rollback" | awk '{print tolower($1)}' > "$CACHE_DIR/click.rollback.sha256"
+  else
+    sha256sum "$CACHE_DIR/click.rollback" | awk '{print tolower($1)}' > "$CACHE_DIR/click.rollback.sha256"
+  fi
 fi
 
 chmod 0755 "$TMP/click"
