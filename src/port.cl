@@ -2139,7 +2139,7 @@ fn lower_interactive_widgets_ex(
                 if let Some(gt) = out[pos..].find('>') {
                     let insert_at = pos + gt + 1;
                     out = format!("{}{}{}", &out[..insert_at], canvas_video_html, &out[insert_at..]);
-                    extra_css.push_str(".click-stage-video{position:absolute;inset:0;width:100%!important;height:100%!important;max-width:none!important;object-fit:cover!important;pointer-events:none;opacity:1}@media (prefers-reduced-motion:reduce){.click-stage-video{display:none}}\n");
+                    extra_css.push_str(".click-stage-pic,.click-stage-video{position:absolute;inset:0;width:100%!important;height:100%!important;max-width:none!important;object-fit:cover!important;pointer-events:none;opacity:1}@media (prefers-reduced-motion:reduce){video.click-stage-video{display:none}}\n");
                     count += 1;
                 }
             }
@@ -2426,6 +2426,8 @@ fn capture_webgl_canvas_loop(url: &str, out_dir: &str) -> Option<(String, String
     // using an installed Playwright + headless Chromium + ffmpeg toolchain (generic, zero visible windows).
     let stage_dir = format!("{}/public/_click", out_dir);
     let _ = std::fs::create_dir_all(stage_dir.as_str());
+    let anim_webp_path = format!("{}/stage-canvas.webp", stage_dir);
+    let still_webp_path = format!("{}/stage-canvas-still.webp", stage_dir);
     let mp4_path = format!("{}/stage-canvas.mp4", stage_dir);
     let webp_path = format!("{}/stage-canvas.jpg", stage_dir);
     let tmp_dir = format!("{}/.click-canvas-tmp", out_dir);
@@ -2472,6 +2474,47 @@ await b.close(); }})().catch(e=>{{console.error(e);process.exit(1);}});\n",
     let pat = format!("{}/f_%04d.png", tmp_dir);
     let first_frame = format!("{}/f_0000.png", tmp_dir);
     // Ping-pong crossfade seamlessly (forward + reverse) at 15fps -> silky smooth loop ~200-350 KiB
+    // Prefer exact-RGB animated WebP via img2webp + cwebp (zero WebKit media stall, no media-src CSP needed, 10x smaller)
+    let mut webp_ok = false;
+    let scaled_dir = format!("{}/sc", tmp_dir);
+    let _ = std::fs::create_dir_all(scaled_dir.as_str());
+    let mut sc_cmd = Command::new("ffmpeg");
+    sc_cmd.args([
+        "-y", "-framerate", "15", "-i", pat.as_str(),
+        "-filter_complex", "[0:v]scale=960:540:flags=lanczos,fps=8,split[f][r];[r]reverse[rv];[f][rv]concat=n=2:v=1:a=0[v]",
+        "-map", "[v]", &format!("{}/s_%03d.png", scaled_dir)
+    ]);
+    if port_render::run_cmd_timeout(sc_cmd, 30).map(|o| o.status.success()).unwrap_or(false) {
+        let mut frames: Vec<String> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(scaled_dir.as_str()) {
+            for ent in rd.flatten() {
+                let nm = ent.file_name().to_string_lossy().to_string();
+                if nm.ends_with(".png") {
+                    frames.push(format!("{}/{}", scaled_dir, nm));
+                }
+            }
+        }
+        frames.sort();
+        if !frames.is_empty() {
+            let mut cw = Command::new("cwebp");
+            cw.args(["-q", "68", frames[0].as_str(), "-o", still_webp_path.as_str()]);
+            let still_ok = port_render::run_cmd_timeout(cw, 15).map(|o| o.status.success()).unwrap_or(false);
+            let mut iw = Command::new("img2webp");
+            iw.args(["-loop", "0", "-d", "125", "-lossy", "-q", "60", "-m", "4"]);
+            for f in &frames { iw.arg(f.as_str()); }
+            iw.args(["-o", anim_webp_path.as_str()]);
+            let anim_ok = port_render::run_cmd_timeout(iw, 30).map(|o| o.status.success()).unwrap_or(false);
+            if still_ok && anim_ok {
+                webp_ok = true;
+            }
+        }
+    }
+    if webp_ok {
+        let _ = std::fs::remove_dir_all(tmp_dir.as_str());
+        return Some(("/_click/stage-canvas.webp".to_string(), "/_click/stage-canvas-still.webp".to_string()));
+    }
+
+    // Fallback to H.264 MP4 when img2webp/cwebp are unavailable
     let mut fcmd1 = Command::new("ffmpeg");
     fcmd1.args([
         "-y", "-framerate", "15", "-i", pat.as_str(),
@@ -2760,12 +2803,21 @@ pub fn port_from_url_with_options(
     let mut canvas_video_html = String::new();
     let mut has_stage_video = false;
     let any_canvas_stage = rendered_map.values().any(|c| c.has_canvas_stage);
+    let mut needs_media_csp = false;
     if opts.capture_canvas && any_canvas_stage {
-        if let Some((mp4_rel, webp_rel)) = capture_webgl_canvas_loop(url, out_dir) {
-            canvas_video_html = format!(
-                "<video class=\"click-stage-video\" autoplay muted loop playsinline preload=\"metadata\" poster=\"{}\" aria-hidden=\"true\"><source src=\"{}\" type=\"video/mp4\"></video>",
-                webp_rel, mp4_rel
-            );
+        if let Some((media_rel, still_rel)) = capture_webgl_canvas_loop(url, out_dir) {
+            if media_rel.ends_with(".webp") {
+                canvas_video_html = format!(
+                    "<picture class=\"click-stage-pic\" aria-hidden=\"true\"><source media=\"(prefers-reduced-motion:reduce)\" srcset=\"{}\"><img class=\"click-stage-video\" src=\"{}\" alt=\"\" width=\"960\" height=\"540\" decoding=\"async\" fetchpriority=\"low\"/></picture>",
+                    still_rel, media_rel
+                );
+            } else {
+                canvas_video_html = format!(
+                    "<video class=\"click-stage-video\" autoplay muted loop playsinline preload=\"metadata\" poster=\"{}\" aria-hidden=\"true\"><source src=\"{}\" type=\"video/mp4\"></video>",
+                    still_rel, media_rel
+                );
+                needs_media_csp = true;
+            }
             has_stage_video = true;
         }
     }
@@ -3142,7 +3194,7 @@ pub fn port_from_url_with_options(
         site_lang,
         trailing_slash
     );
-    if has_stage_video {
+    if needs_media_csp {
         cfg_src.push_str("csp_extra_media = \"'self'\"\n");
     }
     if !opts.form_action.trim().is_empty() {
