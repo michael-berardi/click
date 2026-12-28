@@ -1,5 +1,5 @@
 // Release guards over the staged output and the project's Worker source.
-// Every finding is a warning: `click build` and `click check` print it, `--strict` fails on it.
+// `click build` and `click check` print findings; `--strict` fails on warnings but not advisory notes.
 
 use std::collections::HashMap;
 use crate::config::SiteConfig;
@@ -463,11 +463,13 @@ pub fn run(project_dir: &str, staging: &str, cfg: &SiteConfig, manifest_csp: Opt
     let mut rels: Vec<String> = files.iter().map(|f| f.strip_prefix(prefix.as_str()).unwrap_or(f).to_string()).collect();
     rels.sort();
 
+    let mut payments = security::PaymentHints::default();
     let mut pages: Vec<(String, String)> = Vec::new();
     for rel in &rels {
         let path = format!("{}{}", prefix, rel);
         if has_ext(rel, &["html", "htm"]) {
             let html = read_lossy(&path)?;
+            payments.note(&html);
             let dups = duplicate_ids(&html);
             if !dups.is_empty() {
                 let list: Vec<String> = dups.iter().take(8).map(|(id, c)| format!("id=\"{}\" x{}", id, c)).collect();
@@ -480,6 +482,7 @@ pub fn run(project_dir: &str, staging: &str, cfg: &SiteConfig, manifest_csp: Opt
             pages.push((rel.clone(), html));
         } else if has_ext(rel, &["js", "mjs"]) {
             let js = read_lossy(&path)?;
+            payments.note(&js);
             if let Some(line) = turnstile_ready_line(&js) {
                 findings.push(warn("turnstile-ready", turnstile_message(&format!("/{}:{}", rel, line))));
             }
@@ -503,10 +506,15 @@ pub fn run(project_dir: &str, staging: &str, cfg: &SiteConfig, manifest_csp: Opt
     if let Some(f) = wasm_csp_finding(&rels, staging, cfg, &pages, manifest_csp)? { findings.push(f); }
 
     for file in worker_files(project_dir, &mut findings) {
-        if let Some(line) = redirect_error_line(&read_lossy(&file)?) {
+        let source = read_lossy(&file)?;
+        payments.note(&source);
+        if let Some(line) = redirect_error_line(&source) {
             let rel = file.strip_prefix(project_dir).unwrap_or(&file).trim_start_matches('/');
             findings.push(redirect_finding(&format!("{}:{}", rel, line)));
         }
+    }
+    if let Some(message) = payments.advisory(cfg) {
+        findings.push(AuditFinding { severity: "info".to_string(), rule: "payment-policy".to_string(), message });
     }
     Ok(findings)
 }

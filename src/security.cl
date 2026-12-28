@@ -413,6 +413,11 @@ pub fn permissions_policy(cfg: &SiteConfig) -> String {
             if cfg.allow_payment { "" } else { "payment=(), " })
 }
 
+/// Embedded checkouts may need to keep a cross-origin wallet popup's opener.
+pub fn opener_policy(cfg: &SiteConfig) -> &'static str {
+    if cfg.allow_payment { "same-origin-allow-popups" } else { "same-origin" }
+}
+
 /// Emit strict security headers — including CSP on EVERY response (HTML, SVG, XML, assets).
 pub fn build_security_headers_http(cfg: &SiteConfig, _is_html: bool, https_mode: bool) -> String {
     let mut h = String::new();
@@ -428,7 +433,7 @@ pub fn build_security_headers_http(cfg: &SiteConfig, _is_html: bool, https_mode:
     h.push_str("X-Frame-Options: DENY\r\n");
     h.push_str("Referrer-Policy: strict-origin-when-cross-origin\r\n");
     h.push_str(&format!("Permissions-Policy: {}\r\n", permissions_policy(cfg)));
-    h.push_str("Cross-Origin-Opener-Policy: same-origin\r\n");
+    h.push_str(&format!("Cross-Origin-Opener-Policy: {}\r\n", opener_policy(cfg)));
     h.push_str("Cross-Origin-Resource-Policy: same-origin\r\n");
     h.push_str("X-DNS-Prefetch-Control: off\r\n");
     h
@@ -586,7 +591,7 @@ fn global_rule(cfg: &SiteConfig) -> HeaderRule {
     lines.push("X-Frame-Options: DENY".to_string());
     lines.push("Referrer-Policy: strict-origin-when-cross-origin".to_string());
     lines.push(format!("Permissions-Policy: {}", permissions_policy(cfg)));
-    lines.push("Cross-Origin-Opener-Policy: same-origin".to_string());
+    lines.push(format!("Cross-Origin-Opener-Policy: {}", opener_policy(cfg)));
     lines.push("Cross-Origin-Resource-Policy: same-origin".to_string());
     lines.push("X-DNS-Prefetch-Control: off".to_string());
     lines.push("Cache-Control: public, max-age=0, must-revalidate".to_string());
@@ -758,7 +763,7 @@ pub fn verify_csrf_origin(host: &str, origin: &str, sec_fetch_site: &str) -> Res
 
 #[derive(Clone)]
 pub struct AuditFinding {
-    pub severity: String, // "error" or "warn"
+    pub severity: String, // "error", "warn" or "info"
     pub rule: String,
     pub message: String,
 }
@@ -1174,6 +1179,58 @@ fn csp_permits_src(raw: &str, frame: bool, cfg: &SiteConfig) -> bool {
         }
     }
     false
+}
+
+/// Advisory only: a service subdomain is a clue, never grounds to grant permissions.
+/// Keep just the origins, not checkout paths, query strings or session identifiers.
+#[derive(Default)]
+pub struct PaymentHints {
+    pub origins: std::collections::BTreeSet<String>,
+}
+
+impl PaymentHints {
+    pub fn note(&mut self, source: &str) {
+        let lower = source.to_ascii_lowercase();
+        let roles = ["js.", "buy.", "donate.", "checkout.", "billing."];
+        if !roles.iter().any(|role| lower.contains(*role)) { return; }
+        for host in lower.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '-' | '_' | '@')) {
+            let Some(rest) = roles.iter().find_map(|role| host.strip_prefix(*role)) else { continue; };
+            let Some((domain, suffix)) = rest.split_once('.') else { continue; };
+            if domain.is_empty() || domain.len() > 63 || domain.starts_with('-') || domain.ends_with('-')
+                || !domain.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                || !(2..=63).contains(&suffix.len()) || !suffix.bytes().all(|b| b.is_ascii_alphabetic()) { continue; }
+            self.origins.insert(format!("https://{}", host));
+        }
+    }
+
+    pub fn advisory(&self, cfg: &SiteConfig) -> Option<String> {
+        if self.origins.is_empty() { return None; }
+        let mut hints = Vec::new();
+        if !cfg.allow_payment {
+            hints.push("set allow_payment = true for embedded payments and wallet popups (delegate with iframe allow=\"payment\")".to_string());
+        }
+        let scripts = script_sources(cfg);
+        let mut destinations = Vec::new();
+        for origin in &self.origins {
+            let sdk = origin.starts_with("https://js.");
+            if sdk && !scripts.contains(origin) {
+                hints.push(format!("if restoring the payment script, add {} to csp_extra_script", origin));
+            }
+            if (sdk || origin.starts_with("https://checkout.")) && !csp_permits_src(origin, true, cfg) {
+                hints.push(format!("if embedding frames from {}, add that origin to csp_extra_frame", origin));
+            }
+            if !sdk && !cfg.csp_extra_form_action.split_whitespace().any(|s| s.trim_end_matches('/').eq_ignore_ascii_case(origin))
+                && !cfg.forms.values().any(|url| csp_origin(url).as_ref() == Some(origin)) {
+                destinations.push(origin.as_str());
+            }
+        }
+        if !destinations.is_empty() || (cfg.csp_extra_form_action.is_empty() && !hints.is_empty()) {
+            let example = if destinations.is_empty() { String::new() } else { format!(" ({})", destinations.join(" ")) };
+            hints.push(format!("for form submissions, include the final payment origin{} in csp_extra_form_action even when a same-origin API redirects there (CSP form-action)", example));
+        }
+        if hints.is_empty() { return None; }
+        Some(format!("Possible payment integration: review [security] in click.toml: {}. Plain links need no policy change.", hints.join("; ")))
+    }
 }
 
 /// Audit a public SVG (XML mode) or HTML asset.

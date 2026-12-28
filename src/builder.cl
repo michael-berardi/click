@@ -1341,6 +1341,7 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
                 "X-Frame-Options": "DENY",
                 "Referrer-Policy": "strict-origin-when-cross-origin",
                 "Permissions-Policy": security::permissions_policy(&cfg),
+                "Cross-Origin-Opener-Policy": security::opener_policy(&cfg),
             },
             "objects": objects,
         });

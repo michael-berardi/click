@@ -3502,6 +3502,26 @@ fn is_server_code_file(path: &str) -> bool {
     SERVER_CODE_EXTS.contains(&ext) && !name.contains(".test.") && !name.contains(".spec.") && !name.contains(".d.")
 }
 
+/// A checkout URL may exist only in a component or an API redirect, not the rendered page.
+fn payment_sources(root: Option<&str>, mapping: &str) -> Result<security::PaymentHints, String> {
+    let mut payments = security::PaymentHints::default();
+    payments.note(mapping);
+    let Some(root) = root else { return Ok(payments); };
+    let mut files = Vec::new();
+    for dir in ["src", "app", "pages", "components", "functions", "worker", "public"] {
+        let path = format!("{}/{}", root, dir);
+        if check_no_symlink(&path)?.map(|m| m.is_dir()).unwrap_or(false) {
+            collect_files_no_symlinks(&path, &mut files)?;
+        }
+    }
+    for file in files {
+        if is_server_code_file(&file) || file.ends_with(".astro") || file.ends_with(".mdx") {
+            if let Ok(source) = std::fs::read_to_string(&file) { payments.note(&source); }
+        }
+    }
+    Ok(payments)
+}
+
 /// Code files under `root/rel`, as sorted project-relative paths. Symlinks are never followed.
 fn list_server_files(root: &str, rel: &str, out: &mut Vec<String>) -> Result<(), String> {
     if check_no_symlink_ancestors(root, rel)?.is_none() { return Ok(()); }
@@ -3681,6 +3701,7 @@ fn port_url_pages(
     let mut warnings: Vec<String> = Vec::new();
     let mut gaps: Vec<String> = Vec::new();
     let server_files = match project_dir { Some(root) => note_server_code_gaps(root, &mut gaps)?, None => 0 };
+    let mut payments = payment_sources(project_dir, &opts.form_action)?;
     let render_active = opts.use_render && port_render::has_clackium();
     if opts.use_render && !render_active {
         let why = "headless renderer `clackium` was not found or did not start";
@@ -3988,6 +4009,7 @@ fn port_url_pages(
             }
         };
 
+        payments.note(&html);
         let mut shell = extract_page_shell(html.as_str());
         if pages_ported == 0 && !shell.lang.is_empty() {
             site_lang = shell.lang.clone();
@@ -4120,6 +4142,7 @@ fn port_url_pages(
 
         let body_inner = if let Some(c) = rendered_map.get(&route) {
             if !c.body_html.is_empty() {
+                payments.note(&c.body_html);
                 collect_asset_paths(c.body_html.as_str(), "", &mut all_assets);
                 c.body_html.clone()
             } else {
@@ -4304,6 +4327,7 @@ fn port_url_pages(
         .map_err(|e| format!("write click.toml: {}", e))?;
 
     forms.warn(forms_mapped, &mut warnings);
+    if let Some(message) = payments.advisory(&crate::config::SiteConfig::defaults()) { warnings.push(message); }
     if server_files > 0 {
         warnings.push(server_code_warning(server_files));
     }
@@ -4336,6 +4360,7 @@ fn port_url_pages(
         "has_stage_video": has_stage_video,
         "unmapped_forms": forms.missing,
         "blocked_form_actions": forms.blocked,
+        "payment_origins": payments.origins,
         "server_files": server_files,
         "controlled_inputs": total_controlled_inputs,
         "copy_buttons": total_copy_buttons,
@@ -4627,6 +4652,7 @@ pub fn port_local_project_with_options(source_dir: &str, out_dir: &str, opts: &P
     check_out_dir_safe(out_dir, opts.force)?;
     let mut gaps: Vec<String> = Vec::new();
     let server_files = note_server_code_gaps(src, &mut gaps)?;
+    let mut payments = payment_sources(Some(src), &opts.form_action)?;
     let framework = detect_framework_from_dir(src);
     prepare_out_dir(out_dir)?;
 
@@ -4672,6 +4698,9 @@ pub fn port_local_project_with_options(source_dir: &str, out_dir: &str, opts: &P
                 prebuilt_root = bd;
                 // Also copy static assets from prebuilt dir (`_astro/`, `_next/`, images, fonts, media)
                 for bf in &bfiles {
+                    if is_server_code_file(bf) {
+                        if let Ok(source) = std::fs::read_to_string(bf) { payments.note(&source); }
+                    }
                     let rel = &bf[prebuilt_root.len()..];
                     let wanted = is_asset_ext(rel) || matches!(rel, "/robots.txt" | "/llms.txt" | "/llms-full.txt");
                     if is_safe_asset_path(rel) && wanted && copy_build_file(prebuilt_root.as_str(), rel, out_dir)? {
@@ -4722,6 +4751,7 @@ pub fn port_local_project_with_options(source_dir: &str, out_dir: &str, opts: &P
                     continue;
                 }
             };
+            payments.note(&html);
             let mut shell = extract_page_shell(html.as_str());
             if pages_ported == 0 && !shell.lang.is_empty() {
                 site_lang = shell.lang.clone();
@@ -4944,6 +4974,7 @@ pub fn port_local_project_with_options(source_dir: &str, out_dir: &str, opts: &P
         warnings.push(format!("{} JSON-LD block(s) dropped: not valid JSON on the source site", invalid_json_ld));
     }
     forms.warn(forms_mapped, &mut warnings);
+    if let Some(message) = payments.advisory(&crate::config::SiteConfig::defaults()) { warnings.push(message); }
     if server_files > 0 {
         warnings.push(server_code_warning(server_files));
     }
@@ -4955,6 +4986,7 @@ pub fn port_local_project_with_options(source_dir: &str, out_dir: &str, opts: &P
         "trailing_slash": trailing_slash,
         "unmapped_forms": forms.missing,
         "blocked_form_actions": forms.blocked,
+        "payment_origins": payments.origins,
         "server_files": server_files,
         "warnings": warnings,
         "gaps": gaps,

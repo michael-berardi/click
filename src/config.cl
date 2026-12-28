@@ -21,7 +21,7 @@ pub struct SiteConfig {
     pub wasm: bool,
     /// Exact local loader paths. An empty list limits WASM loaders to /_click/.
     pub wasm_scripts: Vec<String>,
-    /// Leave `payment` out of Permissions-Policy so embedded checkouts can use the Payment Request API.
+    /// Allow embedded checkouts to use the Payment Request API and keep their wallet popups connected.
     pub allow_payment: bool,
     /// Report Google Analytics or Tag Manager anywhere in the output (`--strict` fails).
     pub forbid_ga: bool,

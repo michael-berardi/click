@@ -11,7 +11,7 @@
 
 ### Release guards (`src/guards.cl`)
 
-Every build and check inspects the staged output and Worker source. Findings are warnings; `--strict` turns them into failures.
+Every build and check inspects the staged output and Worker source. `--strict` turns these warnings into failures.
 
 | Rule | Reported when |
 | :--- | :--- |
@@ -20,6 +20,13 @@ Every build and check inspects the staged output and Worker source. Findings are
 | `turnstile-ready` | A script calls `turnstile.ready(`, which fails when `api.js` loads with `async` or `defer` |
 | `worker-redirect-error` | `src/worker.*`, `src/worker/`, `src/edge/`, `worker/`, `functions/`, or `_worker.js` sets `redirect: "error"` |
 | `forbid-ga` | `security.forbid_ga = true` and the output mentions Google Analytics or Tag Manager |
+
+### Payment policy
+
+`click port` looks for possible payment hosts (`js.`, `buy.`, `donate.`, `checkout.`, `billing.`) before removing scripts. Review `payment_origins` and `warnings` in `click-port-report.json`. `click check` also reports `payment-policy` as an informational note, not a strict failure. These are hints, not an allowlist: verify the origins and the integration before changing `click.toml`.
+
+- Plain links to hosted checkout need no policy change. For forms, add the destination origin to `[security]` `csp_extra_form_action` even if the form posts to a local endpoint that redirects to checkout.
+- For embedded payments, `allow_payment = true` removes `payment=()` from Permissions-Policy and sets Cross-Origin-Opener-Policy to `same-origin-allow-popups` instead of `same-origin`. Delegate `allow="payment"` to the checkout iframe. Add only the required script and frame origins to `csp_extra_script` and `csp_extra_frame` respectively.
 
 ### Cache policy
 

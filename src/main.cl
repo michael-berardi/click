@@ -2199,7 +2199,15 @@ fn test_v060_g14_allow_payment_permissions_policy() {
         builder::build_site_ex(&dir, &opts).unwrap();
         let aws: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{}/dist/aws-deploy-manifest.json", dir)).unwrap()).unwrap();
         assert_eq!(aws["security_headers"]["Permissions-Policy"].as_str(), Some(security::permissions_policy(&cfg).as_str()));
-        for text in [security::build_cloudflare_headers(&cfg, &[]), security::build_security_headers_http(&cfg, true, true)] {
+        let opener = if blocked { "same-origin" } else { "same-origin-allow-popups" };
+        assert_eq!(security::opener_policy(&cfg), opener);
+        assert_eq!(aws["security_headers"]["Cross-Origin-Opener-Policy"].as_str(), Some(opener));
+        let cloud = security::build_cloudflare_headers(&cfg, &[]);
+        assert_eq!(security::effective_header(&cloud, &cfg.site_url, "/pay/", "cross-origin-opener-policy"), vec![opener]);
+        for text in [cloud, security::build_security_headers_http(&cfg, true, true), security::build_security_headers_http(&cfg, false, false)] {
+            let policies: Vec<&str> = text.lines().filter_map(|l| l.trim().strip_prefix("Cross-Origin-Opener-Policy: ")).collect();
+            assert_eq!(policies, vec![opener], "{}", text);
+            assert!(text.contains("Cross-Origin-Resource-Policy: same-origin"));
             let line = text.lines().find(|l| l.contains("Permissions-Policy:")).unwrap();
             assert_eq!(line.contains("payment=()"), blocked, "{}", line);
             assert_eq!(line.contains("payment"), blocked, "{}", line);
@@ -2293,6 +2301,91 @@ fn test_v060_tablist_checked_panel_overrides_opacity_zero() {
     let (_out, css, _n) = port::lower_interactive_widgets(html);
     assert!(css.contains(".click-tp-0{display:block!important;opacity:1!important;visibility:visible!important;pointer-events:auto!important;"));
     assert!(css.contains(".click-tp-1{display:block!important;opacity:1!important;visibility:visible!important;pointer-events:auto!important;"));
+}
+
+#[test]
+fn test_payment_port_before_script_removal_and_api_redirects() {
+    let base = fresh_dir("click-payment-port");
+    let src = format!("{}/project", base);
+    let out = format!("{}/preview", base);
+    let live = format!("{}/live", base);
+    let html = page_with("<script src='https://JS.pay.test/v3/'></script>",
+        "<form action='/api/pay'></form><a href='https://buy.pay.test/private?session=hidden'>Pay</a>");
+    put(&format!("{}/dist/index.html", src), &html);
+    put(&format!("{}/dist/_app/client.js", src), "const link = '//donate.pay.test/link'");
+    put(&format!("{}/src/components/Pay.tsx", src), "const link = 'billing.pay.test';");
+    put(&format!("{}/functions/api/pay.ts", src), "return Response.redirect('https://checkout.pay.test/private');");
+    put(&format!("{}/src/pages/index.click", live), &page_with("", "<a href='https://buy.pay.test/pay'>Pay</a>"));
+    builder::build_site(&live, true).unwrap();
+    let url = format!("http://127.0.0.1:{}/", serve_in_background(&live));
+    let mut opts = port::PortOptions::defaults();
+    opts.use_render = false;
+    for mode in ["prebuilt-html", "direct-source", "full-fidelity-snapshot"] {
+        if mode == "direct-source" {
+            std::fs::remove_dir_all(format!("{}/dist", src)).unwrap();
+            put(&format!("{}/src/pages/index.astro", src), &html);
+            put(&format!("{}/src/components/Donate.tsx", src), "const link = 'https://donate.pay.test/';");
+        }
+        if mode == "full-fidelity-snapshot" { opts.from_url = url.clone(); }
+        let rep = port::run_port_with_options(&src, &out, &opts).unwrap();
+        assert_eq!(rep.mode, mode);
+        let report = std::fs::read_to_string(format!("{}/click-port-report.json", out)).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&report).unwrap();
+        assert_eq!(json["payment_origins"], serde_json::json!(["https://billing.pay.test", "https://buy.pay.test", "https://checkout.pay.test", "https://donate.pay.test", "https://js.pay.test"]));
+        assert_eq!(json["blocked_form_actions"].as_u64(), Some(0));
+        assert!(!report.contains("private") && !report.contains("session=hidden"), "{}", report);
+        let notes: Vec<_> = rep.warnings.iter().filter(|w| w.contains("allow_payment = true")).collect();
+        assert_eq!(notes.len(), 1, "{}", report);
+        for expected in ["csp_extra_script", "csp_extra_frame", "csp_extra_form_action", "same-origin API redirects", "form-action"] {
+            assert!(notes[0].contains(expected) && json["warnings"].to_string().contains(expected), "{}", report);
+        }
+        let toml = std::fs::read_to_string(format!("{}/click.toml", out)).unwrap();
+        assert!(!toml.contains("allow_payment") && !toml.contains("csp_extra_") && !toml.contains("pay.test"), "{}", toml);
+    }
+    // A URL alone, with no local files, must still trigger the hosted payment advisory.
+    opts.strict = true;
+    let rep = port::run_port_with_options(&url, &out, &opts).unwrap();
+    assert!(rep.warnings.iter().any(|w| w.contains("buy.pay.test") && w.contains("csp_extra_form_action") && !w.contains("csp_extra_script")));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_payment_advisory_host_boundaries_and_settings() {
+    let mut hints = security::PaymentHints::default();
+    let mut cfg = config::SiteConfig::defaults();
+    hints.note("https://notbuy.pay.test https://js.pay.test.invalid https://api.pay.test buy.pay.test@other.test /checkout/ js.pay");
+    assert!(hints.advisory(&cfg).is_none());
+    for role in ["js", "buy", "donate", "checkout", "billing"] {
+        let mut one = security::PaymentHints::default();
+        let origin = format!("https://{}.pay.test", role);
+        one.note(&format!("{}/path {}?query", origin, origin));
+        let note = one.advisory(&cfg).unwrap();
+        assert_eq!(one.origins.len(), 1);
+        assert!(note.contains(&origin) && note.contains("csp_extra_form_action") && note.contains("allow_payment = true"), "{}", note);
+        assert_eq!(note.contains("csp_extra_script"), role == "js");
+        assert_eq!(note.contains("csp_extra_frame"), role == "js" || role == "checkout");
+    }
+    hints.note("https://js.pay.test/v3/ https://checkout.pay.test/path");
+    cfg.allow_payment = true;
+    cfg.csp_extra_script = "https://js.pay.test".to_string();
+    cfg.csp_extra_frame = "https://js.pay.test https://checkout.pay.test".to_string();
+    let note = hints.advisory(&cfg).unwrap();
+    assert!(note.contains("csp_extra_form_action") && !note.contains("allow_payment") && !note.contains("csp_extra_script") && !note.contains("csp_extra_frame"));
+    cfg.csp_extra_form_action = "https://checkout.pay.test".to_string();
+    assert!(hints.advisory(&cfg).is_none());
+}
+
+#[test]
+fn test_payment_check_advises_without_failing_strict() {
+    let dir = guard_site("click-payment-check", "", "<form action='/api/pay'></form>");
+    let mut opts = builder::BuildOptions::defaults();
+    opts.publish_output = false;
+    opts.fail_on_warning = true;
+    assert!(!has_rule(&builder::build_site_ex(&dir, &opts).unwrap().findings, "payment-policy"));
+    put(&format!("{}/functions/api/pay.ts", dir), "return Response.redirect('https://checkout.pay.test/session');");
+    let rep = builder::build_site_ex(&dir, &opts).unwrap();
+    assert!(rep.findings.iter().any(|f| f.rule == "payment-policy" && f.severity == "info" && f.message.contains("csp_extra_form_action")));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
