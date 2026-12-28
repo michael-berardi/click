@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use crate::css_purge::{find_matching_brace, split_selectors, strip_css_comments};
-use crate::port::{extract_attr_value, open_tag_at};
+use crate::port::{attr_span, extract_attr_value, open_tag_at};
 
 /// Classes a script adds when an element scrolls into view. Menu states (`open`, `active`) are not here.
 const REVEAL_CLASSES: [&str; 17] = [
@@ -16,7 +16,14 @@ const CLOSED_UI: [&str; 19] = [
     "modal", "dialog", "menu", "tooltip", "toast", "popover", "dropdown", "drawer", "overlay", "backdrop", "lightbox",
     "snackbar", "accordion", "tabpanel", "tab-panel", "slide", "carousel", "[hidden", ":hover",
 ];
-const REVEAL_PROPS: [&str; 9] = ["opacity", "visibility", "transform", "translate", "scale", "rotate", "filter", "clip-path", "animation-play-state"];
+/// Names of closed parts that count as whole words, for elements that also turn pointer events off.
+const CLOSED_WORDS: [&str; 14] = [
+    "tip", "popup", "panel", "sheet", "sidebar", "submenu", "flyout", "notification", "alert", "banner", "consent", "cookie",
+    "hint", "search",
+];
+/// Elements that their own markup marks as closed. Hidden pictures are decoration, and a popover opens without a script.
+pub const CLOSED_PART: &str = ":where([hidden],[inert],[role=\"dialog\"],[role=\"alertdialog\"],[aria-modal=\"true\"],[aria-hidden=\"true\"]:not(svg,img,picture,video,canvas)):not([popover])";
+const REVEAL_PROPS: [&str; 10] = ["opacity", "visibility", "pointer-events", "transform", "translate", "scale", "rotate", "filter", "clip-path", "animation-play-state"];
 
 struct Rule {
     context: Vec<String>,
@@ -152,30 +159,136 @@ fn hides(prop: &str, value: &str) -> bool {
             None => v.parse::<f64>().map(|x| x < 1.0).unwrap_or(false),
         },
         "visibility" => v == "hidden",
+        "pointer-events" => v == "none",
         "animation-play-state" => v.contains("paused"),
         _ => v != "none" && v != "initial" && v != "unset",
     }
 }
 
 fn settled(prop: &str) -> &'static str {
-    match prop { "opacity" => "1", "visibility" => "visible", "animation-play-state" => "running", _ => "none" }
+    match prop { "opacity" => "1", "visibility" => "visible", "pointer-events" => "auto", "animation-play-state" => "running", _ => "none" }
 }
 
-fn is_ui(rule: &Rule) -> bool {
+/// Whether `value` leaves nothing to see or use, unlike a partly faded look.
+fn is_gone(prop: &str, value: &str) -> bool {
+    let v = value.to_ascii_lowercase().replace("!important", "");
+    match prop {
+        "opacity" => v.trim().trim_end_matches('%').parse::<f64>().map(|x| x <= 0.0).unwrap_or(false),
+        "visibility" | "pointer-events" => hides(prop, value),
+        _ => false,
+    }
+}
+
+/// Whether rules with context `inner` apply every time that rules with context `outer` do.
+fn covers(inner: &[String], outer: &[String]) -> bool {
+    let plain = |s: &String| -> String { s.to_ascii_lowercase().split_whitespace().collect::<Vec<&str>>().join(" ") };
+    let have: Vec<String> = outer.iter().map(|s| plain(s)).collect();
+    inner.iter().all(|s| have.contains(&plain(s)))
+}
+
+fn declares(rule: &Rule, prop: &str, values: &[&str]) -> bool {
+    rule.decls.iter().any(|(k, v)| k == prop && values.iter().any(|x| v.to_ascii_lowercase().starts_with(x)))
+}
+
+/// `same` holds the rules with the same selector: its position is often set in a rule of its own.
+fn is_ui(rule: &Rule, same: &[&Rule]) -> bool {
     let low = rule.selector.to_ascii_lowercase();
-    CLOSED_UI.iter().any(|w| low.contains(w))
-        || rule.decls.iter().any(|(k, v)| (k == "pointer-events" && v.starts_with("none")) || (k == "position" && v.starts_with("fixed")))
+    if CLOSED_UI.iter().any(|w| low.contains(w)) { return true; }
+    let here: Vec<&&Rule> = same.iter().filter(|r| covers(&r.context, &rule.context)).collect();
+    if here.iter().any(|r| declares(r, "position", &["fixed"])) { return true; }
+    // Without pointer events it may be a reveal or a closed panel: panels float, or are named so
+    here.iter().any(|r| declares(r, "pointer-events", &["none"]))
+        && (here.iter().any(|r| declares(r, "position", &["absolute", "sticky"]))
+            || low.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| CLOSED_WORDS.contains(&w)))
+}
+
+/// `selector`, except where it matches a closed dialog or hidden part that shares the class. With `inside`
+/// also not within one, for properties that would undo what the closed part passes on to its content.
+/// `:where()` keeps the specificity as it was.
+fn unless_closed(selector: &str, inside: bool) -> String {
+    let guard = if inside { format!(":not(:where({},{} *))", CLOSED_PART, CLOSED_PART) } else { format!(":not(:where({}))", CLOSED_PART) };
+    let single = if selector.ends_with(":before") { 7 } else if selector.ends_with(":after") { 6 } else { 0 };
+    let at = selector.find("::").unwrap_or(selector.len() - single);
+    format!("{}{}{}", &selector[..at], guard, &selector[at..])
+}
+
+/// Start of the last compound of `sel`: `.hero > h1` is split before `h1`.
+fn last_compound(sel: &str) -> usize {
+    let b = sel.as_bytes();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut quote = 0u8;
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'\\' { i += 2; continue; }
+        if quote != 0 { if c == quote { quote = 0; } }
+        else if c == b'"' || c == b'\'' { quote = c; }
+        else if c == b'(' || c == b'[' { depth += 1; }
+        else if c == b')' || c == b']' { depth = depth.saturating_sub(1); }
+        else if depth == 0 && matches!(c, b' ' | b'>' | b'+' | b'~') { start = i + 1; }
+        i += 1;
+    }
+    start
+}
+
+/// The most telling part of a compound: class, id, attribute, element, or an `:is()` list. None for `*`.
+fn layer_key(compound: &str) -> Option<String> {
+    let b = compound.as_bytes();
+    let mut best: Option<(usize, String)> = None;
+    let mut i = 0usize;
+    while i < b.len() {
+        let start = i;
+        let kind = b[i];
+        if matches!(kind, b'.' | b'#' | b':') { i += 1; }
+        if kind == b'[' {
+            i = compound[i..].find(']').map(|e| i + e + 1).unwrap_or(b.len());
+        } else {
+            while i < b.len() && is_name_byte(b[i]) { i += if b[i] == b'\\' { 2 } else { 1 }; }
+            if kind == b':' && i < b.len() && b[i] == b'(' {
+                let mut depth = 0usize;
+                while i < b.len() {
+                    if b[i] == b'(' { depth += 1; } else if b[i] == b')' { depth -= 1; }
+                    i += 1;
+                    if depth == 0 { break; }
+                }
+            }
+        }
+        if i == start { i += 1; continue; }
+        let Some(text) = compound.get(start..i) else { break; };
+        let name = text.trim_start_matches(|c| c == '.' || c == '#');
+        let named = !name.is_empty() && !name.starts_with(|c: char| c.is_ascii_digit()) && !name.contains('\\');
+        let rank = match kind {
+            b'.' if named => 0,
+            b'#' if named => 1,
+            b'[' => 2,
+            b':' if text.starts_with(":is(") || text.starts_with(":where(") => 4,
+            b'.' | b'#' | b':' => continue,
+            _ if named => 3,
+            _ => continue,
+        };
+        if best.as_ref().map(|(r, _)| rank <= *r).unwrap_or(true) { best = Some((rank, text.to_string())); }
+    }
+    best.map(|(_, text)| text)
 }
 
 /// Entrance as in the original, but starting visible. A scroll-driven animation makes its element a stacking
 /// context for good, which would trap a child's `z-index` under a sibling overlay (hero text under its
-/// gradient), so elements with such children stay still.
-fn entrance(selector: &str, layered: &str) -> String {
+/// gradient), so elements with such children stay still. `still` names parts whose children are all layered.
+fn entrance(selector: &str, layered: &str, still: &[String]) -> String {
+    let mut skip = format!(":not(:has({}))", layered);
+    if !still.is_empty() {
+        let parts: Vec<String> = still.iter().map(|p| format!("{},{} *", p, p)).collect();
+        skip.push_str(&format!(":not(:where({}))", parts.join(",")));
+    }
     format!(
-        "{}:not(:has({})){{animation:click-reveal-in linear both,click-reveal-rise linear both;animation-composition:replace,add;animation-timeline:view();animation-range:entry 0% entry 24%}}",
-        selector, layered
+        "{}{}{{animation:click-reveal-in linear both,click-reveal-rise linear both;animation-composition:replace,add;animation-timeline:view();animation-range:entry 0% entry 24%}}",
+        unless_closed(selector, false), skip
     )
 }
+
+/// More layered selectors than this would bloat every entrance rule; such a site gets no entrances.
+const MAX_LAYERED: usize = 160;
 
 /// CSS that settles script-driven reveals of `css`, to be placed after it. `marked` says that the pages use `data-reveal`.
 pub fn reveal_css(css: &str, marked: bool) -> String {
@@ -184,64 +297,105 @@ pub fn reveal_css(css: &str, marked: bool) -> String {
 
     let mut shown: Vec<(String, usize)> = Vec::new();
     let mut layered: Vec<String> = vec!["[class*=\"z-\"]".to_string(), "[style*=\"z-index\"]".to_string()];
+    let mut still: Vec<String> = Vec::new();
+    let mut by_selector: HashMap<String, Vec<&Rule>> = HashMap::new();
     for (i, rule) in rules.iter().enumerate() {
+        by_selector.entry(rule.selector.clone()).or_default().push(rule);
         if let Some(base) = without_state(&rule.selector) { shown.push((base, i)); }
-        if layered.len() < 80 && rule.decls.iter().any(|(k, v)| k == "z-index" && !v.starts_with("auto")) {
-            let last = rule.selector.rsplit(|c| matches!(c, ' ' | '>' | '+' | '~')).next().unwrap_or("");
-            if let Some(name) = last.split(|c| c == ':' || c == '[').next().unwrap_or("").rsplit('.').next() {
-                let class = format!(".{}", name);
-                if last.contains('.') && !name.is_empty() && !name.starts_with(|c: char| c.is_ascii_digit())
-                    && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') && !layered.contains(&class) {
-                    layered.push(class);
-                }
+        if !rule.decls.iter().any(|(k, v)| k == "z-index" && !v.starts_with("auto")) { continue; }
+        let at = last_compound(&rule.selector);
+        let key = match layer_key(&rule.selector[at..]) {
+            Some(key) => key,
+            None => {
+                // `.hero > *`: whatever contains or lies inside `.hero` can trap one of its children
+                let parent = rule.selector[..at].trim_end_matches(|c| matches!(c, ' ' | '>' | '+' | '~')).to_string();
+                let key = if parent.is_empty() { None } else { layer_key(&parent[last_compound(&parent)..]) };
+                if key.is_some() && !still.contains(&parent) { still.push(parent); }
+                key.unwrap_or("*".to_string())
             }
-        }
+        };
+        if !layered.contains(&key) { layered.push(key); }
     }
+    let ui = |rule: &Rule| -> bool { is_ui(rule, by_selector.get(&rule.selector).map(|v| v.as_slice()).unwrap_or(&[])) };
     let mut by_last: HashMap<String, Vec<usize>> = HashMap::new();
-    let last_part = |s: &str| -> String { s.rsplit(|c| matches!(c, ' ' | '>' | '+' | '~')).next().unwrap_or("").to_string() };
+    let last_part = |s: &str| -> String { s[last_compound(s)..].to_string() };
     for (n, (base, _)) in shown.iter().enumerate() { by_last.entry(last_part(base)).or_default().push(n); }
 
+    let entrances = layered.len() + still.len() <= MAX_LAYERED;
     let layered = layered.join(",");
     let mut fixed = String::new();
     let mut moving = String::new();
     let mut moved: Vec<String> = Vec::new();
     for rule in &rules {
-        if is_ui(rule) || without_state(&rule.selector).is_some() { continue; }
-        let hidden: Vec<&(String, String)> = rule.decls.iter().filter(|(k, v)| REVEAL_PROPS.contains(&k.as_str()) && hides(k, v)).collect();
+        if ui(rule) || without_state(&rule.selector).is_some() { continue; }
+        let mut hidden: Vec<&(String, String)> = rule.decls.iter().filter(|(k, v)| REVEAL_PROPS.contains(&k.as_str()) && hides(k, v)).collect();
         if hidden.is_empty() { continue; }
+        hidden.sort_by_key(|(k, _)| k == "pointer-events");
+        let veiled = hidden.iter().any(|(k, _)| k == "opacity" || k == "visibility");
         let waiting = waits_for_script(&rule.selector);
-        let mut reveals: Vec<&Rule> = Vec::new();
+        // A reveal that names an ancestor (`.promo.in-view .item`) speaks for the items in there only
+        let mut reveals: Vec<(String, &Rule)> = Vec::new();
+        let mut targets: Vec<String> = if waiting { vec![rule.selector.clone()] } else { Vec::new() };
         for n in by_last.get(&last_part(&rule.selector)).cloned().unwrap_or_default() {
             let (base, at) = &shown[n];
             let nested = base.strip_suffix(rule.selector.as_str()).map(|p| p.is_empty() || p.ends_with(|c| matches!(c, ' ' | '>' | '+' | '~'))).unwrap_or(false);
-            if nested && !is_ui(&rules[*at]) { reveals.push(&rules[*at]); }
+            if !nested || ui(&rules[*at]) { continue; }
+            reveals.push((base.clone(), &rules[*at]));
+            if !targets.contains(base) { targets.push(base.clone()); }
         }
-        if reveals.is_empty() && !waiting { continue; }
-        let mut body = String::new();
-        let mut fades = false;
-        for (prop, value) in hidden {
-            let end = reveals.iter().rev().find_map(|r| r.decls.iter().rev().find(|(k, _)| k == prop).map(|(_, v)| v.clone()));
-            let animated = reveals.iter().any(|r| r.decls.iter().any(|(k, _)| k == "animation" || k == "animation-name"));
-            let Some(end) = end.or(if waiting || animated { Some(settled(prop).to_string()) } else { None }) else { continue; };
-            if prop == "opacity" { fades = !is_important(value); }
-            let important = if is_important(value) && !is_important(&end) { "!important" } else { "" };
-            body.push_str(&format!("{}{}:{}{}", if body.is_empty() { "" } else { ";" }, prop, end, important));
-        }
-        if body.is_empty() { continue; }
-        let wrap = |text: String| rule.context.iter().rev().fold(text, |acc, at| format!("{}{{{}}}", at, acc));
-        let line = format!("{}\n", wrap(format!("{}{{{}}}", rule.selector, body)));
-        if !fixed.contains(&line) { fixed.push_str(&line); }
-        let own_motion = rule.decls.iter().any(|(k, _)| k.starts_with("animation"));
-        let on_marked = marked && rule.selector.contains("[data-reveal");
-        if fades && !own_motion && !on_marked && !rule.selector.contains("::") && !moved.contains(&rule.selector) {
-            moved.push(rule.selector.clone());
-            moving.push_str(&wrap(entrance(&rule.selector, &layered)));
+        let wrap = |text: String, more: &[String]| -> String {
+            let text = more.iter().rev().filter(|c| !rule.context.contains(c)).fold(text, |acc, at| format!("{}{{{}}}", at, acc));
+            rule.context.iter().rev().fold(text, |acc, at| format!("{}{{{}}}", at, acc))
+        };
+        for target in &targets {
+            let mine: Vec<&Rule> = reveals.iter().filter(|(base, _)| base == target || *base == rule.selector).map(|(_, r)| *r).collect();
+            // A reveal inside a narrower `@media` counts there only, and never as a reason to stay hidden
+            let (always, sometimes): (Vec<&Rule>, Vec<&Rule>) = mine.into_iter().partition(|r| covers(&r.context, &rule.context));
+            let sets = |r: &Rule, prop: &str| r.decls.iter().any(|(k, _)| k == prop || k == "animation" || k == "animation-name");
+            let animated = always.iter().any(|r| r.decls.iter().any(|(k, _)| k == "animation" || k == "animation-name"));
+            let mut body = String::new();
+            let mut fades = false;
+            let mut unveiled = false;
+            for (prop, value) in &hidden {
+                let end = always.iter().rev().find_map(|r| r.decls.iter().rev().find(|(k, _)| k == prop).map(|(_, v)| v.clone()));
+                let settles = if prop == "pointer-events" { unveiled } else { waiting || animated || (veiled && sometimes.iter().any(|r| sets(r, prop))) };
+                let Some(end) = end.or(if settles { Some(settled(prop).to_string()) } else { None }) else { continue; };
+                if prop == "opacity" { fades = !is_important(value); }
+                if prop == "opacity" || prop == "visibility" { unveiled = true; }
+                let important = if is_important(value) && !is_important(&end) { "!important" } else { "" };
+                body.push_str(&format!("{}{}:{}{}", if body.is_empty() { "" } else { ";" }, prop, end, important));
+            }
+            let passes_on = |body: &str| body.contains("visibility:") || body.contains("pointer-events:");
+            let mut lines: Vec<String> = Vec::new();
+            if !body.is_empty() { lines.push(wrap(format!("{}{{{}}}", unless_closed(target, passes_on(&body)), body), &[])); }
+            for reveal in &sometimes {
+                let mut kept: Vec<String> = Vec::new();
+                for (prop, value) in &hidden {
+                    let Some((_, end)) = reveal.decls.iter().rev().find(|(k, _)| k == prop) else { continue; };
+                    if is_gone(prop, end) { continue; }
+                    let important = if is_important(value) && !is_important(end) { "!important" } else { "" };
+                    kept.push(format!("{}:{}{}", prop, end, important));
+                }
+                let text = kept.join(";");
+                if !text.is_empty() { lines.push(wrap(format!("{}{{{}}}", unless_closed(target, passes_on(&text)), text), &reveal.context)); }
+            }
+            for line in lines {
+                let line = format!("{}\n", line);
+                if !fixed.contains(&line) { fixed.push_str(&line); }
+            }
+            let own_motion = rule.decls.iter().any(|(k, _)| k.starts_with("animation"));
+            let on_marked = marked && target.contains("[data-reveal");
+            let pseudo = target.contains("::") || target.ends_with(":before") || target.ends_with(":after");
+            if fades && !own_motion && !on_marked && !pseudo && !moved.contains(target) {
+                moved.push(target.clone());
+                moving.push_str(&wrap(entrance(target, &layered, &still), &[]));
+            }
         }
     }
     // AOS spreads one element's start state over several attribute selectors
-    if css.contains("[data-aos") { fixed.push_str("[data-aos]{opacity:1!important;transform:none!important}\n"); }
-    if marked { moving.push_str(&entrance("[data-reveal]", &layered)); }
-    if !moving.is_empty() {
+    if css.contains("[data-aos") { fixed.push_str(&format!("{}{{opacity:1!important;transform:none!important}}\n", unless_closed("[data-aos]", false))); }
+    if marked { moving.push_str(&entrance("[data-reveal]", &layered, &still)); }
+    if entrances && !moving.is_empty() {
         fixed.push_str(&format!(
             "@media (prefers-reduced-motion:no-preference){{@supports (animation-timeline:view()){{@keyframes click-reveal-in{{from{{opacity:.6}}}}@keyframes click-reveal-rise{{from{{translate:0 12px}}to{{translate:0 0}}}}{}}}}}\n",
             moving
@@ -250,15 +404,43 @@ pub fn reveal_css(css: &str, marked: bool) -> String {
     fixed
 }
 
-fn set_attr(tag: &str, name: &str, old: &str, new: &str) -> String {
-    for q in ['"', '\''] {
-        let from = format!("{}={}{}{}", name, q, old, q);
-        if tag.contains(&from) {
-            let to = if new.is_empty() { String::new() } else { format!("{}={}{}{}", name, q, new, q) };
-            return tag.replacen(&from, &to, 1);
+/// Give an attribute a new value, or remove it when `new` is empty.
+fn set_attr(tag: &str, name: &str, new: &str) -> String {
+    let Some((start, value, value_end, end)) = attr_span(tag, name) else { return tag.to_string(); };
+    if new.is_empty() { return format!("{}{}", &tag[..start], &tag[end..]); }
+    let q = if value_end == end { "\"" } else { &tag[value_end..end] };
+    format!("{}{}={}{}{}{}", &tag[..start], &tag[start..start + name.len()], q, new, q, &tag[end..])
+}
+
+/// Declarations of a `style` value as written. A `;` inside quotes, `url(data:...)`, or an entity ends none.
+/// Property names are lowercased, except custom properties: `--MyVar` and `--myvar` are two names.
+fn inline_decls(style: &str) -> Vec<(String, String)> {
+    let b = style.as_bytes();
+    let mut parts: Vec<&str> = Vec::new();
+    let mut start = 0usize;
+    let mut paren = 0usize;
+    let mut quote = 0u8;
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'\\' { i += 2; continue; }
+        if c == b'&' {
+            let mut e = i + 1;
+            while e < b.len() && (b[e].is_ascii_alphanumeric() || b[e] == b'#') { e += 1; }
+            if e > i + 1 && e < b.len() && b[e] == b';' { i = e + 1; continue; }
         }
+        if quote != 0 { if c == quote { quote = 0; } }
+        else if c == b'"' || c == b'\'' { quote = c; }
+        else if c == b'(' { paren += 1; }
+        else if c == b')' { paren = paren.saturating_sub(1); }
+        else if c == b';' && paren == 0 { parts.push(&style[start..i]); start = i + 1; }
+        i += 1;
     }
-    tag.to_string()
+    if start < style.len() { parts.push(&style[start..]); }
+    parts.iter().filter_map(|d| d.split_once(':')).map(|(k, v)| {
+        let k = k.trim();
+        (if k.starts_with("--") { k.to_string() } else { k.to_ascii_lowercase() }, v.trim().to_string())
+    }).collect()
 }
 
 /// Whether the element opened by the tag ending at `from` contains links or controls.
@@ -285,7 +467,7 @@ fn has_controls(html: &str, name: &str, from: usize) -> bool {
 /// Show elements whose own markup hides them until a script runs: an inline `opacity:0` start state, or
 /// Tailwind's `opacity-0 translate-y-4 transition`. Closed menus, dialogs, and stacked slides stay hidden.
 pub fn settle_hidden_markup(html: &str) -> String {
-    if !html.contains("opacity") { return html.to_string(); }
+    if !html.to_ascii_lowercase().contains("opacity") { return html.to_string(); }
     let mut out = String::with_capacity(html.len());
     let mut copied = 0usize;
     let mut pos = 0usize;
@@ -298,9 +480,9 @@ pub fn settle_hidden_markup(html: &str) -> String {
         if !html.as_bytes().get(at + 1).map(|c| c.is_ascii_alphabetic()).unwrap_or(false) { pos = at + 1; continue; }
         let Some(tag) = open_tag_at(html, at) else { break; };
         pos = at + tag.len();
-        if !tag.contains("opacity") { continue; }
-        let name = tag[1..].split(|c: char| !c.is_ascii_alphanumeric() && c != '-').next().unwrap_or("").to_ascii_lowercase();
         let low = tag.to_ascii_lowercase();
+        if !low.contains("opacity") { continue; }
+        let name = tag[1..].split(|c: char| !c.is_ascii_alphanumeric() && c != '-').next().unwrap_or("").to_ascii_lowercase();
         let class = extract_attr_value(tag, "class");
         let style = extract_attr_value(tag, "style");
         let role = extract_attr_value(tag, "role").to_ascii_lowercase();
@@ -312,7 +494,7 @@ pub fn settle_hidden_markup(html: &str) -> String {
             || matches!(state.as_str(), "closed" | "inactive") || low.contains("aria-modal") || low.contains(" popover") || low.contains(" inert")
             || low.contains(" hidden") || CLOSED_UI.iter().any(|w| class_low.contains(w)) { continue; }
 
-        let decls: Vec<(String, String)> = style.split(';').filter_map(|d| d.split_once(':')).map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string())).collect();
+        let decls = inline_decls(&style);
         let faded = decls.iter().any(|(k, v)| k == "opacity" && v.trim_end_matches('%').parse::<f64>().map(|x| x == 0.0).unwrap_or(false));
         let shifted = decls.iter().any(|(k, _)| matches!(k.as_str(), "transform" | "translate" | "scale" | "filter"));
         let layered = words.iter().any(|w| matches!(*w, "absolute" | "fixed")) || decls.iter().any(|(k, _)| k == "position");
@@ -324,7 +506,7 @@ pub fn settle_hidden_markup(html: &str) -> String {
                 let kept: Vec<String> = decls.iter()
                     .filter(|(k, v)| !(k == "opacity" || (matches!(k.as_str(), "transform" | "translate" | "scale" | "filter") && !v.contains("50%")) || k == "will-change"))
                     .map(|(k, v)| format!("{}:{}", k, v)).collect();
-                fixed = set_attr(&fixed, "style", &style, &kept.join(";"));
+                fixed = set_attr(&fixed, "style", &kept.join(";"));
             }
         }
         let shift = |w: &str| -> bool {
@@ -334,7 +516,7 @@ pub fn settle_hidden_markup(html: &str) -> String {
         if words.contains(&"opacity-0") && !hidden_part && !layered && !words.contains(&"pointer-events-none") && !words.contains(&"invisible")
             && !words.iter().any(|w| w.contains(":opacity-")) && words.iter().any(|w| w.starts_with("transition")) && words.iter().any(|w| shift(w)) {
             let kept: Vec<&str> = words.iter().filter(|w| **w != "opacity-0" && !shift(w)).copied().collect();
-            fixed = set_attr(&fixed, "class", &class, &kept.join(" "));
+            fixed = set_attr(&fixed, "class", &kept.join(" "));
         }
         if fixed != tag {
             out.push_str(&html[copied..at]);

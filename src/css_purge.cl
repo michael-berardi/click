@@ -21,9 +21,10 @@ pub struct DomTokens {
 
 /// Classes that mark a runtime state. They are missing from static HTML by design, so a selector is never
 /// dropped because of them; the rest of the selector still has to match.
-const STATE_CLASSES: [&str; 20] = [
+const STATE_CLASSES: [&str; 24] = [
     "is-visible", "in-view", "visible", "active", "open", "scrolled", "is-active", "is-open", "is-scrolled", "is-in-view",
     "inview", "is-inview", "in-viewport", "revealed", "is-revealed", "is-shown", "animated", "is-animated", "aos-init", "aos-animate",
+    "rv-in", "reveal-in", "has-entered", "is-in-viewport",
 ];
 
 /// Text of the site's local scripts, for sites that opt into JavaScript or WebAssembly. A class or id that a
@@ -34,9 +35,47 @@ pub struct ScriptRefs {
     known: Mutex<HashMap<String, bool>>,
 }
 
+/// Script text plus what its string escapes stand for: `'w-1\/2'`, `"is\x2dopen"`, `"caf\u00e9"`. The second
+/// round resolves a CSS escape inside a string, as in `querySelector('.md\\:flex')`.
+fn with_unescaped(text: String) -> String {
+    let mut out = text.clone();
+    let mut last = text;
+    for _ in 0..2 {
+        if !last.contains('\\') { break; }
+        last = unescape_js(&last);
+        out.push('\n');
+        out.push_str(&last);
+    }
+    out
+}
+
+fn unescape_js(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + 1..];
+        let Some(c) = rest.chars().next() else { break; };
+        rest = &rest[c.len_utf8()..];
+        let hex = match c {
+            'x' => rest.get(..2).map(|h| (h, 2)),
+            'u' if rest.starts_with('{') => rest.find('}').map(|e| (&rest[1..e], e + 1)),
+            'u' => rest.get(..4).map(|h| (h, 4)),
+            _ => None,
+        };
+        let decoded = hex.filter(|(h, _)| h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|(h, len)| u32::from_str_radix(h, 16).ok().and_then(|n| char::from_u32(n)).map(|ch| (ch, len)));
+        if let Some((ch, len)) = decoded { out.push(ch); rest = &rest[len..]; }
+        else if matches!(c, 'n' | 'r' | 't' | 'b' | 'f' | 'v' | '0') { out.push(' '); }
+        else if c != '\n' { out.push(c); }
+    }
+    out.push_str(rest);
+    out
+}
+
 impl ScriptRefs {
     pub fn new(text: String, binary: String) -> ScriptRefs {
-        ScriptRefs { text, binary, known: Mutex::new(HashMap::new()) }
+        ScriptRefs { text: with_unescaped(text), binary, known: Mutex::new(HashMap::new()) }
     }
 
     fn names(&self, name: &str) -> bool {
@@ -781,7 +820,7 @@ pub fn purge_css_with_scripts(css: &str, html: &str, keep_classes: &[String], sc
     }
     let mut dom = extract_dom_tokens(html);
     if let Some(refs) = scripts {
-        dom.inline_script = security::inline_scripts(html).join("\n");
+        dom.inline_script = with_unescaped(security::inline_scripts(html).join("\n"));
         dom.scripts = Some(Arc::clone(refs));
     }
     for kc in keep_classes {

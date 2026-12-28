@@ -23,7 +23,7 @@ Every build and check inspects the staged output and Worker source. Findings are
 
 ### Cache policy
 
-Files under `/_click/` are immutable for a year only when the name ends in a content hash (`style.3f2a9c1d04be.css`: eight or more hex digits with a letter and a number). Other `/_click/` files get `public, max-age=300, stale-while-revalidate=86400`. Rules in `public/_headers` override both.
+Files under `/_click/` are immutable for a year only when the name ends in a content hash (`style.3f2a9c1d04be.css`: eight or more hex digits with a letter and a number). Other `/_click/` files get `public, max-age=300, stale-while-revalidate=86400`. `Cache-Control` rules in `public/_headers` override both, in Cloudflare `_headers`, the AWS manifest, and `click serve` (which reads the project's `public/_headers` at startup). `/*` is the base, narrower rules override it, and among those the last one wins. The merged `_headers` holds at most 100 rules; hashed files without room for a rule revalidate, and more than 100 site rules fail the build. The AWS manifest takes no other header from `public/_headers`.
 
 ## Pre-Baked Wire Server (`click serve`)
 

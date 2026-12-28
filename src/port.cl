@@ -599,6 +599,11 @@ fn extract_meta_description(html: &str) -> String {
 /// Value of an attribute in one opening tag. Matches the whole attribute name (`lang` never matches
 /// `hreflang`) and reads double-quoted, single-quoted, and unquoted values. Missing or unterminated: "".
 pub fn extract_attr_value(tag: &str, attr_name: &str) -> String {
+    attr_span(tag, attr_name).map(|(_, s, e, _)| tag[s..e].to_string()).unwrap_or_default()
+}
+
+/// Where an attribute with a value sits in `tag`: start of its name, start and end of its value, and its end with quotes.
+pub fn attr_span(tag: &str, attr_name: &str) -> Option<(usize, usize, usize, usize)> {
     let b = tag.as_bytes();
     let n = b.len();
     let is_ws = |c: u8| -> bool { matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0c) };
@@ -623,7 +628,7 @@ pub fn extract_attr_value(tag: &str, attr_name: &str) -> String {
             let s = i + 1;
             i = s;
             while i < n && b[i] != q { i += 1; }
-            if i >= n { return String::new(); }
+            if i >= n { return None; }
             i += 1;
             (s, i - 1)
         } else {
@@ -632,10 +637,10 @@ pub fn extract_attr_value(tag: &str, attr_name: &str) -> String {
             (s, i)
         };
         if tag[name_s..name_e].eq_ignore_ascii_case(attr_name) {
-            return tag[val_s..val_e].to_string();
+            return Some((name_s, val_s, val_e, i));
         }
     }
-    String::new()
+    None
 }
 
 /// Opening tag starting at `start`, up to the first `>` outside quotes.
@@ -757,7 +762,7 @@ impl LayoutSet {
 
 /// Resolve a URL path reference (`../f/a.woff2`, `a.png`, `./b.css`) against the folder of `base_path`.
 /// Query and fragment stay on the result. A path cannot climb above the site root.
-fn resolve_url_path(base_path: &str, reference: &str) -> String {
+pub fn resolve_url_path(base_path: &str, reference: &str) -> String {
     let path_end = strip_query_frag(reference).len();
     let (rel, tail) = (&reference[..path_end], &reference[path_end..]);
     let mut segs: Vec<&str> = Vec::new();
@@ -1797,6 +1802,39 @@ fn escape_click_text(raw: &str) -> String {
     security::escape_html(decoded.as_str()).replace('{', "&#123;")
 }
 
+/// Links of a menu as (href, escaped label). A label inside nested markup counts, and an icon link is named by
+/// its `aria-label`, `title`, or image `alt`. The logo link home is left out: the menu has its own.
+fn menu_links(html: &str) -> Vec<(String, String)> {
+    let low = html.to_ascii_lowercase();
+    let mut links: Vec<(String, String)> = Vec::new();
+    let mut pos = 0usize;
+    while let Some(rel) = low[pos..].find("<a") {
+        let start = pos + rel;
+        pos = start + 2;
+        if !low.as_bytes().get(pos).map(|c| c.is_ascii_whitespace()).unwrap_or(false) { continue; }
+        let Some(tag) = open_tag_at(html, start) else { break; };
+        let body = start + tag.len();
+        let Some(len) = low[body..].find("</a") else { break; };
+        pos = body + len;
+        let href = security::decode_html_entities(&extract_attr_value(tag, "href")).trim().to_string();
+        if href.is_empty() || href.starts_with('#') && href.len() == 1 || href.starts_with("//") || !security::is_safe_url(&href) { continue; }
+        let mut inner = html[body..pos].to_string();
+        if href == "/" && inner.contains('<') { continue; }
+        let mut alt = String::new();
+        // Icons carry no label text, whatever their <title> says
+        while let Some(s) = inner.to_ascii_lowercase().find("<svg") {
+            let end = inner[s..].to_ascii_lowercase().find("</svg>").map(|e| s + e + 6).unwrap_or(inner.len());
+            inner = format!("{} {}", &inner[..s], &inner[end..]);
+        }
+        if let Some(s) = inner.to_ascii_lowercase().find("<img") { alt = open_tag_at(&inner, s).map(|t| extract_attr_value(t, "alt")).unwrap_or_default(); }
+        for block in ["<div", "</div", "<p", "</p", "<br", "<small", "<li"] { inner = inner.replace(block, &format!(" {}", block)); }
+        let label = [inner, extract_attr_value(tag, "aria-label"), extract_attr_value(tag, "title"), alt].iter()
+            .map(|t| escape_click_text(t)).find(|t| !t.is_empty()).unwrap_or_default();
+        if !label.is_empty() { links.push((href, label)); }
+    }
+    links
+}
+
 /// Sanitize an HTML/SVG widget inner fragment against XSS, `{expr}` injection, and wrapper-tag breakout.
 fn sanitize_widget_fragment(raw: &str, blocked_closes: &[&str]) -> String {
     let (mut frag, _, _) = sanitize_body_html(raw);
@@ -2678,27 +2716,18 @@ fn lower_interactive_widgets_ex(
                     // Clean fallback popover drawer when --no-render
                     // The source's own drawer goes: its id would be a duplicate, and `popovertarget` would open it instead
                     out = format!("{}{}{}", &out[..btn_s], trigger_btn, &out[btn_e..]);
-                    let nav = out[..btn_s].rfind("<nav").or_else(|| out[..btn_s].rfind("<header")).map(|s| out[s..btn_s].to_string()).unwrap_or_default();
+                    // The list can also follow the button in the same bar
+                    let open = |tag: &str| -> Option<usize> { out[..btn_s].rfind(&format!("<{}", tag)) };
+                    let bar_end = ["nav", "header"].iter().filter_map(|tag| {
+                        let close = format!("</{}", tag);
+                        open(tag).filter(|s| !out[*s..btn_s].contains(&close)).and_then(|_| out[btn_s..].find(&close).map(|e| btn_s + e))
+                    }).max().unwrap_or(btn_s);
+                    let nav = open("nav").or_else(|| open("header")).map(|s| out[s..bar_end].to_string()).unwrap_or_default();
                     let (rest, own_drawer) = take_element_by_id(&out, &drawer_id);
                     out = rest;
                     let mut links: Vec<(String, String)> = Vec::new();
-                    for nav_chunk in [nav.as_str(), own_drawer.as_str()] {
-                        let mut found: Vec<(String, String)> = Vec::new();
-                        let mut lp = 0;
-                        while let Some(a_rel) = nav_chunk[lp..].find("<a ") {
-                            let as_ = lp + a_rel;
-                            let Some(agt) = nav_chunk[as_..].find('>') else { break; };
-                            let ab = as_ + agt + 1;
-                            let Some(ae_rel) = nav_chunk[ab..].find("</a>") else { break; };
-                            let atag = &nav_chunk[as_..ab];
-                            let href = extract_attr_value(atag, "href");
-                            let raw_txt = nav_chunk[ab..ab + ae_rel].trim();
-                            if href.starts_with('/') && !href.starts_with("//") && security::is_safe_url(href.as_str()) && !raw_txt.is_empty() && !raw_txt.contains('<') {
-                                found.push((href, escape_click_text(raw_txt)));
-                            }
-                            lp = ab + ae_rel + 4;
-                        }
-                        if found.len() > links.len() { links = found; }
+                    for (href, label) in menu_links(&nav).into_iter().chain(menu_links(&own_drawer)) {
+                        if !links.iter().any(|(h, _)| *h == href) { links.push((href, label)); }
                     }
                     let mut list_html = String::new();
                     for (href, txt) in &links {

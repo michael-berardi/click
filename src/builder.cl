@@ -515,12 +515,12 @@ fn copy_and_audit_public_assets(
             }
         }
         let lower = rel.to_ascii_lowercase();
-        if rel == "_headers" && cfg.generate_cf_headers {
+        if rel == "_headers" {
             // Capture user-provided public/_headers so it merges into the generated Click headers (H11)
             let user_h = std::fs::read_to_string(src.as_str())
                 .map_err(|e| format!("read {}: {}", src, e))?;
             custom_headers = Some(strip_bom(user_h.as_str()).to_string());
-            continue;
+            if cfg.generate_cf_headers { continue; }
         }
 
         let dst = format!("{}/{}", out_dir, rel);
@@ -1254,6 +1254,17 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
         }
     }
 
+    let site_headers = custom_headers.as_deref().unwrap_or("");
+    let manifest_csp = if deploy_target == "aws" { Some(security::build_csp_ex(&cfg, true)) } else { None };
+    if manifest_csp.is_some() && security::has_other_headers(site_headers) {
+        all_findings.push(security::AuditFinding {
+            severity: "info".to_string(), rule: "headers-aws".to_string(),
+            message: "aws-deploy-manifest.json takes only Cache-Control from public/_headers; set other headers in CloudFront".to_string(),
+        });
+    }
+    if !cfg.generate_cf_headers && deploy_target != "aws" {
+        if let Some(f) = security::header_rules_finding(site_headers, false) { all_findings.push(f); }
+    }
     if cfg.generate_cf_headers && deploy_target != "aws" {
         let mut click_files: Vec<String> = Vec::new();
         collect_files_no_symlinks(format!("{}/_click", staging_dir).as_str(), false, &mut click_files)?;
@@ -1264,13 +1275,14 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
         std::fs::write(h_path.as_str(), cf_headers.as_bytes()).map_err(|e| format!("write _headers: {}", e))?;
     }
 
-    match crate::guards::run(project_dir, staging_dir.as_str(), &cfg) {
+    match crate::guards::run(project_dir, staging_dir.as_str(), &cfg, manifest_csp.as_deref()) {
         Ok(mut found) => all_findings.append(&mut found),
         Err(e) => { let _ = std::fs::remove_dir_all(staging_dir.as_str()); return Err(e); }
     }
 
     // Emit AWS S3 + CloudFront deployment manifest when targeting AWS (M3, E10)
-    if deploy_target == "aws" {
+    if let Some(csp) = &manifest_csp {
+        let site_cache = security::SiteCacheRules::new(site_headers, &cfg);
         let mut all_staged: Vec<String> = Vec::new();
         collect_files_no_symlinks(staging_dir.as_str(), true, &mut all_staged)?;
         let mut objects: Vec<serde_json::Value> = Vec::new();
@@ -1280,7 +1292,10 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
             if rel.ends_with(".br") || rel.ends_with(".zst") || rel.ends_with(".gz") {
                 continue;
             }
-            let cache_ctrl = security::framework_cache_control(&format!("/{}", rel)).unwrap_or("public, max-age=0, must-revalidate");
+            let cache_ctrl = match site_cache.get(&crate::guards::file_url(rel, &cfg)) {
+                Some(own) => if own.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(own) },
+                None => serde_json::Value::String(security::framework_cache_control(&format!("/{}", rel)).unwrap_or("public, max-age=0, must-revalidate").to_string()),
+            };
             objects.push(serde_json::json!({
                 "key": rel,
                 "content_type": mime_for_aws(rel),
@@ -1294,7 +1309,7 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
             "version": crate::update::VERSION,
             "target": "aws-s3-cloudfront",
             "security_headers": {
-                "Content-Security-Policy": security::build_csp_ex(&cfg, true),
+                "Content-Security-Policy": csp,
                 "Strict-Transport-Security": if !cfg.hsts { serde_json::Value::Null } else if cfg.hsts_preload { serde_json::Value::String("max-age=63072000; includeSubDomains; preload".to_string()) } else { serde_json::Value::String("max-age=31536000".to_string()) },
                 "X-Content-Type-Options": "nosniff",
                 "X-Frame-Options": "DENY",

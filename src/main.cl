@@ -43,6 +43,25 @@ fn parse_flag_str(args: &[String], flag: &str, default: &str) -> String {
     default.to_string()
 }
 
+/// The `--target` of `build` and `check`, lowercase, or "" when absent. `--target aws` and `--target=aws` both work.
+fn parse_target(args: &[String]) -> Result<String, String> {
+    let mut target = String::new();
+    let mut i: usize = 0;
+    while i < args.len() {
+        let value = if args[i] == "--target" { i += 1; args.get(i).cloned().unwrap_or_default() }
+            else if let Some(v) = args[i].strip_prefix("--target=") { v.to_string() }
+            else { i += 1; continue; };
+        i += 1;
+        let low = value.to_ascii_lowercase();
+        if value.is_empty() || value.starts_with('-') { return Err("missing value for --target (all, cloudflare, aws, local)".to_string()); }
+        if !matches!(low.as_str(), "all" | "cloudflare" | "aws" | "local") {
+            return Err(format!("unknown --target '{}'; use one of: all, cloudflare, aws, local", value));
+        }
+        target = low;
+    }
+    Ok(target)
+}
+
 fn parse_flag_all(args: &[String], flag: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut i: usize = 0;
@@ -245,11 +264,12 @@ fn main() {
         "build" => {
             let dir = first_positional(&rest, ".");
             let strict = rest.iter().any(|a| a == "--strict");
-            let target = parse_flag_str(&rest, "--target", "");
-            if !target.is_empty() && !matches!(target.to_ascii_lowercase().as_str(), "all" | "cloudflare" | "aws" | "local") {
-                eprintln!("click build: --target must be one of: all, cloudflare, aws, local");
+            let parsed = parse_target(&rest);
+            if let Err(e) = &parsed {
+                eprintln!("click build: {}", e);
                 2
             } else {
+                let target = parsed.unwrap_or_default();
                 let bopts = builder::BuildOptions {
                     fail_on_audit_error: true,
                     fail_on_warning: strict,
@@ -291,11 +311,13 @@ fn main() {
         "check" => {
             let dir = first_positional(&rest, ".");
             let strict = rest.iter().any(|a| a == "--strict");
-            let target = parse_flag_str(&rest, "--target", "");
-            if !target.is_empty() && !matches!(target.to_ascii_lowercase().as_str(), "all" | "cloudflare" | "aws" | "local") {
-                eprintln!("click check: --target must be one of: all, cloudflare, aws, local");
-                std::process::exit(2);
-            }
+            let target = match parse_target(&rest) {
+                Ok(target) => target,
+                Err(e) => {
+                    eprintln!("click check: {}", e);
+                    std::process::exit(2);
+                }
+            };
             let copts = builder::BuildOptions {
                 fail_on_audit_error: false,
                 fail_on_warning: false,
@@ -2061,7 +2083,7 @@ fn test_v060_g5_custom_headers_merge_by_path_and_name() {
         assert!(err.contains("[WARN] [headers-override]") && err.contains("Content-Security-Policy"), "{}", err);
     }
     let custom = "/*\n  X-Frame-Options: first\n  x-FRAME-options: last\n  content-security-policy: first\n  Link: a\n  Content-Security-Policy: last\n  Link: b\n/path\n  ! Referrer-Policy\n  REFERRER-policy: first\n  Referrer-Policy: last\n  X-Frame-Options: first\n  ! x-frame-options\n";
-    let (merged, _) = security::merge_cloudflare_headers(&config::SiteConfig::defaults(), custom, &[]);
+    let (merged, _) = security::cloudflare_headers_file(&config::SiteConfig::defaults(), &[], Some(custom));
     assert!(!merged.contains("first") && merged.contains("x-FRAME-options: last") && merged.contains("Content-Security-Policy: last"), "{}", merged);
     assert_eq!(merged.matches("Link: ").count(), 2);
     assert_eq!(merged.matches("! Referrer-Policy").count(), 1);
@@ -2390,9 +2412,17 @@ fn test_v070_scoped_starting_style_stays_scoped() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Drop the exception for closed dialogs and hidden parts, which every settled rule carries.
+fn without_guard(css: &str) -> String {
+    let part = port_reveal::CLOSED_PART;
+    css.replace(&format!(":not(:where({},{} *))", part, part), "").replace(&format!(":not(:where({}))", part), "")
+}
+
+fn reveal(site: &str) -> String { without_guard(&port_reveal::reveal_css(site, false)) }
+
 #[test]
 fn test_v070_reveal_css_settles_script_driven_states() {
-    let css = |site: &str| port_reveal::reveal_css(site, false);
+    let css = |site: &str| reveal(site);
     // Added state, ancestor state, attribute state, :not(), swap state, nesting, and media context
     assert!(css(".rise{opacity:0;transform:translateY(24px)}.rise.is-visible{opacity:1;transform:none}").starts_with(".rise{opacity:1;transform:none}\n"));
     assert!(css(".sec .item{opacity:0}.sec.in-view > .x{color:red}.sec.in-view .item{opacity:.9}").starts_with(".sec .item{opacity:.9}\n"));
@@ -2413,7 +2443,7 @@ fn test_v070_reveal_css_settles_script_driven_states() {
 
 #[test]
 fn test_v070_reveal_entrance_never_traps_hero_text_under_an_overlay() {
-    let css = port_reveal::reveal_css(".hero-copy{position:relative;z-index:10}.fade{position:absolute;z-index:5}.rise{opacity:0}.rise.is-visible{opacity:1}", true);
+    let css = without_guard(&port_reveal::reveal_css(".hero-copy{position:relative;z-index:10}.fade{position:absolute;z-index:5}.rise{opacity:0}.rise.is-visible{opacity:1}", true));
     let guard = ":not(:has([class*=\"z-\"],[style*=\"z-index\"],.hero-copy,.fade))";
     assert!(css.contains(&format!("[data-reveal]{}{{animation:", guard)), "{}", css);
     assert!(css.contains(&format!(".rise{}{{animation:", guard)), "{}", css);
@@ -2463,6 +2493,7 @@ fn test_v070_ported_site_keeps_animations_and_visible_content() {
         port::run_port_with_options(&src, &out, &opts).unwrap();
         builder::build_site(&out, true).unwrap();
         let html = std::fs::read_to_string(format!("{}/dist/index.html", out)).unwrap();
+        let html = without_guard(&html);
         for want in ["@property --a{", "@keyframes glow{", "@starting-style{.hero{opacity:0}}", "[data-reveal]{opacity:1;transform:none}", "@media screen and (min-width:0px)", "[data-reveal]:not(:has("] {
             assert!(html.contains(want), "'{}': missing {} in {}", from, want, html);
         }
@@ -2524,7 +2555,9 @@ fn test_v070_only_hashed_click_assets_are_immutable() {
     let aws: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{}/dist/aws-deploy-manifest.json", site)).unwrap()).unwrap();
     for o in aws["objects"].as_array().unwrap() {
         let key = o["key"].as_str().unwrap_or("");
-        if key.starts_with("_click/") { assert_eq!(o["cache_control"].as_str().unwrap_or("").contains("immutable"), security::is_content_hashed(key), "{}", key); }
+        // `/_click/*.mjs` has the site's own rule
+        if key.starts_with("_click/") && key.ends_with(".mjs") { assert_eq!(o["cache_control"].as_str(), Some("no-cache"), "{}", key); }
+        else if key.starts_with("_click/") { assert_eq!(o["cache_control"].as_str().unwrap_or("").contains("immutable"), security::is_content_hashed(key), "{}", key); }
     }
     let _ = std::fs::remove_dir_all(&site);
 }
@@ -2671,4 +2704,337 @@ fn test_v070_ported_mobile_menu_replaces_the_source_drawer() {
     cap.mobile_drawer_html = "<div id=\"mobile-menu\" class=\"open\"><button>x</button><a href=\"/b\">B</a></div>".to_string();
     let (out, _, _, _) = port::lower_interactive_widgets_ex_pub(html, Some(&cap), "/", "");
     assert!(guards::duplicate_ids(&out).is_empty() && out.contains("popover=\"auto\"") && !out.contains("class=\"hidden\""), "{}", out);
+}
+
+#[test]
+fn test_v070_reveal_states_stay_in_their_media_query() {
+    // A state inside a narrower query neither hides nor shifts content outside of it
+    let base = ".x{opacity:0;transform:translateY(9px)}.x.is-visible{opacity:1;transform:none}";
+    for (query, state) in [("(max-width:600px)", "opacity:0"), ("(prefers-reduced-motion:reduce)", "opacity:0"), ("print", "opacity:0;transform:none")] {
+        let css = reveal(&format!("{}@media {}{{.x.is-visible{{{}}}}}", base, query, state));
+        assert!(css.starts_with(".x{opacity:1;transform:none}\n") && !css.contains("opacity:0"), "{}: {}", query, css);
+    }
+    let css = reveal(&format!("{}@media (min-width:800px){{.x.is-visible{{opacity:.9}}}}", base));
+    assert!(css.starts_with(".x{opacity:1;transform:none}\n@media (min-width:800px){.x{opacity:.9}}\n"), "{}", css);
+    // Only a conditional state exists: the content still shows at every width
+    for at in ["@media (min-width:800px)", "@container (min-width:30rem)", "@media (prefers-reduced-motion:no-preference)", "@supports (scale:1)"] {
+        let css = reveal(&format!(".x{{opacity:0;transform:scale(.9)}}{}{{.x.in-view{{opacity:1;transform:none}}}}", at));
+        assert!(css.starts_with(&format!(".x{{opacity:1;transform:none}}\n{}{{.x{{opacity:1;transform:none}}}}\n", at)), "{}", css);
+    }
+    // A transform that is the look of the element, not a start state, stays outside the query
+    assert_eq!(reveal(".y{transform:rotate(3deg)}@media (min-width:9px){.y.in-view{transform:none}}"), "@media (min-width:9px){.y{transform:none}}\n");
+    // A hidden state inside a query is settled inside it, by a state from the same query or from outside
+    for css in ["@media (min-width:9px){.z{opacity:0}}.z.in-view{opacity:1}", "@media (min-width:9px){.z{opacity:0}}@media  (MIN-width:9px){.z.in-view{opacity:1}}"] {
+        assert!(reveal(css).starts_with("@media (min-width:9px){.z{opacity:1}}\n"), "{}", reveal(css));
+    }
+}
+
+#[test]
+fn test_v070_reveal_entrance_sees_layered_elements_and_ids() {
+    let fade = ".rise{opacity:0}.rise.in-view{opacity:1}";
+    for (rule, want) in [
+        (".hero h1{position:relative;z-index:2}", "h1"), ("#hero-title{z-index:2}", "#hero-title"), (".hero > button:hover{z-index:2}", "button"),
+        ("h2.title{z-index:2}", ".title"), (".hero h2#lead{z-index:2}", "#lead"), ("[data-copy=\"a b\"]{z-index:2}", "[data-copy=\"a b\"]"),
+        (".hero :is(h1, h2){z-index:2}", ":is(h1, h2)"), ("@media (min-width:9px){.hero h3{z-index:2}}", "h3"), (".hero{h4{z-index:2}}", "h4"),
+    ] {
+        let css = reveal(&format!("{}{}", rule, fade));
+        assert!(css.contains(&format!(".rise:not(:has([class*=\"z-\"],[style*=\"z-index\"],{})){{animation:", want)), "{}: {}", rule, css);
+    }
+    let css = reveal(&format!(".hero > *{{z-index:2}}{}", fade));
+    assert!(css.contains(",.hero)):not(:where(.hero,.hero *)){animation:"), "{}", css);
+    assert!(reveal(&format!("*{{z-index:2}}{}", fade)).contains(",*)){animation:"));
+    assert!(!reveal(&format!(".a{{z-index:auto}}{}", fade)).contains(",.a"));
+    // Too many layered selectors to list: no entrance rather than an incomplete list
+    let many: String = (0..200).map(|i| format!("#l{}{{z-index:1}}", i)).collect::<Vec<String>>().join("");
+    assert_eq!(reveal(&format!("{}{}", many, fade)), ".rise{opacity:1}\n");
+}
+
+#[test]
+fn test_v070_reveals_restore_pointer_events_but_open_no_closed_ui() {
+    for state in ["opacity:1;pointer-events:auto", "opacity:1"] {
+        let css = reveal(&format!(".rise{{pointer-events:none;opacity:0}}.rise.is-visible{{{}}}", state));
+        assert!(css.starts_with(".rise{opacity:1;pointer-events:auto}\n"), "{}", css);
+    }
+    assert!(reveal(".rise{opacity:0}.rise{pointer-events:none}.rise.in-view{opacity:1;pointer-events:all}").contains(".rise{pointer-events:all}\n"));
+    assert!(reveal(".a:not(.in-view){visibility:hidden;pointer-events:none}").starts_with(".a:not(.in-view){visibility:visible;pointer-events:auto}\n"));
+    for keep in [
+        ".search-box{opacity:0;pointer-events:none}.search-box.visible{opacity:1;pointer-events:auto}",
+        ".box{position:absolute}.box{opacity:0;pointer-events:none}.box.visible{opacity:1;pointer-events:auto}",
+        ".box{position:fixed}.box{opacity:0}.box.visible{opacity:1}",
+    ] { assert_eq!(reveal(keep), "", "{}", keep); }
+    // Fixed on phones only: still a reveal on wider screens
+    assert!(reveal(".b{opacity:0}@media (max-width:9px){.b{position:fixed}}.b.in-view{opacity:1}").starts_with(".b{opacity:1}\n"));
+
+    // A closed part that shares the class is left out, in the settled rule and in the entrance
+    let raw = port_reveal::reveal_css(".fade{opacity:0}.fade.visible{opacity:1}[data-aos]{opacity:0}", true);
+    for line in raw.split("}").filter(|l| l.contains(".fade") || l.contains("[data-reveal]") || l.contains("[data-aos]")) {
+        for part in ["[hidden]", "[aria-hidden=\"true\"]", "[role=\"dialog\"]", "[inert]"] { assert!(line.contains(part), "{} in {}", part, line); }
+    }
+    // Visibility and pointer events also reach through a closed parent
+    let guard = |css: &str| css.contains("canvas)):not([popover]) *))");
+    assert!(guard(&port_reveal::reveal_css(".f{visibility:hidden}.f.in-view{visibility:visible}", false)));
+    assert!(guard(&port_reveal::reveal_css(".f{opacity:0;pointer-events:none}.f.in-view{opacity:1}", false)));
+    assert!(port_reveal::reveal_css(".f::before{opacity:0}.f.in-view::before{opacity:1}", false).contains(":not([popover])))::before{opacity:1}"));
+    // An ancestor in the reveal limits it to that ancestor
+    assert!(reveal(".fade{opacity:0}.promo.in-view .fade{opacity:1}").starts_with(".promo .fade{opacity:1}\n"));
+    assert_eq!(reveal(".fade{opacity:0}#dialog.visible .fade{opacity:1}"), "");
+    // The guard survives purge and minify
+    let html = "<p class=\"fade\">x</p>";
+    let built = minify::minify_css(&css_purge::purge_css(&port_reveal::reveal_css(".fade{visibility:hidden}.fade.visible{visibility:visible}", false), html));
+    assert!(built.starts_with(".fade:not(:where(") && built.contains(":not([popover]) *)){visibility:visible}"), "{}", built);
+}
+
+#[test]
+fn test_v070_inline_settlement_keeps_custom_properties() {
+    let s = |html: &str| port_reveal::settle_hidden_markup(html);
+    assert_eq!(s("<p style=\"--MyVar:Foo;OPACITY:0;Color:red\">x</p>"), "<p style=\"--MyVar:Foo;color:red\">x</p>");
+    assert_eq!(s("<p style = \"opacity:0;color:red\">x</p>"), "<p style=\"color:red\">x</p>");
+    assert_eq!(s("<p style\n=\n'opacity:0;color:red'>x</p>"), "<p style='color:red'>x</p>");
+    assert_eq!(s("<p style=opacity:0;color:red>x</p>"), "<p style=\"color:red\">x</p>");
+    assert_eq!(s("<p class = \"a opacity-0 translate-y-4 transition\">x</p>"), "<p class=\"a transition\">x</p>");
+    assert_eq!(s("<p data-style=\"opacity:0\" style=\"opacity:0\">x</p>"), "<p data-style=\"opacity:0\" >x</p>");
+    assert_eq!(s("<p style=\"opacity:0;background:url(data:image/png;base64,AA==);--f:&quot;A&quot;\">x</p>"), "<p style=\"background:url(data:image/png;base64,AA==);--f:&quot;A&quot;\">x</p>");
+}
+
+#[test]
+fn test_v070_mobile_menu_keeps_desktop_and_drawer_links() {
+    let page = |nav: &str, drawer: &str| -> String {
+        let html = format!("<header><nav>{}<button aria-controls=\"mobile-menu\" aria-label=\"Open menu\">M</button></nav></header><div id=\"mobile-menu\">{}</div><main>x</main>", nav, drawer);
+        let out = port::lower_interactive_widgets(&html).0;
+        let at = out.find("<div class=\"click-mnav-list\">").unwrap();
+        out[at + 29..].split("</div>").next().unwrap_or("").replace(" class=\"click-mnav-link\"", "")
+    };
+    // The desktop list is longer, and the drawer has a link of its own
+    assert_eq!(page("<a href=\"/a\">A</a><a href=\"/b\">B</a><a href=\"/c\">C</a>", "<a href=\"/a\">A</a><a href=\"/book\">Book</a>"),
+        "<a href=\"/a\">A</a><a href=\"/b\">B</a><a href=\"/c\">C</a><a href=\"/book\">Book</a>");
+    // Nested labels, icon links, a `>` in an attribute, and links that leave the site
+    assert_eq!(page("<a href=\"/\"><img src=\"/l.svg\" alt=\"Logo\"></a><a\n href=\"/s\"><span>Our <b>work</b></span><svg><title>icon</title></svg></a>", "<a data-x=\"a>b\" href=\"/s\">Dup</a><a href=\"tel:+1555\" aria-label=\"Call us\"><svg></svg></a><a href=\"https://x.test/?a=1&amp;b=2\"><span>Shop</span></a><a href=\"#faq\">FAQ</a><a href=\"javascript:x()\">Bad</a><a href=\"#\">Top</a>"),
+        "<a href=\"/s\">Our work</a><a href=\"tel:+1555\">Call us</a><a href=\"https://x.test/?a=1&amp;b=2\">Shop</a><a href=\"#faq\">FAQ</a>");
+    // The desktop list may come after the button
+    let out = port::lower_interactive_widgets("<header><button aria-controls=\"mobile-menu\">M</button><nav><a href=\"/late\">Late</a></nav></header><div id=\"mobile-menu\"><a href=\"/d\">D</a></div>").0;
+    assert!(out.contains("<a href=\"/late\" class=\"click-mnav-link\">Late</a><a href=\"/d\" class=\"click-mnav-link\">D</a>"), "{}", out);
+}
+
+#[test]
+fn test_v070_wasm_guard_reads_the_policy_of_the_target() {
+    let dir = guard_site("click-v070-aws-csp", "", "");
+    put(&format!("{}/public/app/engine.wasm", dir), "x");
+    // The permissive policy is in a file that S3 and CloudFront never read
+    put(&format!("{}/public/_headers", dir), "/*\n  Content-Security-Policy: script-src 'self' 'wasm-unsafe-eval'\n");
+    put(&format!("{}/click.toml", dir), "site_url = \"https://site.test\"\n[build]\nprecompress = false\ncf_headers = false\n");
+    assert_eq!(strict_error(&dir, "cloudflare"), "");
+    let err = strict_error(&dir, "aws");
+    assert!(err.contains("[wasm-csp]") && err.contains("AWS manifest"), "{}", err);
+    put(&format!("{}/click.toml", dir), "site_url = \"https://site.test\"\n[build]\nprecompress = false\ncf_headers = false\n[security]\nwasm = true\n");
+    put(&format!("{}/public/_headers", dir), "/*\n  Content-Security-Policy: script-src 'self'\n");
+    assert_eq!(strict_error(&dir, "aws"), "");
+    assert!(strict_error(&dir, "cloudflare").contains("[wasm-csp]"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v070_wasm_guard_resolves_relative_scripts() {
+    let dir = guard_site("click-v070-rel", "allow_unsafe_scripts = true\n", "");
+    put(&format!("{}/public/engine.wasm", dir), "x");
+    put(&format!("{}/public/run.mjs", dir), "WebAssembly.instantiateStreaming(fetch('/engine.wasm'))");
+    put(&format!("{}/public/plain.js", dir), "1");
+    put(&format!("{}/public/open.html", dir), &page_with("", "<script src=\"/plain.js\"></script>"));
+    // /open may compile WebAssembly, the page that needs it may not
+    put(&format!("{}/public/_headers", dir), "/open\n  Content-Security-Policy: script-src 'self' 'wasm-unsafe-eval'\n");
+    for (file, src) in [("docs/tool.html", "../run.mjs"), ("docs/a/index.html", "../../run.mjs?v=1"), ("tool.html", "./run.mjs"), ("tool.html", "run.mjs"), ("docs/tool.html", "/docs/../run.mjs"), ("docs/tool.html", "https://site.test/run.mjs")] {
+        let path = format!("{}/public/{}", dir, file);
+        put(&path, &page_with("", &format!("<script type=\"module\" src=\"{}\"></script>", src)));
+        let err = strict_error(&dir, "cloudflare");
+        let url = file.trim_end_matches("index.html").trim_end_matches(".html");
+        assert!(err.contains(&format!("Content-Security-Policy for /{} has no", url)), "{} from {}: {}", src, file, err);
+        std::fs::remove_file(path).unwrap();
+    }
+    // The same name in another folder, on another origin, or in a template is not that script
+    for (file, body) in [("docs/tool.html", "<script src=\"./run.mjs\"></script>"), ("tool.html", "<script src=\"https://x.test/run.mjs\"></script>"), ("tool.html", "<template><script src=\"/run.mjs\"></script></template>")] {
+        let path = format!("{}/public/{}", dir, file);
+        put(&path, &page_with("", body));
+        assert!(!strict_error(&dir, "cloudflare").contains("[wasm-csp]"), "{}", body);
+        std::fs::remove_file(path).unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v070_site_cache_rules_win_everywhere() {
+    let mut cfg = config::SiteConfig::defaults();
+    cfg.site_url = "https://site.test".to_string();
+    let hashed = "_click/lib.3f2a9c1d.mjs".to_string();
+    let assets = vec![hashed.clone(), "_click/app.mjs".to_string()];
+    let urls = ["/_click/lib.3f2a9c1d.mjs", "/_click/app.mjs", "/_astro/x.js", "/"];
+    let default = [security::IMMUTABLE_CACHE, security::REVALIDATE_CACHE, security::IMMUTABLE_CACHE, "public, max-age=0, must-revalidate"];
+    // Site rules, then the policy of each URL above; "=" is Click's default and "" is no header
+    for (custom, want) in [
+        ("/x\n  X-A: 1\n", ["=", "=", "=", "="]),
+        ("/*\n  Cache-Control: no-store\n", ["no-store", "no-store", "no-store", "no-store"]),
+        ("/*\n  ! Cache-Control\n", ["", "", "", ""]),
+        ("/*\n  Cache-Control: no-store\n/_click/app.mjs\n  Cache-Control: no-cache\n", ["no-store", "no-cache", "no-store", "no-store"]),
+        ("/_click/app.mjs\n  Cache-Control: no-cache\n/*\n  Cache-Control: no-store\n", ["no-store", "no-cache", "no-store", "no-store"]),
+        ("/_click/*.mjs\n  Cache-Control: a\n/_click/*\n  Cache-Control: b\n", ["b", "b", "=", "="]),
+        ("/_click/*\n  Cache-Control: b\n/_click/*.mjs\n  Cache-Control: a\n", ["a", "a", "=", "="]),
+        ("/_click/*.mjs\n  Cache-Control: a\n/_click/lib.3f2a9c1d.mjs\n  X-Own: 1\n", ["a", "a", "=", "="]),
+        ("/_*\n  Cache-Control: a\n", ["a", "a", "a", "="]),
+        ("https://site.test/*\n  Cache-Control: a\n", ["a", "a", "a", "a"]),
+        ("/_click/:file\n  Cache-Control: a\n", ["a", "a", "=", "="]),
+    ] {
+        let (text, findings) = security::cloudflare_headers_file(&cfg, &assets, Some(custom));
+        let rules = security::SiteCacheRules::new(custom, &cfg);
+        for i in 0..urls.len() {
+            let expected = if want[i] == "=" { default[i] } else { want[i] };
+            assert_eq!(header_of(&text, urls[i]), expected, "{} with {}\n{}", urls[i], custom, text);
+            assert_eq!(rules.get(urls[i]).unwrap_or("=".to_string()), want[i], "{} with {}", urls[i], custom);
+        }
+        assert!(findings.is_empty());
+        let paths: Vec<&str> = text.lines().filter(|l| l.starts_with('/') || l.starts_with("http")).collect();
+        assert!(paths.iter().all(|p| paths.iter().filter(|q| q == &p).count() == 1), "{}", text);
+    }
+    // Sharing a path with Click's rule does not move a site rule ahead of an earlier one
+    let (text, _) = security::cloudflare_headers_file(&cfg, &assets, Some("/_*\n  X-Frame-Options: ONE\n/_click/*\n  X-Frame-Options: TWO\n"));
+    assert_eq!(security::effective_header(&text, &cfg.site_url, "/_click/app.mjs", "x-frame-options"), vec!["TWO"], "{}", text);
+
+    // `click serve` and the AWS manifest follow the same rules
+    let dir = guard_site("click-v070-own-cache", "wasm = true\n", "");
+    put(&format!("{}/public/{}", dir, hashed), "x");
+    put(&format!("{}/public/img/a.webp", dir), "x");
+    put(&format!("{}/public/bare.txt", dir), "x");
+    put(&format!("{}/src/pages/about.click", dir), &page_with("", ""));
+    put(&format!("{}/public/_headers", dir), "/_click/*\n  Cache-Control: no-store\n/about/\n  Cache-Control: private\n/bare.txt\n  ! Cache-Control\n");
+    let mut opts = builder::BuildOptions::defaults();
+    opts.deploy_target_override = "aws".to_string();
+    builder::build_site_ex(&dir, &opts).unwrap();
+    let aws: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{}/dist/aws-deploy-manifest.json", dir)).unwrap()).unwrap();
+    let object = |key: &str| -> serde_json::Value { aws["objects"].as_array().unwrap().iter().find(|o| o["key"].as_str() == Some(key)).unwrap()["cache_control"].clone() };
+    assert_eq!(object(&hashed).as_str(), Some("no-store"));
+    assert_eq!(object("about/index.html").as_str(), Some("private"));
+    assert!(object("bare.txt").is_null());
+    assert_eq!(object("img/a.webp").as_str(), Some("public, max-age=0, must-revalidate"));
+    let table = server::load_route_table(&dir).unwrap();
+    let served = |url: &str| table.routes[url].raw.headers.clone();
+    assert!(served("/_click/lib.3f2a9c1d.mjs").contains("Cache-Control: no-store\r\n") && served("/about").contains("Cache-Control: private\r\n"));
+    assert!(!served("/bare.txt").contains("Cache-Control") && served("/img/a.webp").contains("max-age=86400"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v070_header_limit_counts_site_and_click_rules() {
+    let cfg = config::SiteConfig::defaults();
+    let assets: Vec<String> = (0..150).map(|i| format!("_click/f{}.3f2a9c1d.mjs", i)).collect();
+    let site = |n: usize, global: bool| -> String {
+        let own: String = (0..n).map(|i| format!("/p{}\n  X-A: {}\n", i, i)).collect::<Vec<String>>().join("");
+        if global { format!("/*\n  X-B: 1\n{}", own) } else { own }
+    };
+    // Site rules (with or without its own /*), rules in the file, and whether it is an error
+    for (n, global, total, error) in [(0, false, 100, false), (50, false, 100, false), (97, false, 100, false), (98, false, 100, false), (99, false, 100, false), (99, true, 100, false), (100, false, 100, true), (100, true, 100, true), (180, false, 100, true)] {
+        let (text, findings) = security::cloudflare_headers_file(&cfg, &assets, Some(&site(n, global)));
+        assert_eq!(text.lines().filter(|l| l.starts_with('/')).count(), total, "{} {}", n, global);
+        assert_eq!(findings.iter().any(|f| f.rule == "headers-limit" && f.severity == "error"), error, "{} {}", n, global);
+        assert!(text.contains("\n/*\n  Content-Security-Policy: "));
+        if !error { for i in 0..n { assert!(text.contains(&format!("\n/p{}\n", i)), "site rule {} of {} is gone", i, n); } }
+    }
+    let dir = guard_site("click-v070-limit", "", "");
+    put(&format!("{}/public/_headers", dir), &site(101, false));
+    let err = builder::build_site(&dir, true).err().unwrap_or_default();
+    assert!(err.contains("[ERROR] [headers-limit] public/_headers has 101 rules"), "{}", err);
+    put(&format!("{}/click.toml", dir), "site_url = \"https://site.test\"\n[build]\nprecompress = false\ncf_headers = false\n");
+    assert!(strict_error(&dir, "cloudflare").contains("[headers-limit]"));
+    assert_eq!(strict_error(&dir, "aws"), "");
+    put(&format!("{}/public/_headers", dir), &site(100, false));
+    assert_eq!(strict_error(&dir, "cloudflare"), "");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v070_cache_rules_include_the_base_path() {
+    let dir = guard_site("click-v070-base", "wasm = true\n", "");
+    put(&format!("{}/click.toml", dir), "site_url = \"https://site.test\"\nbase_path = \"/subsite\"\n[build]\nprecompress = false\n[security]\nwasm = true\n");
+    put(&format!("{}/public/_click/app.mjs", dir), "x");
+    put(&format!("{}/public/_click/lib.3f2a9c1d.mjs", dir), "x");
+    let build = || -> String { builder::build_site(&dir, true).unwrap(); std::fs::read_to_string(format!("{}/dist/_headers", dir)).unwrap() };
+    let headers = build();
+    assert_eq!(header_of(&headers, "/subsite/_click/app.mjs"), security::REVALIDATE_CACHE, "{}", headers);
+    assert_eq!(header_of(&headers, "/subsite/_click/lib.3f2a9c1d.mjs"), security::IMMUTABLE_CACHE, "{}", headers);
+    assert!(headers.contains("\n/subsite/_click/*\n") && !headers.contains("\n/_click/"), "{}", headers);
+    put(&format!("{}/public/_headers", dir), "/subsite/_click/*\n  Cache-Control: no-store\n");
+    assert_eq!(header_of(&build(), "/subsite/_click/lib.3f2a9c1d.mjs"), "no-store");
+    assert!(server::load_route_table(&dir).unwrap().routes["/subsite/_click/app.mjs"].raw.headers.contains("no-store"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v070_purge_keeps_runtime_and_escaped_names() {
+    for state in ["rv-in", "reveal-in", "has-entered", "is-in-viewport"] {
+        let css = format!(".a.{}{{color:red}}", state);
+        assert!(css_purge::purge_css(&css, "<p class=\"a\">x</p>").contains(&css), "{}", state);
+    }
+    for (script, rule) in [
+        ("el.className='w-1\\/2'", ".w-1\\/2{color:red}"), ("c('is\\x2dopen2')", ".is-open2{color:red}"), ("c(\"caf\\u00e9\")", ".café{color:red}"),
+        ("c('\\u{63}ard')", ".card{color:red}"), ("c('\\nlate')", ".late{color:red}"), ("q('.md\\\\:flex')", ".md\\:flex{color:red}"), ("c('lo\\\nng')", ".long{color:red}"),
+    ] {
+        let refs = std::sync::Arc::new(css_purge::ScriptRefs::new(script.to_string(), String::new()));
+        assert!(css_purge::purge_css_with_scripts(rule, "<p>x</p>", &[], Some(&refs)).contains(rule), "{}", script);
+        let none = std::sync::Arc::new(css_purge::ScriptRefs::new("x".to_string(), String::new()));
+        let html = format!("<p>x</p><script>{}</script>", script);
+        assert!(css_purge::purge_css_with_scripts(rule, &html, &[], Some(&none)).contains(rule), "inline {}", script);
+        assert!(!css_purge::purge_css_with_scripts(rule, "<p>x</p>", &[], Some(&none)).contains(rule), "{}", rule);
+    }
+}
+
+#[test]
+fn test_v070_guards_read_code_not_types_or_templates() {
+    for bad in ["fetch(u, { redirect: `error` })", "init[`redirect`] = `error`", "type A = { redirect: 'error' };\nfetch(u, { redirect: 'error' })", "interface A { a: 1 }\nfetch(u,{redirect:'error'})", "const type = 1; fetch(u,{redirect:'error'})", "type A = string\nfetch(u,{redirect:'error'})", "const o = { redirect: 'error' as const };", "x({ redirect: 'error' });", "`${fetch(u,{redirect:`error`})}`"] {
+        assert!(guards::redirect_error_line(bad).is_some(), "{}", bad);
+    }
+    assert_eq!(guards::redirect_error_line("export interface A {\n redirect: 'error';\n}\nx({ redirect: 'error' })"), Some(4));
+    for ok in ["interface A { redirect: 'error' }", "export interface A<T> extends B<T> {\n  a: { b: 1 };\n  redirect: 'error'\n}", "type A = { redirect: 'error' }", "export type A<T = {}> =\n  | { redirect: 'error' }\n  | { redirect: 'manual' };", "declare const o: { redirect: 'error' };", "declare module 'x' { interface A { redirect: 'error' } }", "class A { redirect: 'error'; }", "fetch<{ redirect: 'error' }>(u)", "log(`redirect: \"error\"`)", "x({ redirect: `error${1}` })"] {
+        assert!(guards::redirect_error_line(ok).is_none(), "{}", ok);
+    }
+    for bad in ["turnstile[\"ready\"](f)", "window.turnstile?.['ready']?.(f)", "window[\"turnstile\"].ready(f)", "turnstile [ `ready` ] (f)"] {
+        assert!(guards::turnstile_ready_line(bad).is_some(), "{}", bad);
+    }
+    for ok in ["turnstile[\"render\"](f)", "log(\"turnstile\").ready(f)", "turnstile.readyState(f)", "turnstile['ready']"] {
+        assert!(guards::turnstile_ready_line(ok).is_none(), "{}", ok);
+    }
+    let dir = guard_site("click-v070-inert", "allow_unsafe_scripts = true\nforbid_ga = true\n", "");
+    let page = format!("{}/public/p.html", dir);
+    let script = "<script>turnstile.ready(f)</script>";
+    for ok in [format!("<template><div>{}</div></template>", script), format!("<template><template></template>{}</template>", script), format!("<!-- {} -->", script), "<textarea><script>turnstile.ready(f)</script></textarea>".to_string()] {
+        put(&page, &page_with("", &ok));
+        assert!(!strict_error(&dir, "").contains("[turnstile-ready]"), "{}", ok);
+    }
+    for bad in [format!("<template></template>{}", script), format!("<script>'<template>'</script>{}", script), format!("<div><template shadowrootmode=\"open\">{}</template></div>", script)] {
+        put(&page, &page_with("", &bad));
+        assert!(strict_error(&dir, "").contains("[turnstile-ready]"), "{}", bad);
+    }
+    put(&page, &page_with("", "<p>We removed gtag (the Google tag).</p>"));
+    assert_eq!(strict_error(&dir, ""), "");
+    for bad in ["<script>gtag ('config')</script>", "<script>window.gtag\n?.('config')</script>"] {
+        put(&page, &page_with("", bad));
+        assert!(strict_error(&dir, "").contains("[forbid-ga] /p.html"), "{}", bad);
+    }
+    std::fs::remove_file(&page).unwrap();
+    put(&format!("{}/public/a.js", dir), "// gtag (old)\ngtag\t('config')");
+    assert!(strict_error(&dir, "").contains("[forbid-ga] /a.js"));
+    std::fs::remove_file(format!("{}/public/a.js", dir)).unwrap();
+    for file in ["_worker.js", "_worker.ts", "_worker.js/index.js"] {
+        let path = format!("{}/{}", dir, file);
+        put(&path, "fetch(u, { redirect: `error` })");
+        assert!(strict_error(&dir, "").contains(&format!("[worker-redirect-error] {}:1", file)), "{}", file);
+        std::fs::remove_file(&path).unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v070_target_flag_is_validated() {
+    let parse = |args: &[&str]| parse_target(&args.iter().map(|a| a.to_string()).collect::<Vec<String>>());
+    assert_eq!(parse(&["site", "--strict"]).unwrap(), "");
+    for args in [&["--target", "aws"][..], &["--target=aws"][..], &["site", "--target", "AWS", "--strict"][..], &["--target=all", "--target=aws"][..]] { assert_eq!(parse(args).unwrap(), "aws"); }
+    for args in [&["--target"][..], &["--target="][..], &["--target", ""][..], &["--target", "--strict"][..], &["site", "--target"][..]] {
+        assert!(parse(args).unwrap_err().contains("missing value for --target"));
+    }
+    for args in [&["--target", "azure"][..], &["--target=azure"][..], &["--target=aws", "--target=azure"][..]] { assert!(parse(args).unwrap_err().contains("unknown --target 'azure'")); }
 }

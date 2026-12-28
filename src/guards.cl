@@ -102,7 +102,13 @@ pub fn js_code(src: &str) -> String {
             if end < n && b[end] == c { out.push(c); i = end + 1; } else { i = end; }
             continue;
         }
-        if c == b'`' { in_template = true; }
+        if c == b'`' {
+            // `error` is the same value as "error"
+            let mut j = i + 1;
+            while j < n && b[j] != b'$' && is_ident(b[j]) { j += 1; }
+            if j < n && b[j] == b'`' && j - i <= 25 { out.extend_from_slice(&b[i..=j]); i = j + 1; continue; }
+            in_template = true;
+        }
         else if c == b'{' { depth += 1; }
         else if c == b'}' {
             depth = depth.saturating_sub(1);
@@ -140,44 +146,130 @@ fn line_of(code: &str, at: usize) -> usize {
     code.as_bytes()[..at].iter().filter(|c| **c == b'\n').count() + 1
 }
 
-/// First line that calls `turnstile.ready(`.
+/// `js_code` output with TypeScript type declarations blanked: `interface`, `type X =`, and `declare`.
+fn without_types(code: &str) -> String {
+    let b = code.as_bytes();
+    let n = b.len();
+    let mut out = b.to_vec();
+    for word in ["interface", "type", "declare"] {
+        for at in word_offsets(code, word) {
+            let head = code[..at].trim_end();
+            let starts = head.is_empty() || code[head.len()..at].contains('\n') || head.ends_with(|c| matches!(c, ';' | '{' | '}'))
+                || ["export", "declare", "default"].iter().any(|w| head.ends_with(w));
+            let name = skip_ws(b, at + word.len());
+            if !starts || name >= n || !is_ident(b[name]) { continue; }
+            let mut i = name;
+            while i < n && is_ident(b[i]) { i += 1; }
+            let kind = &code[name..i];
+            let block = word == "interface" || (word == "declare" && matches!(kind, "class" | "abstract" | "module" | "namespace" | "global" | "enum"));
+            if word == "type" {
+                i = skip_ws(b, i);
+                if i < n && b[i] == b'<' {
+                    let mut depth = 0usize;
+                    while i < n {
+                        if b[i] == b'<' { depth += 1; } else if b[i] == b'>' && b[i - 1] != b'=' { depth -= 1; }
+                        i += 1;
+                        if depth == 0 { break; }
+                    }
+                    i = skip_ws(b, i);
+                }
+                if i >= n || b[i] != b'=' { continue; }
+                i += 1;
+            }
+            let from = i;
+            let mut depth = 0usize;
+            while i < n {
+                let c = b[i];
+                if matches!(c, b'{' | b'(' | b'[') { depth += 1; }
+                else if matches!(c, b'}' | b')' | b']') {
+                    if depth == 0 { break; }
+                    depth -= 1;
+                    if block && depth == 0 && c == b'}' { i += 1; break; }
+                } else if depth == 0 && c == b';' { break; }
+                else if depth == 0 && c == b'\n' && !block {
+                    let done = code[from..i].trim_end();
+                    let next = b.get(skip_ws(b, i)).copied().unwrap_or(b';');
+                    let open = done.is_empty() || done.ends_with("=>") || done.ends_with(|c| matches!(c, '=' | '|' | '&' | '?' | ':' | ',' | '<'));
+                    if !open && !matches!(next, b'|' | b'&' | b'?' | b':' | b'=' | b'>') { break; }
+                }
+                i += 1;
+            }
+            for k in at..i { if out[k] != b'\n' { out[k] = b' '; } }
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// `name` in quotes of any kind at `i`; returns the offset after it.
+fn quoted_word(b: &[u8], i: usize, name: &str) -> Option<usize> {
+    let end = i + 1 + name.len();
+    if end < b.len() && matches!(b[i], b'"' | b'\'' | b'`') && b[end] == b[i] && &b[i + 1..end] == name.as_bytes() { Some(end + 1) } else { None }
+}
+
+/// First line that calls `turnstile.ready(`, also written as `turnstile["ready"](`.
 pub fn turnstile_ready_line(src: &str) -> Option<usize> {
     if !src.contains("turnstile") || !src.contains("ready") { return None; }
     let code = js_code(src);
     let b = code.as_bytes();
     for at in word_offsets(&code, "turnstile") {
-        let mut i = skip_ws(b, at + "turnstile".len());
+        let mut i = at + "turnstile".len();
+        if i < b.len() && matches!(b[i], b'"' | b'\'' | b'`') {
+            i = skip_ws(b, i + 1);
+            if i >= b.len() || b[i] != b']' { continue; }
+            i += 1;
+        }
+        i = skip_ws(b, i);
         while i < b.len() && matches!(b[i], b'?' | b'!') { i += 1; }
-        if i >= b.len() || b[i] != b'.' { continue; }
-        i = skip_ws(b, i + 1);
-        if !b[i..].starts_with(b"ready") { continue; }
-        i = skip_ws(b, i + 5);
-        if b[i..].starts_with(b"?.") { i += 2; }
+        let dotted = i < b.len() && b[i] == b'.';
+        if dotted { i = skip_ws(b, i + 1); }
+        if i < b.len() && b[i] == b'[' {
+            let Some(end) = quoted_word(b, skip_ws(b, i + 1), "ready") else { continue; };
+            i = skip_ws(b, end);
+            if i >= b.len() || b[i] != b']' { continue; }
+            i += 1;
+        } else if dotted && b[i..].starts_with(b"ready") { i += 5; }
+        else { continue; }
+        i = skip_ws(b, i);
+        if b[i..].starts_with(b"?.") { i = skip_ws(b, i + 2); }
         if i < b.len() && b[i] == b'(' { return Some(line_of(&code, at)); }
     }
     None
 }
 
-/// First line that sets a fetch option `redirect: "error"`. Type unions and ternaries do not count.
+/// First line that sets a fetch option `redirect: "error"`. Types and ternaries do not count.
 pub fn redirect_error_line(src: &str) -> Option<usize> {
     if !src.contains("redirect") || !src.contains("error") { return None; }
-    let code = js_code(src);
+    let code = without_types(&js_code(src));
     let b = code.as_bytes();
     for at in word_offsets(&code, "redirect") {
         let before = code[..at].trim_end().as_bytes().last().copied().unwrap_or(0);
         if before == b'?' { continue; }
         let mut i = at + "redirect".len();
-        if i < b.len() && matches!(b[i], b'"' | b'\'') { i += 1; }
+        if i < b.len() && matches!(b[i], b'"' | b'\'' | b'`') { i += 1; }
         i = skip_ws(b, i);
         if i < b.len() && b[i] == b']' { i = skip_ws(b, i + 1); }
         if i >= b.len() || !matches!(b[i], b':' | b'=') { continue; }
-        i = skip_ws(b, i + 1);
-        if !(b[i..].starts_with(b"\"error\"") || b[i..].starts_with(b"'error'")) { continue; }
-        i = skip_ws(b, i + 7);
-        if i < b.len() && b[i] == b'|' { continue; }
+        let property = b[i] == b':';
+        let Some(end) = quoted_word(b, skip_ws(b, i + 1), "error") else { continue; };
+        i = skip_ws(b, end);
+        // `|` is a union; `;` after a property, or `}>`, only occurs in a type
+        if i < b.len() && (b[i] == b'|' || (property && b[i] == b';')) { continue; }
+        if property && i < b.len() && b[i] == b'}' && b.get(skip_ws(b, i + 1)).copied() == Some(b'>') { continue; }
         return Some(line_of(&code, at));
     }
     None
+}
+
+/// Whether script code calls `gtag(`, with any spacing.
+fn calls_gtag(src: &str) -> bool {
+    if !src.contains("gtag") { return false; }
+    let code = js_code(src);
+    let b = code.as_bytes();
+    word_offsets(&code, "gtag").into_iter().any(|at| {
+        let mut i = skip_ws(b, at + 4);
+        if b[i..].starts_with(b"?.") { i = skip_ws(b, i + 2); }
+        i < b.len() && b[i] == b'('
+    })
 }
 
 /// `id` values used more than once in one document, in first-seen order. `<template>` content is a separate
@@ -207,22 +299,34 @@ fn csp_allows_wasm(policy: &str) -> bool {
         .map(|d| d.iter().any(|t| t == "'wasm-unsafe-eval'" || t == "'unsafe-eval'")).unwrap_or(false)
 }
 
-/// URL path a staged HTML file is served at.
-fn html_url(rel: &str, cfg: &SiteConfig) -> String {
+/// URL path a staged file is served at.
+pub fn file_url(rel: &str, cfg: &SiteConfig) -> String {
     let path = format!("/{}", rel);
     let url = if path.ends_with("/index.html") { path[..path.len() - 10].to_string() }
         else { path.strip_suffix(".html").unwrap_or(&path).to_string() };
     format!("{}{}", cfg.base_path, url)
 }
 
-fn wasm_csp_finding(rels: &[String], staging: &str, cfg: &SiteConfig, pages: &[(String, String)]) -> Result<Option<AuditFinding>, String> {
+/// Staged file that a page's script `src` loads, or None for another origin. Relative paths start at the page.
+fn script_file(page: &str, src: &str, cfg: &SiteConfig) -> Option<String> {
+    let src = src.trim();
+    let path = src.split(|c| c == '?' || c == '#').next().unwrap_or("");
+    let path = path.strip_prefix(cfg.site_url.trim_end_matches('/')).filter(|p| p.starts_with('/')).unwrap_or(path);
+    if path.is_empty() || path.starts_with("//") || path.contains("://") { return None; }
+    let path = path.strip_prefix(cfg.base_path.as_str()).filter(|p| p.starts_with('/')).unwrap_or(path);
+    let full = crate::port::resolve_url_path(&format!("/{}", page), path);
+    Some(security::normalize_request_path(&full).unwrap_or(full).trim_start_matches('/').to_string())
+}
+
+/// `manifest_csp` is the policy of the AWS manifest. That target never reads `_headers`.
+fn wasm_csp_finding(rels: &[String], staging: &str, cfg: &SiteConfig, pages: &[(String, String)], manifest_csp: Option<&str>) -> Result<Option<AuditFinding>, String> {
     let wasm = rels.iter().find(|r| has_ext(r, &["wasm"]));
     if wasm.is_none() && cfg.wasm_scripts.is_empty() { return Ok(None); }
-    let headers = if rels.iter().any(|r| r == "_headers") { Some(read_lossy(&format!("{}/_headers", staging))?) } else { None };
+    let headers = if manifest_csp.is_none() && rels.iter().any(|r| r == "_headers") { Some(read_lossy(&format!("{}/_headers", staging))?) } else { None };
     let allows = |url: &str| -> bool {
         let policies = match &headers {
             Some(text) => security::effective_header(text, &cfg.site_url, url, "content-security-policy"),
-            None => vec![security::build_csp_ex(cfg, true)],
+            None => vec![manifest_csp.map(|p| p.to_string()).unwrap_or_else(|| security::build_csp_ex(cfg, true))],
         };
         !policies.is_empty() && policies.iter().all(|p| csp_allows_wasm(p))
     };
@@ -230,22 +334,16 @@ fn wasm_csp_finding(rels: &[String], staging: &str, cfg: &SiteConfig, pages: &[(
     let mut script_pages: Vec<String> = Vec::new();
     let mut wasm_pages: Vec<String> = Vec::new();
     for (rel, html) in pages {
-        let mut scripted = !security::inline_scripts(html).is_empty();
-        let mut loads = security::inline_scripts(html).iter().any(|s| s.contains("WebAssembly") || s.contains(".wasm"));
-        for (tag, attrs, _) in security::tokenize_open_tags(html, false) {
-            if tag != "script" { continue; }
-            let Some((_, src)) = attrs.iter().find(|(k, _)| k == "src") else { continue; };
-            scripted = true;
-            let path = security::decode_html_entities(src);
-            let path = path.split(|c| c == '?' || c == '#').next().unwrap_or("");
-            let local = path.strip_prefix(cfg.base_path.as_str()).unwrap_or(path).trim_start_matches('/');
-            if rels.iter().any(|r| r == local) {
-                let js = read_lossy(&format!("{}/{}", staging, local))?;
-                if js.contains("WebAssembly") || js.contains(".wasm") { loads = true; }
-            }
+        let scripts = security::live_scripts(html);
+        let mut loads = false;
+        for (src, inline) in &scripts {
+            let names_wasm = |js: &str| js.contains("WebAssembly") || js.contains(".wasm");
+            if names_wasm(inline) { loads = true; }
+            let Some(local) = script_file(rel, src, cfg) else { continue; };
+            if rels.contains(&local) && names_wasm(&read_lossy(&format!("{}/{}", staging, local))?) { loads = true; }
         }
-        if loads { wasm_pages.push(html_url(rel, cfg)); }
-        if scripted { script_pages.push(html_url(rel, cfg)); }
+        if loads { wasm_pages.push(file_url(rel, cfg)); }
+        if !scripts.is_empty() { script_pages.push(file_url(rel, cfg)); }
     }
     if script_pages.is_empty() { script_pages.push(format!("{}/", cfg.base_path)); }
     let blocked: Option<String> = if wasm_pages.is_empty() {
@@ -254,8 +352,9 @@ fn wasm_csp_finding(rels: &[String], staging: &str, cfg: &SiteConfig, pages: &[(
         wasm_pages.into_iter().find(|u| !allows(u))
     };
     Ok(blocked.map(|url| warn("wasm-csp", format!(
-        "{}: the Content-Security-Policy for {} has no 'wasm-unsafe-eval' in script-src, so browsers refuse to compile WebAssembly; set security.wasm = true or add it to public/_headers",
-        wasm.map(|w| format!("/{}", w)).unwrap_or_else(|| "security.wasm_scripts".to_string()), url
+        "{}: the Content-Security-Policy for {} has no 'wasm-unsafe-eval' in script-src, so browsers refuse to compile WebAssembly; set security.wasm = true{}",
+        wasm.map(|w| format!("/{}", w)).unwrap_or_else(|| "security.wasm_scripts".to_string()), url,
+        if manifest_csp.is_some() { " (the AWS manifest does not use public/_headers for this)" } else { " or add it to public/_headers" }
     ))))
 }
 
@@ -264,7 +363,7 @@ const SCRIPT_EXTS: [&str; 8] = ["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "
 /// Cloudflare Worker and Pages Functions source files of a project.
 fn worker_files(project_dir: &str, findings: &mut Vec<AuditFinding>) -> Vec<String> {
     let mut files: Vec<String> = Vec::new();
-    for dir in ["src/worker", "src/edge", "worker", "functions"] {
+    for dir in ["src/worker", "src/edge", "worker", "functions", "_worker.js"] {
         let root = format!("{}/{}", project_dir, dir);
         if !std::path::Path::new(&root).is_dir() { continue; }
         if let Err(e) = crate::builder::collect_files_no_symlinks(root.as_str(), false, &mut files) {
@@ -272,8 +371,10 @@ fn worker_files(project_dir: &str, findings: &mut Vec<AuditFinding>) -> Vec<Stri
         }
     }
     for ext in SCRIPT_EXTS {
-        let path = format!("{}/src/worker.{}", project_dir, ext);
-        if std::path::Path::new(&path).is_file() { files.push(path); }
+        for name in ["src/worker", "_worker"] {
+            let path = format!("{}/{}.{}", project_dir, name, ext);
+            if std::path::Path::new(&path).is_file() { files.push(path); }
+        }
     }
     files.retain(|f| has_ext(f, &SCRIPT_EXTS) && !f.contains("/node_modules/") && !f.contains(".test.") && !f.contains(".spec."));
     files.sort();
@@ -281,7 +382,8 @@ fn worker_files(project_dir: &str, findings: &mut Vec<AuditFinding>) -> Vec<Stri
 }
 
 /// Run every guard on `staging` (the output about to be published) and the Worker source in `project_dir`.
-pub fn run(project_dir: &str, staging: &str, cfg: &SiteConfig) -> Result<Vec<AuditFinding>, String> {
+/// `manifest_csp`: see `wasm_csp_finding`.
+pub fn run(project_dir: &str, staging: &str, cfg: &SiteConfig, manifest_csp: Option<&str>) -> Result<Vec<AuditFinding>, String> {
     let mut findings: Vec<AuditFinding> = Vec::new();
     let mut files: Vec<String> = Vec::new();
     crate::builder::collect_files_no_symlinks(staging, true, &mut files)?;
@@ -300,7 +402,7 @@ pub fn run(project_dir: &str, staging: &str, cfg: &SiteConfig) -> Result<Vec<Aud
                 let more = if dups.len() > 8 { format!(" and {} more", dups.len() - 8) } else { String::new() };
                 findings.push(warn("duplicate-id", format!("/{}: {}{}", rel, list.join(", "), more)));
             }
-            if security::inline_scripts(&html).iter().any(|s| turnstile_ready_line(s).is_some()) {
+            if security::live_scripts(&html).iter().any(|(_, s)| turnstile_ready_line(s).is_some()) {
                 findings.push(warn("turnstile-ready", turnstile_message(&format!("/{} inline script", rel))));
             }
             pages.push((rel.clone(), html));
@@ -314,8 +416,11 @@ pub fn run(project_dir: &str, staging: &str, cfg: &SiteConfig) -> Result<Vec<Aud
             }
         }
         if cfg.forbid_ga && (rel == "_headers" || has_ext(rel, &["html", "htm", "js", "mjs", "css", "json", "xml", "svg", "txt", "webmanifest", "wasm"])) {
-            let text = read_lossy(&path)?.to_ascii_lowercase();
-            let gtag = text.match_indices("gtag(").any(|(at, _)| at == 0 || !is_ident(text.as_bytes()[at - 1]));
+            let source = read_lossy(&path)?;
+            let text = source.to_ascii_lowercase();
+            let gtag = text.match_indices("gtag(").any(|(at, _)| at == 0 || !is_ident(text.as_bytes()[at - 1]))
+                || (has_ext(rel, &["js", "mjs"]) && calls_gtag(&source))
+                || (has_ext(rel, &["html", "htm"]) && security::inline_scripts(&source).iter().any(|s| calls_gtag(s)));
             let hit = ["googletagmanager", "google-analytics"].iter().find(|t| text.contains(**t)).copied()
                 .or(if gtag { Some("gtag(") } else { None });
             if let Some(token) = hit {
@@ -323,7 +428,7 @@ pub fn run(project_dir: &str, staging: &str, cfg: &SiteConfig) -> Result<Vec<Aud
             }
         }
     }
-    if let Some(f) = wasm_csp_finding(&rels, staging, cfg, &pages)? { findings.push(f); }
+    if let Some(f) = wasm_csp_finding(&rels, staging, cfg, &pages, manifest_csp)? { findings.push(f); }
 
     for file in worker_files(project_dir, &mut findings) {
         if let Some(line) = redirect_error_line(&read_lossy(&file)?) {

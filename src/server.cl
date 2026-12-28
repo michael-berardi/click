@@ -190,6 +190,13 @@ pub fn load_route_table(project_dir: &str) -> Result<RouteTable, String> {
     collect_dist_files(&dist_dir, &mut files);
     let mut routes: HashMap<String, Arc<PrebuiltRoute>> = HashMap::new();
     let mut ram = 0usize;
+    // The site's own cache rules count here as they do on Cloudflare
+    let own_headers = format!("{}/{}/_headers", project_dir, cfg.public_dir);
+    let own_headers = match fs::symlink_metadata(own_headers.as_str()) {
+        Ok(meta) if meta.is_file() => fs::read_to_string(own_headers.as_str()).map_err(|e| format!("read {}: {}", own_headers, e))?,
+        _ => String::new(),
+    };
+    let site_cache = security::SiteCacheRules::new(own_headers.trim_start_matches('\u{feff}'), &cfg);
     for full in &files {
         if full.ends_with("/_headers") || full.ends_with("/click-manifest.json") { continue; }
         if let Some((base, ext)) = full.rsplit_once('.') {
@@ -205,8 +212,10 @@ pub fn load_route_table(project_dir: &str) -> Result<RouteTable, String> {
             let hex = std::crypto::sha256::file(full.as_str()).map_err(|e| format!("{}: {}", full, e))?;
             format!("W/\"{}\"", &hex[..32])
         } else { security::weak_etag(&raw.body) };
-        raw.headers = format!("Content-Type: {}\r\nCache-Control: {}\r\nVary: Accept-Encoding\r\nETag: {}\r\nAccept-Ranges: bytes\r\n",
-                              content_type_for(url), cache_control_for(url), etag);
+        let cache = site_cache.get(&crate::guards::file_url(url.trim_start_matches('/'), &cfg)).unwrap_or_else(|| cache_control_for(url).to_string());
+        let cache = if cache.is_empty() { cache } else { format!("Cache-Control: {}\r\n", cache) };
+        raw.headers = format!("Content-Type: {}\r\n{}Vary: Accept-Encoding\r\nETag: {}\r\nAccept-Ranges: bytes\r\n",
+                              content_type_for(url), cache, etag);
         ram += raw.headers.len();
         let br = sidecar(full, "br", "br", &raw.headers, &mut ram)?;
         let zstd = sidecar(full, "zst", "zstd", &raw.headers, &mut ram)?;
