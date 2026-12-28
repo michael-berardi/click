@@ -8,6 +8,7 @@ mod css_purge;
 mod minify;
 mod port;
 mod port_render;
+mod port_shader;
 mod scaffold;
 mod security;
 mod server;
@@ -1148,4 +1149,122 @@ fn test_v030_widget_css_balanced_braces() {
     }
     assert_eq!(depth, 0, "unclosed brace in generated widget CSS:\n{}", css);
     assert!(css.contains(".click-stage-video{"), "stage video CSS missing");
+}
+
+#[test]
+fn test_zero_js_shader_stage_adapter() {
+    // MF1 + MF2 + SF1: UTF-8 inside stage, multi-class, unquoted class=s, and HTML comments
+    let utf8_stage = "<!-- <div class=\"stage-bg\">commented</div> --><div class=\"stage-bg extra\" aria-hidden=\"true\"><b>Né — 🌊</b><canvas data-engine=\"three.js\" width=\"1920\" height=\"1080\"></canvas></div><main><canvas id=\"chart\"></canvas><p>Café</p></main>";
+    let (rep, ok) = port_shader::replace_stage_canvas(utf8_stage, "stage-bg", "<div class=\"click-sh\"></div>");
+    assert!(ok, "multi-class stage must match and inject atomically");
+    assert!(rep.contains("<div class=\"click-sh\"></div>"), "shader HTML must be injected into multi-class stage");
+    assert!(rep.contains("<b>Né — 🌊</b>"), "UTF-8 inside stage must survive without panic");
+    assert!(!rep.contains("data-engine=\"three.js\""), "stage canvas must be stripped");
+    assert!(rep.contains("<canvas id=\"chart\"></canvas>"), "unrelated chart canvas outside stage must stay untouched");
+
+    // Unquoted class=s support + comment immunity
+    let unquoted = "<!-- <div class=bg> --><div class=bg><canvas></canvas></div><canvas id=\"keep\"></canvas>";
+    let (rep2, ok2) = port_shader::replace_stage_canvas(unquoted, "bg", "<div class=\"ok\"></div>");
+    assert!(ok2 && rep2.contains("<div class=\"ok\"></div>") && rep2.contains("<canvas id=\"keep\"></canvas>"));
+
+    // Unmatched class never strips anything
+    let (rep3, ok3) = port_shader::replace_stage_canvas("<div class=\"other\"><canvas></canvas></div>", "stage-bg", "<div class=\"x\"></div>");
+    assert!(!ok3 && rep3.contains("<canvas></canvas>"));
+
+    // MF3: Symlink escape rejection
+    let sym_base = "/tmp/click-test-shader-sym";
+    let sym_target = "/tmp/click-test-shader-sym-ext";
+    let _ = std::fs::remove_dir_all(sym_base);
+    let _ = std::fs::remove_dir_all(sym_target);
+    std::fs::create_dir_all(&format!("{}/public", sym_base)).unwrap();
+    std::fs::create_dir_all(sym_target).unwrap();
+    let _ = std::process::Command::new("ln").args(["-s", sym_target, &format!("{}/public/_click", sym_base)]).status();
+    assert!(port_shader::check_no_symlink_ancestors(sym_base, "public/_click/stage-band-50.webp").is_err(), "symlinked public/_click must fail closed");
+    assert!(port_shader::capture_and_adapt_shader_stage("https://example.com/", sym_base, "stage-bg").is_none(), "capture must fail closed on symlinked public/_click");
+    let _ = std::fs::remove_dir_all(sym_base);
+    let _ = std::fs::remove_dir_all(sym_target);
+
+    // Defense-in-depth scheme rejection
+    assert!(port_shader::capture_and_adapt_shader_stage("file:///etc/passwd", "/tmp", "").is_none());
+    assert!(port_shader::capture_and_adapt_shader_stage("javascript:alert(1)", "/tmp", "").is_none());
+
+    // MF4: Non-ocean orange moving-squares canvas must NOT get caustics or bubbles!
+    let w: usize = 64;
+    let h: usize = 36;
+    let mut orange_f0 = vec![0u8; w * h * 3];
+    let mut orange_f1 = vec![0u8; w * h * 3];
+    for y in 0..h {
+        for x in 0..w {
+            let p = (y * w + x) * 3;
+            orange_f0[p] = 240; orange_f0[p + 1] = 120; orange_f0[p + 2] = 20;
+            orange_f1[p] = 240; orange_f1[p + 1] = 120; orange_f1[p + 2] = 20;
+            if x >= 10 && x < 24 && y >= 10 && y < 22 {
+                orange_f0[p] = 255; orange_f0[p + 1] = 255; orange_f0[p + 2] = 255;
+            }
+            if x >= 22 && x < 36 && y >= 10 && y < 22 {
+                orange_f1[p] = 255; orange_f1[p + 1] = 255; orange_f1[p + 2] = 255;
+            }
+        }
+    }
+    let om0 = port_shader::analyze_rgb24_frame(&orange_f0, w, h);
+    let om1 = port_shader::analyze_rgb24_frame(&orange_f1, w, h);
+    let (td_orange, specks_orange) = port_shader::measure_temporal_motion(&[orange_f0, orange_f1], w, h);
+    assert!(!port_shader::detect_organic_caustics(&[om0, om1], td_orange), "orange hard-edged moving squares must not trigger organic caustics");
+    assert!(!specks_orange, "large moving white square must not trigger pinpoint bubble particles");
+
+    // MF5: Forward crossfade loop blends tail smoothly into head (zero reverse!)
+    let mut seq: Vec<Vec<u8>> = Vec::new();
+    for f in 0..16u8 {
+        seq.push(vec![f * 10; 12]);
+    }
+    let xf = port_shader::build_forward_xfade_frames(&seq, 4);
+    assert_eq!(xf.len(), 12, "16 frames with xfade=4 must yield 12 seamless frames");
+    // Frame 0 blends tail frame 12 (120) -> head frame 0 (0) with alpha=1/5 => 96
+    assert_eq!(xf[0][0], 96, "first frame must smoothly blend tail into head");
+
+    // Scroll-driven shader compilation + GPU translate3d caustics + reduced-motion static + CSS purge/minify/CSP audit
+    let bands = vec![
+        port_shader::ShaderBand {
+            pct: 0,
+            stops: [(10, 39, 56), (10, 37, 53), (9, 35, 50), (9, 32, 47), (8, 30, 44)],
+            accent: (44, 165, 235),
+            caustic_energy: 0.40,
+            surface_glow: 0.85,
+            residual_rel: String::new(),
+            residual_strength: 0.0,
+        },
+        port_shader::ShaderBand {
+            pct: 50,
+            stops: [(9, 29, 37), (9, 28, 36), (9, 28, 35), (8, 25, 32), (7, 22, 29)],
+            accent: (95, 235, 160),
+            caustic_energy: 1.45,
+            surface_glow: 0.15,
+            residual_rel: "/_click/stage-band-50.webp".to_string(),
+            residual_strength: 0.86,
+        },
+        port_shader::ShaderBand {
+            pct: 100,
+            stops: [(12, 42, 60), (12, 40, 57), (11, 38, 54), (10, 35, 50), (10, 33, 47)],
+            accent: (48, 170, 235),
+            caustic_energy: 0.55,
+            surface_glow: 0.90,
+            residual_rel: String::new(),
+            residual_strength: 0.0,
+        },
+    ];
+    let res = port_shader::build_scroll_shader_stage(&bands, 0.22, true, true, true);
+    assert_eq!(res.mode, "scroll-shader");
+    assert!(!res.needs_media_csp);
+    assert!(res.css.contains("translate3d(1024px,0,0)"), "caustics must animate via GPU compositor translate3d");
+    assert!(!res.css.contains("background-position:"), "caustics must not repaint background-position");
+    assert!(res.css.contains("@media (prefers-reduced-motion:reduce){.click-sh,.click-sh-caustic,.click-sh-band"), "reduced motion must stop scroll-driven stage & band animations too");
+    assert!(res.html.contains("click-sh-band-1"));
+
+    let full_html = format!("<!doctype html><html lang=\"en\"><head><title>T</title><meta name=\"description\" content=\"D\"><style>{}</style></head><body><div class=\"stage-bg\">{}</div><main><h1>Hi</h1></main></body></html>", res.css, res.html);
+    let purged = css_purge::purge_css(res.css.as_str(), full_html.as_str());
+    assert!(purged.contains("@property --cs-0") && purged.contains("click-sh-dive") && purged.contains("click-sh-ca-a") && purged.contains("click-sh-b-1"));
+    let min_css = minify::minify_css(purged.as_str());
+    assert!(min_css.contains("data:image/svg+xml") && min_css.contains("@property --cs-0"));
+    let findings = security::audit_html("/", full_html.as_str(), 1000, &config::SiteConfig::defaults());
+    assert!(findings.is_empty(), "shader stage must pass strict zero-JS audit: {:?}", findings);
 }

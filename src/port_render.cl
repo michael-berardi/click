@@ -221,6 +221,15 @@ fn run_clackium_eval(url: &str, mobile: bool, script: &str) -> Option<String> {
 
 const DESKTOP_PROBE_JS: &str = r##"
 (async () => {
+  // 0. Ensure y=0 and wait one frame BEFORE snapshotting true unscrolled nav & link classes!
+  window.scrollTo(0, 0);
+  window.dispatchEvent(new Event("scroll"));
+  await new Promise(r => requestAnimationFrame(() => setTimeout(r, 40)));
+  const initNav = document.querySelector("header nav, nav, header");
+  const initNavCls = initNav ? new Set(Array.from(initNav.classList)) : new Set();
+  const initNavLinks = initNav ? Array.from(initNav.querySelectorAll("a[class]")) : [];
+  const initLinkCls = initNavLinks.map(a => a.className);
+
   // 1. Trigger any visibility-gated islands (e.g. client:visible) cleanly
   const lazyEls = Array.from(document.querySelectorAll("astro-island[client=\"visible\"], [role=\"tablist\"], [role=\"status\"], [data-armed], [data-in]"));
   for (const el of lazyEls) {
@@ -321,11 +330,11 @@ const DESKTOP_PROBE_JS: &str = r##"
   window.scrollTo(0, 0);
   window.dispatchEvent(new Event("scroll"));
   await new Promise(r => setTimeout(r, 60));
-  const nav = document.querySelector("header nav, nav, header");
-  const navBeforeCls = nav ? new Set(Array.from(nav.classList)) : new Set();
+  const nav = initNav || document.querySelector("header nav, nav, header");
+  const navBeforeCls = initNav ? initNavCls : (nav ? new Set(Array.from(nav.classList)) : new Set());
   const navSel = nav && nav.classList.length > 0 ? "." + nav.classList[0] : (nav ? nav.tagName.toLowerCase() : "");
-  const navLinks = nav ? Array.from(nav.querySelectorAll("a[class]")) : [];
-  const beforeLinkCls = navLinks.map(a => a.className);
+  const navLinks = initNav ? initNavLinks : (nav ? Array.from(nav.querySelectorAll("a[class]")) : []);
+  const beforeLinkCls = initNav ? initLinkCls : navLinks.map(a => a.className);
   window.scrollTo(0, 140);
   window.dispatchEvent(new Event("scroll"));
   await new Promise(r => setTimeout(r, 120));
@@ -355,7 +364,22 @@ const DESKTOP_PROBE_JS: &str = r##"
   }
   window.scrollTo(0, 0);
   window.dispatchEvent(new Event("scroll"));
-  await new Promise(r => setTimeout(r, 60));
+  for (let w = 0; w < 8; w++) {
+    await new Promise(r => setTimeout(r, 50));
+    const navClean = !nav || navAdded.every(c => !nav.classList.contains(c));
+    const linksClean = navLinks.every((a, idx) => a.className === beforeLinkCls[idx]);
+    if (window.scrollY === 0 && navClean && linksClean) break;
+    window.scrollTo(0, 0);
+    window.dispatchEvent(new Event("scroll"));
+  }
+  if (nav) {
+    for (const c of navAdded) {
+      if (!navBeforeCls.has(c)) nav.classList.remove(c);
+    }
+  }
+  for (let i = 0; i < navLinks.length; i++) {
+    if (navLinks[i].className !== beforeLinkCls[i]) navLinks[i].className = beforeLinkCls[i];
+  }
 
   // 5. Capture accordion expanded content (button[aria-expanded][aria-controls] inside main)
   const accordions = [];
@@ -439,7 +463,20 @@ const DESKTOP_PROBE_JS: &str = r##"
   const copyButtons = document.querySelectorAll("button[data-copy]").length;
   const controlledInputs = hasCalcInputs ? document.querySelectorAll("main input[type=\"number\"], main input[type=\"range\"]").length : 0;
 
-  // CRITICAL (R4): Strip scroll-triggered `data-open` RIGHT BEFORE serializing body HTML (after all scroll probes finished!)
+  // Restore y=0 scroll position & unscrolled nav state AFTER all interactive/accordion/preset probes finished!
+  window.scrollTo(0, 0);
+  window.dispatchEvent(new Event("scroll"));
+  await new Promise(r => setTimeout(r, 80));
+  if (nav) {
+    for (const c of navAdded) {
+      if (!navBeforeCls.has(c)) nav.classList.remove(c);
+    }
+  }
+  for (let i = 0; i < navLinks.length; i++) {
+    if (navLinks[i].className !== beforeLinkCls[i]) navLinks[i].className = beforeLinkCls[i];
+  }
+
+    // CRITICAL (R4): Strip scroll-triggered `data-open` RIGHT BEFORE serializing body HTML (after all scroll probes finished!)
   document.querySelectorAll("[data-open]").forEach(el => {
     if (el.hasAttribute("data-armed") || el.querySelector("li[data-in]")) {
       el.removeAttribute("data-open");

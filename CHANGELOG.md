@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0 (2026-12-28)
+
+- **Zero-JS GPU Shader & Canvas Stage Adapter (`src/port_shader.cl`)**: Replaces the old static `y=0` 8fps ping-pong WebP capture with a generic, signal-driven multi-depth shader adapter. Probes fixed decorative WebGL/2D `<canvas>` backdrops across 7 scroll depths and temporal frames, then compiles scroll-reactive shaders into zero-JS `@property` + `animation-timeline: scroll(root)` 5-stop vertical depth/hue gradients, crisp scroll-keyed spatial residual overlays (preserving localized blooms, floor ridges, and resting shapes), dual-layer GPU-composited (`translate3d`) broad-ribbon caustics tinted dynamically from the captured accent hue, and signal-gated ambient particles/shadow sweeps — with full static `prefers-reduced-motion: reduce` fallback and zero inert `<canvas>` residue.
+- **True Seamless Forward Crossfade Loops**: Non-scroll-reactive single-scene `<canvas>` stages now compile to 30-frame tail-to-head crossfaded forward loops (`build_forward_xfade_frames`) instead of reversing ping-pong loops.
+- **Security & Correctness Hardening (`src/port_shader.cl`, `src/port_render.cl`, `src/port.cl`)**: Byte-safe UTF-8 stage matching (supports quoted, unquoted, and multi-class stage selectors while ignoring HTML comments), atomic canvas stripping + stage injection, fail-closed symlink-ancestor validation before writing shader assets, sandboxed Chromium probing (`chromiumSandbox: true`) targeting the exact detected stage class, and true `y=0` navbar snapshot/restoration preventing scrolled header classes from leaking into ported subpages.
+- **Test Suite**: Expanded to 27 unit and adversarial security tests covering UTF-8 stage safety, symlink rejection, non-ocean canvas signal gating, forward crossfade blending, GPU `translate3d` caustics, and strict zero-JS CSS purge/minify/CSP verification.
+
 ## 0.3.0 (2026-12-27)
 
 ### Added
