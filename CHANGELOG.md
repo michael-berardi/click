@@ -1,10 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.7.1 (2026-12-28)
 
-### Fixed
-- **Build folders left on disk (`src/builder.cl`)**: a build that fails while writing no longer leaves its `dist.<pid>.<n>.staging` folder, and each build removes the `.staging` and `.prev` folders of builds that were killed. Every one of them could hold a full copy of `public/`. Folders of a build that is still running stay.
-- **`public/` on APFS, Btrfs, and XFS**: built with a Clack whose `std::fs::copy` shares blocks, copied binary and media assets take no extra space in `dist/`.
+- With `security.allow_payment = true`, Click sends `Cross-Origin-Opener-Policy: same-origin-allow-popups` so embedded checkout and wallet popups stay connected to their opener. The default remains `same-origin`.
+- `click port` and `click check` flag possible payment integrations and suggest settings for scripts, frames, and form redirects without granting permissions. The `payment-policy` finding in `click check` is informational, even with `--strict`.
+- Failed builds remove their `.staging` directory. New builds clear stale `.staging` and `.prev` directories left by interrupted builds without disturbing active builds.
+- On APFS, Btrfs, and XFS, Clack builds with block-sharing `std::fs::copy` can share storage between binary and media assets in `public/` and `dist/`.
 
 ## 0.7.0 (2026-12-28)
 
@@ -36,7 +37,7 @@
 ## 0.5.1 (2026-12-28)
 
 ### Changed
-- Renamed macOS release binaries from `click-darwin-arm64` / `click-darwin-x86_64` to `click-macos-arm64` / `click-macos-x86_64` and labeled macOS downloads explicitly as Apple Silicon (`arm64`) and Apple Intel (`x86_64`).
+- Renamed the binaries to `click-macos-arm64` (macOS Apple Silicon) and `click-macos-x86_64` (macOS Apple Intel).
 
 ## 0.5.0 (2026-12-28)
 
