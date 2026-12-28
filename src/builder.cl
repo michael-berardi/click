@@ -236,13 +236,17 @@ fn compile_single_page(
     if let Some(style_list) = doc.frontmatter.get("styles") {
         for raw_name in style_list.split(',') {
             let nm = raw_name.trim();
-            if nm.is_empty() || nm.contains('/') || nm.contains('\\') || nm.contains("..") {
+            if nm.is_empty() {
                 continue;
             }
-            if let Some(css_chunk) = style_map.get(nm) {
-                if !css_chunk.trim().is_empty() {
-                    ctx.add_style(css_chunk.as_str());
-                }
+            if nm.contains('/') || nm.contains('\\') || nm.contains("..") {
+                return Err(format!("{}: unsafe style name '{}'", pf, nm));
+            }
+            let Some(css_chunk) = style_map.get(nm) else {
+                return Err(format!("{}: style '{}' not found in {}/styles", pf, nm, cfg.src_dir));
+            };
+            if !css_chunk.trim().is_empty() {
+                ctx.add_style(css_chunk.as_str());
             }
         }
     } else if !global_css.trim().is_empty() {
@@ -423,11 +427,13 @@ pub fn build_site_opts(project_dir: &str, fail_on_audit_error: bool, publish_out
     global_style_files.sort();
     let mut global_css = String::new();
     let mut style_map_raw: HashMap<String, String> = HashMap::new();
+    let styles_prefix = format!("{}/", styles_dir.trim_end_matches('/'));
     for sf in &global_style_files {
         if sf.ends_with(".css") {
             if let Ok(c) = std::fs::read_to_string(sf.as_str()) {
-                if let Some(fname) = std::path::Path::new(sf.as_str()).file_name().and_then(|x| x.to_str()) {
-                    style_map_raw.insert(fname.to_string(), c.clone());
+                let rel_key = sf.strip_prefix(styles_prefix.as_str()).unwrap_or(sf.as_str());
+                if !rel_key.contains('/') {
+                    style_map_raw.insert(rel_key.to_string(), c.clone());
                 }
                 global_css.push_str(c.as_str());
                 global_css.push('\n');

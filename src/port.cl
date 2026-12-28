@@ -688,23 +688,27 @@ fn strip_unsafe_attrs(html: &str) -> String {
 
 /// Generic Zero-JS Interactive Lowering: converts detected client widgets into pure CSS/HTML primitives.
 fn find_enclosing_div_open(html: &str, pos: usize) -> Option<(usize, usize)> {
-    // Walk backwards from `pos` to locate the enclosing `<div ...>` opening tag.
+    // Walk backwards from `pos` using pure ASCII byte comparisons (UTF-8 boundary safe!).
     let bytes = html.as_bytes();
-    let mut i = pos;
+    let mut i = std::cmp::min(pos, bytes.len());
     let mut depth: isize = 0;
     while i > 0 {
         i -= 1;
         if bytes[i] == b'<' {
-            let tail = &html[i..];
-            let lower_tail = if tail.len() >= 6 { tail[..6].to_ascii_lowercase() } else { tail.to_ascii_lowercase() };
-            if lower_tail.starts_with("</div") {
-                depth += 1;
-            } else if lower_tail.starts_with("<div") {
-                let next_b = tail.as_bytes().get(4).copied().unwrap_or(b' ');
-                if next_b == b' ' || next_b == b'>' || next_b == b'\t' || next_b == b'\n' || next_b == b'/' {
+            if i + 5 <= bytes.len() && bytes[i..i + 5].eq_ignore_ascii_case(b"</div") {
+                let next_b = bytes.get(i + 5).copied().unwrap_or(b'>');
+                if next_b == b' ' || next_b == b'>' || next_b == b'\t' || next_b == b'\n' || next_b == b'\r' {
+                    depth += 1;
+                }
+            } else if i + 4 <= bytes.len() && bytes[i..i + 4].eq_ignore_ascii_case(b"<div") {
+                let next_b = bytes.get(i + 4).copied().unwrap_or(b' ');
+                if next_b == b' ' || next_b == b'>' || next_b == b'\t' || next_b == b'\n' || next_b == b'\r' || next_b == b'/' {
                     if depth == 0 {
                         if let Some(gt) = html[i..].find('>') {
-                            return Some((i, i + gt + 1));
+                            let end = i + gt + 1;
+                            if end <= pos {
+                                return Some((i, end));
+                            }
                         }
                         return None;
                     }
@@ -765,6 +769,28 @@ fn strip_tags_plain(s: &str) -> String {
     out.split_whitespace().collect::<Vec<&str>>().join(" ")
 }
 
+/// Escape plain text for safe HTML + Click template output (strips tags, decodes entities once, escapes HTML & `{`).
+fn escape_click_text(raw: &str) -> String {
+    let plain = strip_tags_plain(raw);
+    let decoded = security::decode_html_entities(plain.as_str());
+    security::escape_html(decoded.as_str()).replace('{', "&#123;")
+}
+
+/// Sanitize an HTML/SVG widget inner fragment against XSS, `{expr}` injection, and wrapper-tag breakout.
+fn sanitize_widget_fragment(raw: &str, blocked_closes: &[&str]) -> String {
+    let (mut frag, _, _) = sanitize_body_html(raw);
+    for close in blocked_closes {
+        let lower_c = close.to_ascii_lowercase();
+        loop {
+            let fl = frag.to_ascii_lowercase();
+            let Some(p) = fl.find(lower_c.as_str()) else { break; };
+            let end = std::cmp::min(frag.len(), p + close.len());
+            frag = format!("{}{}", &frag[..p], &frag[end..]);
+        }
+    }
+    frag
+}
+
 fn extract_a11y_toggle_label(dialog_html: &str, key: &str, default_label: &str) -> String {
     let pat = format!("data-a11y-toggle=\"{}\"", key);
     let txt = extract_inner_between(dialog_html, pat.as_str(), "</button>");
@@ -779,12 +805,13 @@ fn extract_a11y_btn_label(dialog_html: &str, attr_pat: &str, default_label: &str
 /// Deprioritize large decorative `loading="eager"` images (width > 96, no explicit fetchpriority)
 /// when a page has multiple eager images so preloaded primary webfonts and LCP paint first.
 fn hint_secondary_eager_images(html: &str) -> String {
-    if html.matches("loading=\"eager\"").count() < 3 {
+    let html_l = html.to_ascii_lowercase();
+    if html_l.matches("loading=\"eager\"").count() < 3 {
         return html.to_string();
     }
     let mut out = String::with_capacity(html.len() + 128);
     let mut pos: usize = 0;
-    while let Some(rel) = html[pos..].find("<img ") {
+    while let Some(rel) = html_l[pos..].find("<img ") {
         let s = pos + rel;
         out.push_str(&html[pos..s]);
         let Some(gt_rel) = html[s..].find('>') else {
@@ -795,8 +822,8 @@ fn hint_secondary_eager_images(html: &str) -> String {
         let tag_l = tag.to_ascii_lowercase();
         let w_val: usize = extract_attr_value(tag, "width").parse().unwrap_or(0);
         if tag_l.contains("loading=\"eager\"") && !tag_l.contains("fetchpriority=") && w_val > 96 {
-            let patched = tag.replacen("loading=\"eager\"", "loading=\"eager\" fetchpriority=\"low\"", 1);
-            out.push_str(patched.as_str());
+            out.push_str("<img fetchpriority=\"low\" ");
+            out.push_str(&tag[5..]);
         } else {
             out.push_str(tag);
         }
@@ -822,16 +849,18 @@ pub fn lower_interactive_widgets(html: &str) -> (String, String, usize) {
                 continue;
             };
             let Some(gt_rel) = out[btn_s..].find('>') else { break; };
-            let Some(btn_e_rel) = out[btn_s..].find("</button>") else { break; };
-            let btn_e = btn_s + btn_e_rel + 9;
-            if pos >= btn_s + gt_rel + 1 {
+            let body_s = btn_s + gt_rel + 1;
+            if pos >= body_s {
                 scan = pos + 14;
                 continue;
             }
-            let open_tag = &out[btn_s..btn_s + gt_rel + 1];
-            let inner = out[btn_s + gt_rel + 1..btn_s + btn_e_rel].to_string();
+            let Some(btn_e_rel) = out[body_s..].find("</button>") else { break; };
+            let btn_e = body_s + btn_e_rel + 9;
+            let open_tag = &out[btn_s..body_s];
+            let inner = &out[body_s..body_s + btn_e_rel];
             let cls = sanitize_attr_token_list(extract_attr_value(open_tag, "class").as_str());
-            let lbl_text = if inner.trim().is_empty() { "Accessibility Options".to_string() } else { inner };
+            let clean_txt = escape_click_text(inner);
+            let lbl_text = if clean_txt.is_empty() { "Accessibility Options".to_string() } else { clean_txt };
             let replacement = format!(
                 "<label for=\"click-a11y-open\" class=\"{} cursor-pointer\" role=\"button\" tabindex=\"0\">{}</label>",
                 cls, lbl_text
@@ -842,7 +871,6 @@ pub fn lower_interactive_widgets(html: &str) -> (String, String, usize) {
         }
 
         if a11y_triggers > 0 {
-            // Parse localized copy from existing `<dialog id="a11y-dialog">...</dialog>` if present, and remove dead JS dialog
             let mut title_txt = "Accessibility Options".to_string();
             let mut close_txt = "Close".to_string();
             let mut size_lbl = "Text size".to_string();
@@ -858,57 +886,61 @@ pub fn lower_interactive_widgets(html: &str) -> (String, String, usize) {
             let mut stmt_txt = "Accessibility statement".to_string();
 
             if let Some(d_pos) = out.find("<dialog id=\"a11y-dialog\"") {
-                if let Some(d_end_rel) = out[d_pos..].find("</dialog>") {
-                    let d_end = d_pos + d_end_rel + 9;
-                    let d_html = out[d_pos..d_end].to_string();
-                    let t = extract_inner_between(d_html.as_str(), "id=\"a11y-dialog-title\"", "</h2>");
-                    if !t.is_empty() { title_txt = t; }
-                    close_txt = extract_a11y_btn_label(d_html.as_str(), "data-a11y-close", "Close");
-                    let sl = extract_inner_between(d_html.as_str(), "id=\"a11y-size-label\"", "</p>");
-                    if !sl.is_empty() { size_lbl = sl; }
-                    sz_norm = extract_a11y_btn_label(d_html.as_str(), "data-a11y-text-btn=\"normal\"", "Normal");
-                    sz_lg = extract_a11y_btn_label(d_html.as_str(), "data-a11y-text-btn=\"lg\"", "Large");
-                    sz_xl = extract_a11y_btn_label(d_html.as_str(), "data-a11y-text-btn=\"xl\"", "Larger");
-                    sw_contrast = extract_a11y_toggle_label(d_html.as_str(), "contrast", "High contrast");
-                    sw_motion = extract_a11y_toggle_label(d_html.as_str(), "motion", "Reduce motion");
-                    sw_links = extract_a11y_toggle_label(d_html.as_str(), "links", "Underline links");
-                    sw_spacing = extract_a11y_toggle_label(d_html.as_str(), "spacing", "Readable spacing");
-                    reset_txt = extract_a11y_btn_label(d_html.as_str(), "data-a11y-reset", "Reset to defaults");
-                    if let Some(ap) = d_html.find("class=\"a11y-link\"") {
-                        if let Some(a_s) = d_html[..ap].rfind("<a ") {
-                            if let Some(a_gt) = d_html[a_s..].find('>') {
-                                if let Some(a_e) = d_html[a_s..].find("</a>") {
-                                    let href = extract_attr_value(&d_html[a_s..a_s + a_gt + 1], "href");
-                                    if is_safe_asset_path(href.as_str()) {
-                                        stmt_href = href;
+                if let Some(d_gt) = out[d_pos..].find('>') {
+                    let d_body = d_pos + d_gt + 1;
+                    if let Some(d_end_rel) = out[d_body..].find("</dialog>") {
+                        let d_end = d_body + d_end_rel + 9;
+                        let d_html = out[d_pos..d_end].to_string();
+                        let t = extract_inner_between(d_html.as_str(), "id=\"a11y-dialog-title\"", "</h2>");
+                        if !t.is_empty() { title_txt = t; }
+                        close_txt = extract_a11y_btn_label(d_html.as_str(), "data-a11y-close", "Close");
+                        let sl = extract_inner_between(d_html.as_str(), "id=\"a11y-size-label\"", "</p>");
+                        if !sl.is_empty() { size_lbl = sl; }
+                        sz_norm = extract_a11y_btn_label(d_html.as_str(), "data-a11y-text-btn=\"normal\"", "Normal");
+                        sz_lg = extract_a11y_btn_label(d_html.as_str(), "data-a11y-text-btn=\"lg\"", "Large");
+                        sz_xl = extract_a11y_btn_label(d_html.as_str(), "data-a11y-text-btn=\"xl\"", "Larger");
+                        sw_contrast = extract_a11y_toggle_label(d_html.as_str(), "contrast", "High contrast");
+                        sw_motion = extract_a11y_toggle_label(d_html.as_str(), "motion", "Reduce motion");
+                        sw_links = extract_a11y_toggle_label(d_html.as_str(), "links", "Underline links");
+                        sw_spacing = extract_a11y_toggle_label(d_html.as_str(), "spacing", "Readable spacing");
+                        reset_txt = extract_a11y_btn_label(d_html.as_str(), "data-a11y-reset", "Reset to defaults");
+                        if let Some(ap) = d_html.find("class=\"a11y-link\"") {
+                            if let Some(a_s) = d_html[..ap].rfind("<a ") {
+                                if let Some(a_gt) = d_html[a_s..].find('>') {
+                                    let a_body = a_s + a_gt + 1;
+                                    if let Some(a_e_rel) = d_html[a_body..].find("</a>") {
+                                        let href = extract_attr_value(&d_html[a_s..a_body], "href");
+                                        if is_safe_asset_path(href.as_str()) {
+                                            stmt_href = href;
+                                        }
+                                        let txt = strip_tags_plain(&d_html[a_body..a_body + a_e_rel]);
+                                        if !txt.is_empty() { stmt_txt = txt; }
                                     }
-                                    let txt = strip_tags_plain(&d_html[a_s + a_gt + 1..a_s + a_e]);
-                                    if !txt.is_empty() { stmt_txt = txt; }
                                 }
                             }
                         }
+                        out = format!("{}{}", &out[..d_pos], &out[d_end..]);
                     }
-                    out = format!("{}{}", &out[..d_pos], &out[d_end..]);
                 }
             }
 
             let a11y_modal_html = format!(
                 "<input type=\"checkbox\" id=\"click-a11y-open\" class=\"sr-only\" aria-label=\"{}\"/><div id=\"click-a11y-dialog\" class=\"click-a11y-modal\" role=\"dialog\" aria-modal=\"true\" aria-labelledby=\"click-a11y-title\"><label for=\"click-a11y-open\" class=\"click-a11y-backdrop\"><span class=\"sr-only\">{}</span></label><form class=\"a11y-dialog click-a11y-form\" action=\"#\"><input type=\"radio\" name=\"click-a11y-size\" id=\"a11y-size-normal\" class=\"sr-only\" checked/><input type=\"radio\" name=\"click-a11y-size\" id=\"a11y-size-lg\" class=\"sr-only\"/><input type=\"radio\" name=\"click-a11y-size\" id=\"a11y-size-xl\" class=\"sr-only\"/><input type=\"checkbox\" id=\"a11y-contrast\" class=\"sr-only\"/><input type=\"checkbox\" id=\"a11y-motion\" class=\"sr-only\"/><input type=\"checkbox\" id=\"a11y-underline\" class=\"sr-only\"/><input type=\"checkbox\" id=\"a11y-spacing\" class=\"sr-only\"/><div class=\"a11y-panel\"><div class=\"a11y-row\"><h2 id=\"click-a11y-title\">{}</h2><label for=\"click-a11y-open\" class=\"a11y-btn click-a11y-close\" role=\"button\" tabindex=\"0\">{}</label></div><div role=\"group\" aria-labelledby=\"click-a11y-size-label\"><p id=\"click-a11y-size-label\">{}</p><div class=\"a11y-sizes\"><label for=\"a11y-size-normal\" class=\"a11y-btn click-a11y-sz-normal\">{}</label><label for=\"a11y-size-lg\" class=\"a11y-btn click-a11y-sz-lg\">{}</label><label for=\"a11y-size-xl\" class=\"a11y-btn click-a11y-sz-xl\">{}</label></div></div><label for=\"a11y-contrast\" class=\"a11y-switch click-a11y-sw-contrast\"><span>{}</span><span class=\"a11y-knob\" aria-hidden=\"true\"></span></label><label for=\"a11y-motion\" class=\"a11y-switch click-a11y-sw-motion\"><span>{}</span><span class=\"a11y-knob\" aria-hidden=\"true\"></span></label><label for=\"a11y-underline\" class=\"a11y-switch click-a11y-sw-underline\"><span>{}</span><span class=\"a11y-knob\" aria-hidden=\"true\"></span></label><label for=\"a11y-spacing\" class=\"a11y-switch click-a11y-sw-spacing\"><span>{}</span><span class=\"a11y-knob\" aria-hidden=\"true\"></span></label><div class=\"a11y-row\"><button type=\"reset\" class=\"a11y-btn\">{}</button><a class=\"a11y-link\" href=\"{}\">{}</a></div></div></form></div>",
-                security::escape_html(title_txt.as_str()),
-                security::escape_html(close_txt.as_str()),
-                security::escape_html(title_txt.as_str()),
-                security::escape_html(close_txt.as_str()),
-                security::escape_html(size_lbl.as_str()),
-                security::escape_html(sz_norm.as_str()),
-                security::escape_html(sz_lg.as_str()),
-                security::escape_html(sz_xl.as_str()),
-                security::escape_html(sw_contrast.as_str()),
-                security::escape_html(sw_motion.as_str()),
-                security::escape_html(sw_links.as_str()),
-                security::escape_html(sw_spacing.as_str()),
-                security::escape_html(reset_txt.as_str()),
-                security::escape_html(stmt_href.as_str()),
-                security::escape_html(stmt_txt.as_str())
+                escape_click_text(title_txt.as_str()),
+                escape_click_text(close_txt.as_str()),
+                escape_click_text(title_txt.as_str()),
+                escape_click_text(close_txt.as_str()),
+                escape_click_text(size_lbl.as_str()),
+                escape_click_text(sz_norm.as_str()),
+                escape_click_text(sz_lg.as_str()),
+                escape_click_text(sz_xl.as_str()),
+                escape_click_text(sw_contrast.as_str()),
+                escape_click_text(sw_motion.as_str()),
+                escape_click_text(sw_links.as_str()),
+                escape_click_text(sw_spacing.as_str()),
+                escape_click_text(reset_txt.as_str()),
+                security::escape_html(stmt_href.as_str()).replace('{', "&#123;"),
+                escape_click_text(stmt_txt.as_str())
             );
             out.push_str(a11y_modal_html.as_str());
             extra_css.push_str(A11Y_ZERO_JS_DIALOG_CSS);
@@ -922,8 +954,10 @@ pub fn lower_interactive_widgets(html: &str) -> (String, String, usize) {
         while let Some(b_rel) = out[scan..].find("<button") {
             let btn_s = scan + b_rel;
             let Some(gt_rel) = out[btn_s..].find('>') else { break; };
-            let Some(btn_e_rel) = out[btn_s..].find("</button>") else { break; };
-            let open_tag = &out[btn_s..btn_s + gt_rel + 1];
+            let body_s = btn_s + gt_rel + 1;
+            let Some(btn_e_rel) = out[body_s..].find("</button>") else { break; };
+            let btn_e = body_s + btn_e_rel + 9;
+            let open_tag = &out[btn_s..body_s];
             let al = extract_attr_value(open_tag, "aria-label").to_ascii_lowercase();
             let cls_raw_l = extract_attr_value(open_tag, "class").to_ascii_lowercase();
             let is_mq_pause = (al.contains("pause") && (al.contains("scroll") || al.contains("marquee") || al.contains("list")))
@@ -932,7 +966,7 @@ pub fn lower_interactive_widgets(html: &str) -> (String, String, usize) {
                 || cls_raw_l.split_whitespace().any(|c| c == "cm-pause" || c.contains("marquee-pause"));
             if is_mq_pause {
                 let cls = sanitize_attr_token_list(extract_attr_value(open_tag, "class").as_str());
-                let inner = out[btn_s + gt_rel + 1..btn_s + btn_e_rel].to_string();
+                let inner = sanitize_widget_fragment(&out[body_s..body_s + btn_e_rel], &["</label>", "</span>"]);
                 let play_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><polygon points=\"6 3 20 12 6 21 6 3\"></polygon></svg>";
                 let lbl = format!(
                     "<label for=\"click-marquee-pause\" class=\"{} click-mq-btn\" title=\"Pause or resume scrolling\" role=\"button\" tabindex=\"0\"><span class=\"sr-only\">Pause or resume scrolling</span><span class=\"click-mq-ico-pause\">{}</span><span class=\"click-mq-ico-play\" aria-hidden=\"true\">{}</span></label>",
@@ -942,16 +976,16 @@ pub fn lower_interactive_widgets(html: &str) -> (String, String, usize) {
                 if let Some((row_s, row_e)) = find_enclosing_div_open(out.as_str(), btn_s) {
                     let row_open = add_class_to_open_tag(&out[row_s..row_e], "click-mq-row");
                     let between = out[row_e..btn_s].to_string();
-                    let after = out[btn_s + btn_e_rel + 9..].to_string();
+                    let after = out[btn_e..].to_string();
                     out = format!("{}{}{}{}{}{}", &out[..row_s], row_open, cb_html, between, lbl, after);
                 } else {
-                    out = format!("{}{}{}{}", &out[..btn_s], cb_html, lbl, &out[btn_s + btn_e_rel + 9..]);
+                    out = format!("{}{}{}{}", &out[..btn_s], cb_html, lbl, &out[btn_e..]);
                 }
                 extra_css.push_str(MARQUEE_ZERO_JS_CSS);
                 count += 1;
                 break;
             }
-            scan = btn_s + btn_e_rel + 9;
+            scan = btn_e;
         }
     }
 
@@ -959,192 +993,206 @@ pub fn lower_interactive_widgets(html: &str) -> (String, String, usize) {
     if out.contains("role=\"tablist\"") && out.contains("role=\"tab\"") {
         if let Some(tl_pos) = out.find("role=\"tablist\"") {
             if let Some(tl_open) = out[..tl_pos].rfind("<div") {
-                if let Some(tl_close_rel) = out[tl_open..].find("</div>") {
-                    let tl_end = tl_open + tl_close_rel + 6;
-                    let tablist_html = out[tl_open..tl_end].to_string();
-                    let mut tabs: Vec<(String, String, String, String)> = Vec::new();
-                    let mut p = 0;
-                    while let Some(b_rel) = tablist_html[p..].find("<button") {
-                        let bs = p + b_rel;
-                        let Some(gt_rel) = tablist_html[bs..].find('>') else { break; };
-                        let Some(be_rel) = tablist_html[bs..].find("</button>") else { break; };
-                        let open_tag = &tablist_html[bs..bs + gt_rel + 1];
-                        let label_txt = tablist_html[bs + gt_rel + 1..bs + be_rel].trim().to_string();
-                        let tid = extract_attr_value(open_tag, "id");
-                        let ctrl = sanitize_attr_token_list(extract_attr_value(open_tag, "aria-controls").as_str());
-                        let cls = sanitize_attr_token_list(extract_attr_value(open_tag, "class").as_str());
-                        if !ctrl.is_empty() && ctrl.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
-                            tabs.push((tid, ctrl, cls, label_txt));
-                        }
-                        p = bs + be_rel + 9;
-                    }
-                    if tabs.len() >= 2 {
-                        let mut radios = String::new();
-                        let mut labels_html = String::new();
-                        let tl_head = &tablist_html[..tablist_html.find('>').unwrap_or(0) + 1];
-                        let tl_cls = sanitize_attr_token_list(extract_attr_value(tl_head, "class").as_str());
-                        let tl_aria = sanitize_single_line(extract_attr_value(tl_head, "aria-label").as_str());
-                        labels_html.push_str(&format!("<div role=\"radiogroup\" aria-label=\"{}\" class=\"{}\">", tl_aria, tl_cls));
-
-                        // Emit base rules BEFORE checked rules for clean cascade ordering
-                        extra_css.push_str(".click-tab-lbl{cursor:pointer;display:inline-flex;align-items:center;justify-content:center;min-width:44px}\n");
-                        extra_css.push_str(".click-tab-radio ~ * [role=\"tabpanel\"]{opacity:0!important;visibility:hidden!important;pointer-events:none!important;transition:opacity 240ms ease}\n");
-                        extra_css.push_str(".click-tab-radio ~ figure [data-click-exhibit]{opacity:0!important;visibility:hidden!important;pointer-events:none!important;transition:opacity 280ms ease,transform 280ms ease}\n");
-                        extra_css.push_str(".click-cap-stack{display:grid}\n");
-                        extra_css.push_str(".click-cap-stack > [data-click-caption]{grid-area:1/1;opacity:0!important;visibility:hidden!important;pointer-events:none!important;transition:opacity 220ms ease}\n");
-
-                        for (idx, (_tid, ctrl, cls, label_txt)) in tabs.iter().enumerate() {
-                            let rid = format!("click-tab-radio-{}", idx);
-                            let checked = if idx == 0 { " checked" } else { "" };
-                            radios.push_str(&format!(
-                                "<input type=\"radio\" name=\"click-tabs-0\" id=\"{}\" class=\"sr-only click-tab-radio\"{} aria-label=\"{}\"/>",
-                                rid, checked, sanitize_single_line(label_txt.as_str())
-                            ));
-                            labels_html.push_str(&format!(
-                                "<label for=\"{}\" class=\"{} click-tab-lbl\" data-tab-idx=\"{}\">{}</label>",
-                                rid, cls, idx, label_txt
-                            ));
-                            extra_css.push_str(&format!(
-                                "#click-tab-radio-{}:checked ~ [role=\"radiogroup\"] label[for=\"click-tab-radio-{}\"]{{color:var(--text-primary,#f8fafc);border-bottom-color:var(--accent-primary,#0ea5e9);background:transparent}}\n",
-                                idx, idx
-                            ));
-                            extra_css.push_str(&format!(
-                                "#click-tab-radio-{}:checked ~ * #{}{{opacity:1!important;visibility:visible!important;pointer-events:auto!important;transform:none!important}}\n",
-                                idx, ctrl
-                            ));
-                            extra_css.push_str(&format!(
-                                "#click-tab-radio-{}:checked ~ figure [data-click-exhibit=\"{}\"]{{opacity:1!important;visibility:visible!important;pointer-events:auto!important;transform:none!important}}\n",
-                                idx, idx
-                            ));
-                            extra_css.push_str(&format!(
-                                "#click-tab-radio-{}:checked ~ figure [data-click-caption=\"{}\"]{{opacity:1!important;visibility:visible!important;pointer-events:auto!important}}\n",
-                                idx, idx
-                            ));
-                        }
-                        labels_html.push_str("</div>");
-
-                        let mut after_tl = out[tl_end..].to_string();
-
-                        // Collect panel headings & links so synthesized captions stay accurate across tabs
-                        let mut panel_info: Vec<(String, String, String)> = Vec::new();
-                        for (_tid, ctrl, _cls, label_txt) in &tabs {
-                            let id_needle = format!("id=\"{}\"", ctrl);
-                            let mut h3_txt = label_txt.clone();
-                            let mut href_val = String::new();
-                            let mut link_txt = String::new();
-                            if let Some(pp) = after_tl.find(id_needle.as_str()) {
-                                let p_chunk_end = std::cmp::min(after_tl.len(), pp + 1600);
-                                let mut pe = p_chunk_end;
-                                while pe < after_tl.len() && !after_tl.is_char_boundary(pe) { pe += 1; }
-                                let chunk = &after_tl[pp..pe];
-                                if let Some(hs) = chunk.find("<h3") {
-                                    if let Some(hgt) = chunk[hs..].find('>') {
-                                        if let Some(he) = chunk[hs..].find("</h3>") {
-                                            let t = strip_tags_plain(&chunk[hs + hgt + 1..hs + he]);
-                                            if !t.is_empty() { h3_txt = t; }
-                                        }
-                                    }
-                                }
-                                if let Some(as_) = chunk.find("<a ") {
-                                    if let Some(agt) = chunk[as_..].find('>') {
-                                        if let Some(ae) = chunk[as_..].find("</a>") {
-                                            let atag = &chunk[as_..as_ + agt + 1];
-                                            let h = extract_attr_value(atag, "href");
-                                            if is_safe_asset_path(h.as_str()) {
-                                                href_val = h;
-                                                link_txt = chunk[as_ + agt + 1..as_ + ae].trim().to_string();
-                                            }
-                                        }
-                                    }
-                                }
+                if let Some(tl_gt) = out[tl_open..].find('>') {
+                    let tl_body = tl_open + tl_gt + 1;
+                    if let Some(tl_close_rel) = out[tl_body..].find("</div>") {
+                        let tl_end = tl_body + tl_close_rel + 6;
+                        let tablist_html = out[tl_open..tl_end].to_string();
+                        let mut tabs: Vec<(String, String, String, String)> = Vec::new();
+                        let mut p = 0;
+                        while let Some(b_rel) = tablist_html[p..].find("<button") {
+                            let bs = p + b_rel;
+                            let Some(gt_rel) = tablist_html[bs..].find('>') else { break; };
+                            let body_s = bs + gt_rel + 1;
+                            let Some(be_rel) = tablist_html[body_s..].find("</button>") else { break; };
+                            let open_tag = &tablist_html[bs..body_s];
+                            let label_txt = strip_tags_plain(&tablist_html[body_s..body_s + be_rel]);
+                            let tid = extract_attr_value(open_tag, "id");
+                            let ctrl = sanitize_attr_token_list(extract_attr_value(open_tag, "aria-controls").as_str());
+                            let cls = sanitize_attr_token_list(extract_attr_value(open_tag, "class").as_str());
+                            if !ctrl.is_empty() && ctrl.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+                                tabs.push((tid, ctrl, cls, label_txt));
                             }
-                            panel_info.push((h3_txt, href_val, link_txt));
+                            p = body_s + be_rel + 9;
                         }
+                        if tabs.len() >= 2 {
+                            let mut radios = String::new();
+                            let mut labels_html = String::new();
+                            let tl_head = &tablist_html[..tl_gt + 1];
+                            let tl_cls = sanitize_attr_token_list(extract_attr_value(tl_head, "class").as_str());
+                            let tl_aria = escape_click_text(extract_attr_value(tl_head, "aria-label").as_str());
+                            labels_html.push_str(&format!("<div role=\"radiogroup\" aria-label=\"{}\" class=\"{}\">", tl_aria, tl_cls));
 
-                        if let Some(fig_s) = after_tl.find("<figure") {
-                            if let Some(fig_e_rel) = after_tl[fig_s..].find("</figure>") {
-                                let mut fig = after_tl[fig_s..fig_s + fig_e_rel + 9].to_string();
-                                let mut ex_idx: usize = 0;
-                                let mut scan_pos: usize = 0;
-                                let mut identity_tabs: Vec<usize> = Vec::new();
-                                while ex_idx < tabs.len() {
-                                    if let Some(da_rel) = fig[scan_pos..].find("data-active=\"") {
-                                        let abs = scan_pos + da_rel;
-                                        // Peek exhibit content to detect non-browser / identity exhibit for lens accent
-                                        let peek_end = std::cmp::min(fig.len(), abs + 450);
-                                        let mut pe = peek_end;
-                                        while pe < fig.len() && !fig.is_char_boundary(pe) { pe += 1; }
-                                        let peek = &fig[abs..pe];
-                                        if peek.contains("identity") && !peek.contains("browser") {
-                                            identity_tabs.push(ex_idx);
+                            extra_css.push_str(".click-tab-lbl{cursor:pointer;display:inline-flex;align-items:center;justify-content:center;min-width:44px}\n");
+                            extra_css.push_str(".click-tab-radio ~ * [role=\"tabpanel\"]{opacity:0!important;visibility:hidden!important;pointer-events:none!important;transition:opacity 240ms ease}\n");
+                            extra_css.push_str(".click-tab-radio ~ figure [data-click-exhibit]{opacity:0!important;visibility:hidden!important;pointer-events:none!important;transition:opacity 280ms ease,transform 280ms ease}\n");
+                            extra_css.push_str(".click-cap-stack{display:grid}\n");
+                            extra_css.push_str(".click-cap-stack > [data-click-caption]{grid-area:1/1;opacity:0!important;visibility:hidden!important;pointer-events:none!important;transition:opacity 220ms ease}\n");
+
+                            for (idx, (_tid, ctrl, cls, label_txt)) in tabs.iter().enumerate() {
+                                let rid = format!("click-tab-radio-{}", idx);
+                                let checked = if idx == 0 { " checked" } else { "" };
+                                let safe_lbl = escape_click_text(label_txt.as_str());
+                                radios.push_str(&format!(
+                                    "<input type=\"radio\" name=\"click-tabs-0\" id=\"{}\" class=\"sr-only click-tab-radio\"{} aria-label=\"{}\"/>",
+                                    rid, checked, safe_lbl
+                                ));
+                                labels_html.push_str(&format!(
+                                    "<label for=\"{}\" class=\"{} click-tab-lbl\" data-tab-idx=\"{}\">{}</label>",
+                                    rid, cls, idx, safe_lbl
+                                ));
+                                extra_css.push_str(&format!(
+                                    "#click-tab-radio-{}:checked ~ [role=\"radiogroup\"] label[for=\"click-tab-radio-{}\"]{{color:var(--text-primary,#f8fafc);border-bottom-color:var(--accent-primary,#0ea5e9);background:transparent}}\n",
+                                    idx, idx
+                                ));
+                                extra_css.push_str(&format!(
+                                    "#click-tab-radio-{}:checked ~ * #{}{{opacity:1!important;visibility:visible!important;pointer-events:auto!important;transform:none!important}}\n",
+                                    idx, ctrl
+                                ));
+                                extra_css.push_str(&format!(
+                                    "#click-tab-radio-{}:checked ~ figure [data-click-exhibit=\"{}\"]{{opacity:1!important;visibility:visible!important;pointer-events:auto!important;transform:none!important}}\n",
+                                    idx, idx
+                                ));
+                                extra_css.push_str(&format!(
+                                    "#click-tab-radio-{}:checked ~ figure [data-click-caption=\"{}\"]{{opacity:1!important;visibility:visible!important;pointer-events:auto!important}}\n",
+                                    idx, idx
+                                ));
+                            }
+                            labels_html.push_str("</div>");
+
+                            let mut after_tl = out[tl_end..].to_string();
+
+                            let mut panel_info: Vec<(String, String, String)> = Vec::new();
+                            for (_tid, ctrl, _cls, label_txt) in &tabs {
+                                let id_needle = format!("id=\"{}\"", ctrl);
+                                let mut h3_txt = label_txt.clone();
+                                let mut href_val = String::new();
+                                let mut link_txt = String::new();
+                                if let Some(pp) = after_tl.find(id_needle.as_str()) {
+                                    let p_chunk_end = std::cmp::min(after_tl.len(), pp + 1600);
+                                    let mut pe = p_chunk_end;
+                                    while pe < after_tl.len() && !after_tl.is_char_boundary(pe) { pe += 1; }
+                                    let chunk = &after_tl[pp..pe];
+                                    if let Some(hs) = chunk.find("<h3") {
+                                        if let Some(hgt) = chunk[hs..].find('>') {
+                                            let hb = hs + hgt + 1;
+                                            if let Some(he_rel) = chunk[hb..].find("</h3>") {
+                                                let t = strip_tags_plain(&chunk[hb..hb + he_rel]);
+                                                if !t.is_empty() { h3_txt = t; }
+                                            }
                                         }
-                                        let tag_ins = format!("data-click-exhibit=\"{}\" ", ex_idx);
-                                        fig = format!("{}{}{}", &fig[..abs], tag_ins, &fig[abs..]);
-                                        scan_pos = abs + tag_ins.len() + 13;
-                                        ex_idx += 1;
-                                    } else {
-                                        break;
+                                    }
+                                    if let Some(as_) = chunk.find("<a ") {
+                                        if let Some(agt) = chunk[as_..].find('>') {
+                                            let ab = as_ + agt + 1;
+                                            if let Some(ae_rel) = chunk[ab..].find("</a>") {
+                                                let atag = &chunk[as_..ab];
+                                                let h = extract_attr_value(atag, "href");
+                                                if is_safe_asset_path(h.as_str()) {
+                                                    href_val = h;
+                                                    link_txt = strip_tags_plain(&chunk[ab..ab + ae_rel]);
+                                                }
+                                            }
+                                        }
                                     }
                                 }
-                                for id_idx in identity_tabs {
-                                    extra_css.push_str(&format!(
-                                        "#click-tab-radio-{}:checked ~ figure [data-identity]{{border-color:color-mix(in srgb,var(--accent-verdant,#6ee87a) 30%,transparent)}}\n",
-                                        id_idx
-                                    ));
-                                }
+                                panel_info.push((h3_txt, href_val, link_txt));
+                            }
 
-                                // Lower single SSR <figcaption> into a grid stack of per-tab captions (tab 0 untouched pixel-for-pixel!)
-                                if let Some(fc_s) = fig.find("<figcaption") {
-                                    if let Some(fc_gt) = fig[fc_s..].find('>') {
-                                        if let Some(fc_e_rel) = fig[fc_s..].find("</figcaption>") {
-                                            let fc_open = &fig[fc_s..fc_s + fc_gt + 1];
-                                            let fc_cls = sanitize_attr_token_list(extract_attr_value(fc_open, "class").as_str());
-                                            let fc_inner0 = &fig[fc_s + fc_gt + 1..fc_s + fc_e_rel];
-                                            // Extract span & link classes from caption 0 for matching typography
-                                            let mut meta_cls = String::new();
-                                            if let Some(sp) = fc_inner0.find("<span") {
-                                                if let Some(sgt) = fc_inner0[sp..].find('>') {
-                                                    meta_cls = sanitize_attr_token_list(extract_attr_value(&fc_inner0[sp..sp + sgt + 1], "class").as_str());
+                            if let Some(fig_s) = after_tl.find("<figure") {
+                                if let Some(fig_gt) = after_tl[fig_s..].find('>') {
+                                    let fig_b = fig_s + fig_gt + 1;
+                                    if let Some(fig_e_rel) = after_tl[fig_b..].find("</figure>") {
+                                        let fig_end = fig_b + fig_e_rel + 9;
+                                        let mut fig = after_tl[fig_s..fig_end].to_string();
+                                        let mut ex_idx: usize = 0;
+                                        let mut scan_pos: usize = 0;
+                                        let mut identity_tabs: Vec<usize> = Vec::new();
+                                        while ex_idx < tabs.len() {
+                                            if let Some(da_rel) = fig[scan_pos..].find("data-active=\"") {
+                                                let abs = scan_pos + da_rel;
+                                                let peek_end = std::cmp::min(fig.len(), abs + 450);
+                                                let mut pe = peek_end;
+                                                while pe < fig.len() && !fig.is_char_boundary(pe) { pe += 1; }
+                                                let peek = &fig[abs..pe];
+                                                if peek.contains("identity") && !peek.contains("browser") {
+                                                    identity_tabs.push(ex_idx);
                                                 }
+                                                let tag_ins = format!("data-click-exhibit=\"{}\" ", ex_idx);
+                                                fig = format!("{}{}{}", &fig[..abs], tag_ins, &fig[abs..]);
+                                                scan_pos = abs + tag_ins.len() + 13;
+                                                ex_idx += 1;
+                                            } else {
+                                                break;
                                             }
-                                            let mut link_cls = String::new();
-                                            if let Some(ap) = fc_inner0.find("<a ") {
-                                                if let Some(agt) = fc_inner0[ap..].find('>') {
-                                                    link_cls = sanitize_attr_token_list(extract_attr_value(&fc_inner0[ap..ap + agt + 1], "class").as_str());
-                                                }
-                                            }
-                                            let mut stack = String::from("<div class=\"click-cap-stack\">");
-                                            stack.push_str(&format!(
-                                                "<figcaption class=\"{}\" data-click-caption=\"0\">{}</figcaption>",
-                                                fc_cls, fc_inner0
+                                        }
+                                        for id_idx in identity_tabs {
+                                            extra_css.push_str(&format!(
+                                                "#click-tab-radio-{}:checked ~ figure [data-identity]{{border-color:color-mix(in srgb,var(--accent-verdant,#6ee87a) 30%,transparent)}}\n",
+                                                id_idx
                                             ));
-                                            for idx in 1..tabs.len() {
-                                                let (ref h3_txt, ref href_val, ref link_txt) = panel_info[idx];
-                                                let link_html = if !href_val.is_empty() && !link_txt.is_empty() {
-                                                    format!("<a class=\"{}\" href=\"{}\">{}</a>", link_cls, security::escape_html(href_val.as_str()), link_txt)
-                                                } else {
-                                                    String::new()
-                                                };
-                                                stack.push_str(&format!(
-                                                    "<figcaption class=\"{}\" data-click-caption=\"{}\"><span class=\"{}\">{}</span>{}</figcaption>",
-                                                    fc_cls,
-                                                    idx,
-                                                    meta_cls,
-                                                    security::escape_html(h3_txt.as_str()),
-                                                    link_html
-                                                ));
-                                            }
-                                            stack.push_str("</div>");
-                                            fig = format!("{}{}{}", &fig[..fc_s], stack, &fig[fc_s + fc_e_rel + 13..]);
                                         }
+
+                                        if let Some(fc_s) = fig.find("<figcaption") {
+                                            if let Some(fc_gt) = fig[fc_s..].find('>') {
+                                                let fc_b = fc_s + fc_gt + 1;
+                                                if let Some(fc_e_rel) = fig[fc_b..].find("</figcaption>") {
+                                                    let fc_open = &fig[fc_s..fc_b];
+                                                    let fc_cls = sanitize_attr_token_list(extract_attr_value(fc_open, "class").as_str());
+                                                    let fc_inner0 = sanitize_widget_fragment(&fig[fc_b..fc_b + fc_e_rel], &["</figcaption>"]);
+                                                    let mut meta_cls = String::new();
+                                                    if let Some(sp) = fc_inner0.find("<span") {
+                                                        if let Some(sgt) = fc_inner0[sp..].find('>') {
+                                                            meta_cls = sanitize_attr_token_list(extract_attr_value(&fc_inner0[sp..sp + sgt + 1], "class").as_str());
+                                                        }
+                                                    }
+                                                    let mut link_cls = String::new();
+                                                    if let Some(ap) = fc_inner0.find("<a ") {
+                                                        if let Some(agt) = fc_inner0[ap..].find('>') {
+                                                            link_cls = sanitize_attr_token_list(extract_attr_value(&fc_inner0[ap..ap + agt + 1], "class").as_str());
+                                                        }
+                                                    }
+                                                    let arrow_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\" width=\"16\" height=\"16\" class=\"h-4 w-4\" aria-hidden=\"true\"><line x1=\"5\" y1=\"12\" x2=\"19\" y2=\"12\"></line><polyline points=\"12 5 19 12 12 19\"></polyline></svg>";
+                                                    let mut stack = String::from("<div class=\"click-cap-stack\">");
+                                                    stack.push_str(&format!(
+                                                        "<figcaption class=\"{}\" data-click-caption=\"0\">{}</figcaption>",
+                                                        fc_cls, fc_inner0
+                                                    ));
+                                                    for idx in 1..tabs.len() {
+                                                        let (ref h3_txt, ref href_val, ref link_txt) = panel_info[idx];
+                                                        let link_html = if !href_val.is_empty() && !link_txt.is_empty() {
+                                                            format!(
+                                                                "<a class=\"{}\" href=\"{}\">{} {}</a>",
+                                                                link_cls,
+                                                                security::escape_html(href_val.as_str()).replace('{', "&#123;"),
+                                                                escape_click_text(link_txt.as_str()),
+                                                                arrow_svg
+                                                            )
+                                                        } else {
+                                                            String::new()
+                                                        };
+                                                        stack.push_str(&format!(
+                                                            "<figcaption class=\"{}\" data-click-caption=\"{}\"><span class=\"{}\">{}</span>{}</figcaption>",
+                                                            fc_cls,
+                                                            idx,
+                                                            meta_cls,
+                                                            escape_click_text(h3_txt.as_str()),
+                                                            link_html
+                                                        ));
+                                                    }
+                                                    stack.push_str("</div>");
+                                                    fig = format!("{}{}{}", &fig[..fc_s], stack, &fig[fc_b + fc_e_rel + 13..]);
+                                                }
+                                            }
+                                        }
+                                        after_tl = format!("{}{}{}", &after_tl[..fig_s], fig, &after_tl[fig_end..]);
                                     }
                                 }
-                                after_tl = format!("{}{}{}", &after_tl[..fig_s], fig, &after_tl[fig_s + fig_e_rel + 9..]);
                             }
+                            out = format!("{}{}{}{}", &out[..tl_open], radios, labels_html, after_tl);
+                            out = out.replace(" inert=\"\"", "").replace(" aria-hidden=\"true\" data-active=\"false\"", " data-active=\"false\"");
+                            count += 1;
                         }
-                        out = format!("{}{}{}{}", &out[..tl_open], radios, labels_html, after_tl);
-                        out = out.replace(" inert=\"\"", "").replace(" aria-hidden=\"true\" data-active=\"false\"", " data-active=\"false\"");
-                        count += 1;
                     }
                 }
             }
@@ -1157,8 +1205,10 @@ pub fn lower_interactive_widgets(html: &str) -> (String, String, usize) {
         while let Some(b_rel) = out[scan..].find("<button") {
             let btn_s = scan + b_rel;
             let Some(gt_rel) = out[btn_s..].find('>') else { break; };
-            let Some(btn_e_rel) = out[btn_s..].find("</button>") else { break; };
-            let open_tag = &out[btn_s..btn_s + gt_rel + 1];
+            let body_s = btn_s + gt_rel + 1;
+            let Some(btn_e_rel) = out[body_s..].find("</button>") else { break; };
+            let btn_e = body_s + btn_e_rel + 9;
+            let open_tag = &out[btn_s..body_s];
             let ctrl = sanitize_attr_token_list(extract_attr_value(open_tag, "aria-controls").as_str());
             let al = extract_attr_value(open_tag, "aria-label").to_ascii_lowercase();
             let ctrl_l = ctrl.to_ascii_lowercase();
@@ -1167,7 +1217,7 @@ pub fn lower_interactive_widgets(html: &str) -> (String, String, usize) {
                 && (al.contains("menu") || al.contains("menú") || al.contains("菜单") || ctrl_l.contains("menu") || ctrl_l.contains("mobile-nav"));
             if is_mnav {
                 let cls = sanitize_attr_token_list(extract_attr_value(open_tag, "class").as_str());
-                let inner = out[btn_s + gt_rel + 1..btn_s + btn_e_rel].to_string();
+                let inner = sanitize_widget_fragment(&out[body_s..body_s + btn_e_rel], &["</label>"]);
                 let mut links: Vec<(String, String)> = Vec::new();
                 let mut lang_links: Vec<(String, String)> = Vec::new();
                 if let Some(nav_s) = out[..btn_s].rfind("<nav") {
@@ -1176,46 +1226,47 @@ pub fn lower_interactive_widgets(html: &str) -> (String, String, usize) {
                     while let Some(a_rel) = nav_chunk[lp..].find("<a ") {
                         let as_ = lp + a_rel;
                         let Some(agt) = nav_chunk[as_..].find('>') else { break; };
-                        let Some(ae) = nav_chunk[as_..].find("</a>") else { break; };
-                        let atag = &nav_chunk[as_..as_ + agt + 1];
+                        let ab = as_ + agt + 1;
+                        let Some(ae_rel) = nav_chunk[ab..].find("</a>") else { break; };
+                        let atag = &nav_chunk[as_..ab];
                         let href = extract_attr_value(atag, "href");
-                        let txt = nav_chunk[as_ + agt + 1..as_ + ae].trim();
-                        if href.starts_with('/') && !href.starts_with("//") && href != "/" && security::is_safe_url(href.as_str()) && !txt.is_empty() && !txt.contains('<') {
+                        let raw_txt = nav_chunk[ab..ab + ae_rel].trim();
+                        if href.starts_with('/') && !href.starts_with("//") && href != "/" && security::is_safe_url(href.as_str()) && !raw_txt.is_empty() && !raw_txt.contains('<') {
+                            let safe_txt = escape_click_text(raw_txt);
                             let atag_l = atag.to_ascii_lowercase();
                             if atag_l.contains("hreflang=") || atag_l.contains(" lang=") {
-                                lang_links.push((href, txt.to_string()));
+                                lang_links.push((href, safe_txt));
                             } else {
-                                links.push((href, txt.to_string()));
+                                links.push((href, safe_txt));
                             }
                         }
-                        lp = as_ + ae + 4;
+                        lp = ab + ae_rel + 4;
                     }
                 }
                 let mut primary_links = String::new();
                 let mut cta_html = String::new();
                 let total_links = links.len();
-                for (li, (href, txt)) in links.iter().enumerate() {
+                for (li, (href, safe_txt)) in links.iter().enumerate() {
+                    let safe_href = security::escape_html(href.as_str()).replace('{', "&#123;");
                     if total_links >= 2 && li + 1 == total_links && (href.contains("contact") || href.contains("book") || href.contains("start")) {
                         cta_html = format!(
                             "<div class=\"click-mnav-foot\"><a href=\"{}\" class=\"btn-gloss click-mnav-cta\">{}</a></div>",
-                            security::escape_html(href.as_str()),
-                            txt
+                            safe_href, safe_txt
                         );
                     } else {
                         primary_links.push_str(&format!(
                             "<a href=\"{}\" class=\"click-mnav-link\"><span class=\"click-mnav-dot\" aria-hidden=\"true\"></span><span>{}</span></a>",
-                            security::escape_html(href.as_str()),
-                            txt
+                            safe_href, safe_txt
                         ));
                     }
                 }
                 if !lang_links.is_empty() {
                     primary_links.push_str("<div class=\"click-mnav-langs\">");
-                    for (href, txt) in &lang_links {
+                    for (href, safe_txt) in &lang_links {
                         primary_links.push_str(&format!(
                             "<a href=\"{}\" class=\"click-mnav-lang\">{}</a>",
-                            security::escape_html(href.as_str()),
-                            txt
+                            security::escape_html(href.as_str()).replace('{', "&#123;"),
+                            safe_txt
                         ));
                     }
                     primary_links.push_str("</div>");
@@ -1228,13 +1279,13 @@ pub fn lower_interactive_widgets(html: &str) -> (String, String, usize) {
                     "<input type=\"checkbox\" id=\"click-mobile-nav\" class=\"sr-only\" aria-label=\"Toggle navigation menu\"/><div id=\"{}\" class=\"click-mnav-drawer\" role=\"dialog\" aria-modal=\"true\" aria-label=\"Site navigation\"><div class=\"click-mnav-sheet\"><div class=\"click-mnav-top\"><a href=\"/\" class=\"click-mnav-home\">Home</a><label for=\"click-mobile-nav\" class=\"click-mnav-x\" role=\"button\" tabindex=\"0\"><span class=\"sr-only\">Close menu</span>&times;</label></div><div class=\"click-mnav-list\">{}</div>{}</div></div>",
                     ctrl, primary_links, cta_html
                 );
-                out = format!("{}{}{}", &out[..btn_s], trigger_lbl, &out[btn_s + btn_e_rel + 9..]);
+                out = format!("{}{}{}", &out[..btn_s], trigger_lbl, &out[btn_e..]);
                 out.push_str(drawer_portal.as_str());
                 extra_css.push_str(MOBILE_NAV_ZERO_JS_CSS);
                 count += 1;
                 break;
             }
-            scan = btn_s + btn_e_rel + 9;
+            scan = btn_e;
         }
     }
 
@@ -1337,6 +1388,9 @@ fn discover_nav_routes(html: &str, max_pages: usize) -> Vec<String> {
 pub fn parse_sitemap_locs(xml: &str, base_origin: &str) -> (Vec<String>, Vec<String>) {
     let mut page_routes: Vec<String> = Vec::new();
     let mut child_sitemaps: Vec<String> = Vec::new();
+    if base_origin.trim().is_empty() {
+        return (page_routes, child_sitemaps);
+    }
     let lower = xml.to_ascii_lowercase();
     let is_index = lower.contains("<sitemapindex");
     let mut pos = 0;
@@ -1344,10 +1398,13 @@ pub fn parse_sitemap_locs(xml: &str, base_origin: &str) -> (Vec<String>, Vec<Str
         let s = pos + rel + 5;
         let Some(e_rel) = lower[s..].find("</loc>") else { break; };
         let loc = security::decode_html_entities(xml[s..s + e_rel].trim());
-        if origin_of(loc.as_str()) == base_origin {
+        let loc_origin = origin_of(loc.as_str());
+        if !loc_origin.is_empty() && loc_origin == base_origin && loc.len() >= base_origin.len() {
             let path_part = strip_query_frag(&loc[base_origin.len()..]);
-            if is_index && path_part.ends_with(".xml") {
-                child_sitemaps.push(loc);
+            if is_index && path_part.to_ascii_lowercase().ends_with(".xml") {
+                if is_safe_asset_path(path_part) {
+                    child_sitemaps.push(format!("{}{}", base_origin, path_part));
+                }
             } else if path_part.is_empty() || path_part == "/" {
                 page_routes.push("/".to_string());
             } else if is_safe_asset_path(path_part) && !is_asset_ext(path_part) {
@@ -1363,20 +1420,44 @@ fn discover_sitemap_routes(base_origin: &str, max_pages: usize) -> Vec<String> {
     let mut routes: Vec<String> = vec!["/".to_string()];
     let mut seen: HashSet<String> = HashSet::new();
     seen.insert("/".to_string());
-    let mut queue: Vec<String> = vec![
-        format!("{}/sitemap.xml", base_origin),
-        format!("{}/sitemap-index.xml", base_origin),
-    ];
     let mut visited_sm: HashSet<String> = HashSet::new();
+    let mut queue: Vec<String> = Vec::new();
+
+    // Try /sitemap.xml first; fall back to /sitemap-index.xml only if /sitemap.xml yields nothing
+    let primary_sm = format!("{}/sitemap.xml", base_origin);
+    visited_sm.insert(primary_sm.clone());
+    let mut found_any_sitemap = false;
+    if let Ok(xml) = fetch_text_checked(primary_sm.as_str(), base_origin) {
+        let (pages, children) = parse_sitemap_locs(xml.as_str(), base_origin);
+        if !pages.is_empty() || !children.is_empty() {
+            found_any_sitemap = true;
+            for r in pages {
+                if routes.len() >= max_pages { break; }
+                if seen.insert(r.clone()) { routes.push(r); }
+            }
+            for c in children {
+                if visited_sm.insert(c.clone()) && queue.len() < 32 {
+                    queue.push(c);
+                }
+            }
+        }
+    }
+    if !found_any_sitemap {
+        let idx_sm = format!("{}/sitemap-index.xml", base_origin);
+        if visited_sm.insert(idx_sm.clone()) {
+            queue.push(idx_sm);
+        }
+    }
+
+    // Drain ALL queued child sitemaps cleanly up to max_pages (never abort after first child!)
     let mut qi = 0;
     while qi < queue.len() && routes.len() < max_pages {
         let sm_url = queue[qi].clone();
         qi += 1;
-        if !visited_sm.insert(sm_url.clone()) { continue; }
         let Ok(xml) = fetch_text_checked(sm_url.as_str(), base_origin) else { continue; };
         let (pages, children) = parse_sitemap_locs(xml.as_str(), base_origin);
         for c in children {
-            if !visited_sm.contains(&c) && queue.len() < 16 {
+            if visited_sm.insert(c.clone()) && queue.len() < 32 {
                 queue.push(c);
             }
         }
@@ -1385,9 +1466,6 @@ fn discover_sitemap_routes(base_origin: &str, max_pages: usize) -> Vec<String> {
             if seen.insert(r.clone()) {
                 routes.push(r);
             }
-        }
-        if routes.len() > 1 {
-            break;
         }
     }
     routes
@@ -1508,10 +1586,13 @@ pub fn port_from_url_opts(
             }));
         }
         for h in handles {
-            if let Ok(items) = h.join() {
-                for (ri, r) in items {
-                    fetched_pages[ri].1 = r;
+            match h.join() {
+                Ok(items) => {
+                    for (ri, r) in items {
+                        fetched_pages[ri].1 = r;
+                    }
                 }
+                Err(_) => return Err("port route fetch worker thread panicked".to_string()),
             }
         }
     }
@@ -1549,9 +1630,9 @@ pub fn port_from_url_opts(
         if let Some(hs) = html.to_ascii_lowercase().find("<html") {
             if let Some(gt) = html[hs..].find('>') {
                 let htag = &html[hs..hs + gt + 1];
-                let detected_lang = sanitize_lang(extract_attr_value(htag, "lang").as_str());
-                if !detected_lang.is_empty() {
-                    page_lang = detected_lang;
+                let raw_lang = extract_attr_value(htag, "lang");
+                if !raw_lang.trim().is_empty() {
+                    page_lang = sanitize_lang(raw_lang.as_str());
                 }
                 if pages_ported == 0 {
                     site_lang = page_lang.clone();
@@ -1734,8 +1815,9 @@ pub fn port_from_url_opts(
             }));
         }
         for h in handles {
-            if let Ok(c) = h.join() {
-                assets_copied += c;
+            match h.join() {
+                Ok(c) => assets_copied += c,
+                Err(_) => return Err("port asset fetch worker thread panicked".to_string()),
             }
         }
     }
@@ -2222,6 +2304,7 @@ pub fn run_port_opts(source: &str, out_dir: &str, from_url: &str, routes_csv: &s
     if is_http_url(source) {
         port_from_url_opts(source, out_dir, None, routes_csv, max_pages, use_sitemap)
     } else if !from_url.trim().is_empty() && use_sitemap {
+        check_no_symlink(source)?;
         let local_pub = format!("{}/public", source.trim_end_matches('/'));
         let pub_opt = if std::path::Path::new(local_pub.as_str()).is_dir() { Some(local_pub.as_str()) } else { None };
         port_from_url_opts(from_url, out_dir, pub_opt, routes_csv, max_pages, true)

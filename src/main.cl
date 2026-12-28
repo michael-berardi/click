@@ -880,3 +880,50 @@ fn test_pixel_parity_zero_js_widgets_and_sitemap() {
     assert!(children.is_empty());
     assert_eq!(routes, vec!["/".to_string(), "/about".to_string()]);
 }
+
+
+#[test]
+fn test_v021_adversarial_security_and_utf8_bounds() {
+    // 1. UTF-8 multi-byte chars straddling byte offset 6 after '<' before marquee pause must NOT panic
+    let utf8_mq = r#"<section><div class="cm-row"><em>日本語テスト</em><p>a—b</p><h2>Español</h2><div class="cm-rail"><div class="cm-track"><span>Hi</span></div></div><button class="cm-pause" aria-label="Pausar">||</button></div></section>"#;
+    let (mq_out, _, mq_n) = port::lower_interactive_widgets(utf8_mq);
+    assert_eq!(mq_n, 1);
+    assert!(mq_out.contains("click-marquee-pause"));
+
+    // 2. Close-tag text inside attribute values must NOT cause begin>end slice panic
+    let tricky = r#"<button data-a11y-open title="</button>">Open</button><div class="x" <button class="cm-pause">Pause</button>"#;
+    let (t_out, _, _) = port::lower_interactive_widgets(tricky);
+    assert!(t_out.contains("click-a11y-open"));
+
+    // 3. Direct call to lower_interactive_widgets must neutralize XSS, tag-breakout, and {expr} injection
+    let xss_in = r#"<button data-a11y-open>{site_url}<script>alert(1)</script></label>Open</button><dialog id="a11y-dialog"><h2 id="a11y-dialog-title">{site_name}<img src=x onerror=alert(1)></h2><a class="a11y-link" href="/a"><b>{x}</b></a></dialog><div role="tablist" aria-label="{bad}<img src=x>"><button role="tab" aria-controls="p0">{a}</button><button role="tab" aria-controls="p1">Two</button></div><figure><div data-active="true">A</div><div data-active="false">B</div><figcaption><span class="m">M</span><a class="l" href="/a">L</a></figcaption></figure><div role="tabpanel" id="p0"><h3>H0</h3><a href="/a">L0</a></div><div role="tabpanel" id="p1"><h3>{h3}<script>x</script></h3><a href="/b"></a><script>evil()</script>{lnk}</a></div>"#;
+    let (xss_out, _, _) = port::lower_interactive_widgets(xss_in);
+    assert!(xss_out.contains("&#123;site_url}"), "a11y trigger template expr not escaped: {}", xss_out);
+    assert!(xss_out.contains("&#123;site_name}"), "a11y title template expr not escaped: {}", xss_out);
+    assert!(xss_out.contains("data-click-caption=\"1\"><span class=\"m\">&#123;h3}"), "caption template expr not escaped: {}", xss_out);
+    assert!(!xss_out.contains("onerror="), "raw onerror survived in lowered widget: {}", xss_out);
+    let (san_body, _, _) = port::sanitize_body_html(xss_in);
+    let (full_out, _, _) = port::lower_interactive_widgets(san_body.as_str());
+    assert!(!full_out.contains("<script>"), "raw script survived full pipeline: {}", full_out);
+    assert!(!full_out.contains("{site_url}") && !full_out.contains("{site_name}") && !full_out.contains("{h3}"), "template expr survived full pipeline: {}", full_out);
+
+    // 4. Sitemap parser rejects empty base_origin, traversal child sitemaps, and handles uppercase .XML
+    let (r_empty, c_empty) = port::parse_sitemap_locs("<urlset><url><loc>not-a-url</loc></url></urlset>", "");
+    assert!(r_empty.is_empty() && c_empty.is_empty());
+    let (r_idx, c_idx) = port::parse_sitemap_locs(
+        "<sitemapindex><sitemap><loc>https://ex.test/sitemap-1.XML</loc></sitemap><sitemap><loc>https://ex.test/../etc/evil.xml</loc></sitemap><sitemap><loc>https://ex.test/bad&#13;&#10;.xml</loc></sitemap></sitemapindex>",
+        "https://ex.test"
+    );
+    assert!(r_idx.is_empty());
+    assert_eq!(c_idx, vec!["https://ex.test/sitemap-1.XML".to_string()]);
+
+    // 5. Fail-closed `styles` frontmatter rejects traversal and missing style names in builder
+    let base = "/tmp/click-test-styles-guard";
+    let _ = std::fs::remove_dir_all(base);
+    std::fs::create_dir_all(&format!("{}/src/pages", base)).unwrap();
+    std::fs::create_dir_all(&format!("{}/src/styles", base)).unwrap();
+    std::fs::write(&format!("{}/click.toml", base), "name = \"t\"\nsite_url = \"https://t.test\"\n").unwrap();
+    std::fs::write(&format!("{}/src/pages/index.click", base), "---\nstyles = \"../secret.css\"\n---\n<!doctype html><html lang=\"en\"><head><title>T</title></head><body><main>hi</main></body></html>").unwrap();
+    assert!(builder::build_site(base, true).is_err(), "traversal style name must fail build");
+    let _ = std::fs::remove_dir_all(base);
+}
