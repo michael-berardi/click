@@ -1,26 +1,26 @@
 # Click
 
-Click is a zero-JavaScript web framework. On an Apple M5 Max, Click rebuilt five pages in **30 ms**. Stock Astro v7.5.3 took **566 ms** for the same pages.
+Click is a zero-JavaScript web framework. On an Apple M5 Max, Click rebuilt five pages in **40 ms**. Stock Astro v7.5.3 took **1,320 ms** for the same pages.
 
 What still works with JavaScript off? On a production agency site we ported from Astro, visitors could switch tabs, open the mobile menu and change accessibility settings. Mobile Lighthouse measured **0 B of JavaScript** and **2.3 s** to paint the largest element, down from 496.5 KiB and 7.9 s.
 
 [Try it on a copy of your site](#quick-start). Click writes the port to a new directory. Keep your current build and deployment in place while you compare them.
 
-## Click v0.5.0 vs stock Astro v7.5.3
+## Click v0.6.0 vs stock Astro v7.5.3
 
 Both frameworks built the same five pages with the same layout, stylesheet and card grid. We alternated five cold builds and five warm builds on one 18-core Apple M5 Max running macOS. For serving, we compared `click serve` with `astro preview` over local HTTP/1.1 keep-alive: 5,000 requests with 16 clients and 1,000 with one.
 
-| Metric | Click v0.5.0 | Stock Astro v7.5.3 | Difference |
+| Metric | Click v0.6.0 | Stock Astro v7.5.3 | Difference |
 | --- | ---: | ---: | ---: |
-| Warm rebuild (median) | **30 ms** | 566 ms | 18.9× faster |
-| Cold build (median) | **64 ms** | 562 ms | 8.8× faster |
-| Throughput (16 clients) | **54,666 req/sec** | 7,844 req/sec | 7.0× higher |
-| p99 latency (16 clients) | **0.70 ms** | 4.76 ms | 6.9× lower |
-| Server memory (RSS) | **5.3 MiB** | 243.4 MiB | 45.5× less RAM |
-| Install footprint | **1.43 MiB** | 176 MiB | 123× smaller |
-| Throughput (1 client) | **17,617 req/sec** | 2,859 req/sec | 6.2× higher |
-| p50 latency (1 client) | **51 µs** | 325 µs | 6.4× lower |
-| p99 latency (1 client) | **151 µs** | 896 µs | 5.9× lower |
+| Warm rebuild (median) | **40 ms** | 1,320 ms | 33.0× faster |
+| Cold build (median) | **90 ms** | 1,373 ms | 15.3× faster |
+| Throughput (16 clients) | **47,718 req/sec** | 2,238 req/sec | 21.3× higher |
+| p99 latency (16 clients) | **1.02 ms** | 63.22 ms | 62.0× lower |
+| Server memory (RSS) | **5.4 MiB** | 242.3 MiB | 44.6× less RAM |
+| Install footprint | **1.53 MiB** | 176 MiB | 115× smaller |
+| Throughput (1 client) | **8,874 req/sec** | 1,648 req/sec | 5.4× higher |
+| p50 latency (1 client) | **49 µs** | 296 µs | 6.0× lower |
+| p99 latency (1 client) | **1,111 µs** | 7,427 µs | 6.7× lower |
 
 RSS measures the serving process after requests. Install size compares the stripped Click binary with Astro’s `node_modules` directory. Ratios use unrounded measurements. [Inspect the raw runs](docs/BENCHMARKS.md) or run [the benchmark](bench/astro-vs-click.sh) from this repository:
 
@@ -100,7 +100,7 @@ Starting from a URL? Replace the first command with `click port https://your-sit
 
 ## Build and deploy
 
-The five native binaries cover macOS (Apple Silicon arm64, Apple Intel x86_64), Linux (arm64, x86_64), and Windows (x86_64). The built-in pure-Clack Gzip encoder needs no external tools. A strict three-page build took 5 ms on Linux arm64 and 22 ms on Windows x86_64.
+The five native binaries cover macOS (Apple Silicon arm64, Apple Intel x86_64), Linux (arm64, x86_64), and Windows (x86_64). The built-in pure-Clack Gzip encoder needs no external tools. A strict three-page build took 7 ms on Linux arm64 and 23 ms on Windows x86_64.
 
 - **Cloudflare Pages:** `click build --strict --target cloudflare click-preview` writes cache headers and skips redundant compressed files.
 - **AWS:** `click build --strict --target aws click-preview` emits a deployment manifest for S3 and CloudFront.
