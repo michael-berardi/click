@@ -5,8 +5,8 @@ All comparisons run each framework stock on identical hardware and identical 5-p
 ## Hardware & Versions
 
 - **Machine**: Apple M5 Max (18 CPU cores), macOS
-- **Click**: `v0.6.0` (compiled with `clack build --release --strip`, 1,600,928 B / 1.53 MiB standalone binary)
-- **Astro**: `v7.5.3` (stock `npm install astro@latest`, default config, Node.js runtime, 176 MiB `node_modules`)
+- **Click**: `v0.7.1` (macOS Apple Silicon release binary, 1,744,184 B / 1.66 MiB)
+- **Astro**: `v7.5.3` (stock `npm install astro@latest`, default config, Node.js v22.23.5, 178 MiB `node_modules`)
 - **Measured**: 2026-12-28
 - **Reproduce**: run `bash bench/astro-vs-click.sh`
 
@@ -14,14 +14,14 @@ All comparisons run each framework stock on identical hardware and identical 5-p
 
 1. Identical 5-page responsive site (`/`, `/work/`, `/services/`, `/about/`, `/contact/`) with shared layout, identical stylesheet, and identical 3-card grid per page (`bench/astro-vs-click.sh`).
 2. **Build times**: 5 alternating cold builds (deleting `dist/`, `.astro/`, `.click-cache/` between runs) and 5 alternating warm builds. Medians reported:
-   - Click v0.6.0 cold: `90, 103, 100, 89, 62 ms` → median **90 ms**
-   - Astro v7.5.3 cold: `4160, 2239, 1373, 1247, 1298 ms` → median **1,373 ms** (**15.3× faster**)
-   - Click v0.6.0 warm: `44, 41, 37, 36, 40 ms` → median **40 ms**
-   - Astro v7.5.3 warm: `1559, 1525, 1294, 1320, 1314 ms` → median **1,320 ms** (**33.0× faster**)
+   - Click v0.7.1 cold: `152, 108, 95, 83, 84 ms` → median **95 ms**
+   - Astro v7.5.3 cold: `2753, 1623, 1346, 1194, 1173 ms` → median **1,346 ms** (**14.2× faster** for Click)
+   - Click v0.7.1 warm: `42, 33, 34, 33, 40 ms` → median **34 ms**
+   - Astro v7.5.3 warm: `685, 639, 592, 979, 855 ms` → median **685 ms** (**20.1× faster** for Click)
 3. **HTTP serving**: Stock `astro preview --host 127.0.0.1` vs `click serve --host 127.0.0.1`, measured with `click bench` using HTTP/1.1 keep-alive (`Accept-Encoding: br, gzip`) at 16 concurrency (5,000 requests) and 1 concurrency (1,000 requests):
-   - 16 concurrent: Click **47,718 req/sec** (`p50=287 µs`, `p99=1,020 µs`) vs Astro **2,238 req/sec** (`p50=2,709 µs`, `p99=63,218 µs`) — **21.3× higher throughput**, **62.0× lower p99 latency**
-   - 1 client: Click **8,874 req/sec** (`p50=49 µs`, `p99=1,111 µs`) vs Astro **1,648 req/sec** (`p50=296 µs`, `p99=7,427 µs`) — **5.4× higher throughput**, **6.0× lower p50**, **6.7× lower p99**
-4. **Memory**: `ps -o rss=` measured directly on the serving `node` (`248,064 KiB` = **242.3 MiB**) vs `click` (`5,568 KiB` = **5.4 MiB**) process after handling live HTTP requests (**44.6× less RAM**).
+   - 16 concurrent: Click **46,335 req/sec** (`p50=271 µs`, `p99=971 µs`) vs Astro **1,145 req/sec** (`p50=5,630 µs`, `p99=78,411 µs`) — **40.5× higher throughput**, **80.8× lower p99 latency**
+   - 1 client: Click **25,956 req/sec** (`p50=30 µs`, `p99=174 µs`) vs Astro **1,522 req/sec** (`p50=230 µs`, `p99=2,275 µs`) — **17.1× higher throughput**, **7.7× lower p50**, **13.1× lower p99**
+4. **Memory**: After the requests, `ps -o rss=` reported `243,744 KiB` (**238.0 MiB**) for `node` and `5,552 KiB` (**5.4 MiB**) for `click` (**43.9× less RAM**).
 5. **Cross-platform verification (v0.6.0)**:
    - **Linux arm64**: 3-page `click build --strict` in **7 ms** (with Gzip precompression), verified natively on Debian 13 arm64.
    - **Linux x86_64**: 3-page `click build --strict` in **134 ms** (with Gzip precompression), verified on Debian 13 x86_64.

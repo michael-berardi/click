@@ -1,26 +1,26 @@
 # Click
 
-Click is a zero-JavaScript web framework. On an Apple M5 Max, Click rebuilt five pages in **40 ms**. Stock Astro v7.5.3 took **1,320 ms** for the same pages.
+Click is a zero-JavaScript web framework. On an Apple M5 Max, Click rebuilt five pages in **34 ms**. Stock Astro v7.5.3 took **685 ms** for the same pages.
 
 What still works with JavaScript off? On a production agency site we ported from Astro, visitors could switch tabs, open the mobile menu and change accessibility settings. Mobile Lighthouse measured **0 B of JavaScript** and **2.3 s** to paint the largest element, down from 496.5 KiB and 7.9 s.
 
 [Try it on a copy of your site](#quick-start). Click writes the port to a new directory. Keep your current build and deployment in place while you compare them.
 
-## Click v0.6.0 vs stock Astro v7.5.3
+## Click v0.7.1 vs stock Astro v7.5.3
 
 Both frameworks built the same five pages with the same layout, stylesheet and card grid. We alternated five cold builds and five warm builds on one 18-core Apple M5 Max running macOS. For serving, we compared `click serve` with `astro preview` over local HTTP/1.1 keep-alive: 5,000 requests with 16 clients and 1,000 with one.
 
-| Metric | Click v0.6.0 | Stock Astro v7.5.3 | Difference |
+| Metric | Click v0.7.1 | Stock Astro v7.5.3 | Difference |
 | --- | ---: | ---: | ---: |
-| Warm rebuild (median) | **40 ms** | 1,320 ms | 33.0× faster |
-| Cold build (median) | **90 ms** | 1,373 ms | 15.3× faster |
-| Throughput (16 clients) | **47,718 req/sec** | 2,238 req/sec | 21.3× higher |
-| p99 latency (16 clients) | **1.02 ms** | 63.22 ms | 62.0× lower |
-| Server memory (RSS) | **5.4 MiB** | 242.3 MiB | 44.6× less RAM |
-| Install footprint | **1.53 MiB** | 176 MiB | 115× smaller |
-| Throughput (1 client) | **8,874 req/sec** | 1,648 req/sec | 5.4× higher |
-| p50 latency (1 client) | **49 µs** | 296 µs | 6.0× lower |
-| p99 latency (1 client) | **1,111 µs** | 7,427 µs | 6.7× lower |
+| Warm rebuild (median) | **34 ms** | 685 ms | 20.1× faster |
+| Cold build (median) | **95 ms** | 1,346 ms | 14.2× faster |
+| Throughput (16 clients) | **46,335 req/sec** | 1,145 req/sec | 40.5× higher |
+| p99 latency (16 clients) | **971 µs** | 78,411 µs | 80.8× lower |
+| Server memory (RSS) | **5.4 MiB** | 238.0 MiB | 43.9× less RAM |
+| Install footprint | **1.66 MiB** | 178 MiB | 107× smaller |
+| Throughput (1 client) | **25,956 req/sec** | 1,522 req/sec | 17.1× higher |
+| p50 latency (1 client) | **30 µs** | 230 µs | 7.7× lower |
+| p99 latency (1 client) | **174 µs** | 2,275 µs | 13.1× lower |
 
 RSS measures the serving process after requests. Install size compares the stripped Click binary with Astro’s `node_modules` directory. Ratios use unrounded measurements. [Inspect the raw runs](docs/BENCHMARKS.md) or run [the benchmark](bench/astro-vs-click.sh) from this repository:
 
