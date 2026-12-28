@@ -3120,3 +3120,41 @@ fn test_v070_redirect_guard_ignores_type_annotations() {
     ] { assert!(guards::redirect_error_line(bad).is_some(), "{}", bad); }
     assert_eq!(guards::redirect_error_line("function run(o: { redirect: 'error' }) {\n  return fetch(u, { redirect: 'error' });\n}"), Some(2));
 }
+
+#[test]
+fn test_builds_leave_no_staging_or_prev_dirs() {
+    let dir = portable_tmp("click-build-debris");
+    let _ = std::fs::remove_dir_all(&dir);
+    let put = |p: &str, s: &str| {
+        let at = format!("{}/{}", dir, p);
+        std::fs::create_dir_all(at.rsplit_once('/').unwrap().0).unwrap();
+        std::fs::write(&at, s).unwrap();
+    };
+    let has = |p: &str| std::path::Path::new(&format!("{}/{}", dir, p)).exists();
+    let left = || std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.ends_with(".staging") || n.ends_with(".prev")).collect::<Vec<String>>();
+    put("src/pages/index.click", "<!doctype html><html lang=\"en\"><head><title>T</title></head><body><main><h1>Hi</h1></main></body></html>");
+    put("public/a.bin", "asset");
+
+    // A write that fails halfway takes the staging folder with it
+    put("public/sitemap.xml/x.txt", "a folder where the build writes a file");
+    let err = builder::build_site(&dir, false).err().unwrap();
+    assert!(err.contains("sitemap"), "{}", err);
+    assert!(left().is_empty(), "{:?}", left());
+    std::fs::remove_dir_all(format!("{}/public/sitemap.xml", dir)).unwrap();
+
+    // While nothing is published, the previous output of a killed build may be the only copy
+    put("dist.4000000.7.prev/index.html", "old");
+    builder::build_site(&dir, false).unwrap();
+    assert!(has("dist/a.bin") && has("dist.4000000.7.prev"));
+
+    // The next build removes what dead builds left, and nothing else
+    let mine = format!("dist.{}.8.staging", std::process::id());
+    put(&format!("{}/a.bin", mine), "a build under way");
+    put("dist.4000000.9.staging/a.bin", "dead");
+    put("dist.notes.staging/a.bin", "not ours");
+    builder::build_site(&dir, false).unwrap();
+    assert!(!has("dist.4000000.7.prev") && has(&mine) && has("dist.notes.staging"), "{:?}", left());
+    assert!(has("dist.4000000.9.staging") == (std::env::consts::OS == "windows"), "{:?}", left());
+    let _ = std::fs::remove_dir_all(&dir);
+}

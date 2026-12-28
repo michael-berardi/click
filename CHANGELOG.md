@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **Build folders left on disk (`src/builder.cl`)**: a build that fails while writing no longer leaves its `dist.<pid>.<n>.staging` folder, and each build removes the `.staging` and `.prev` folders of builds that were killed. Every one of them could hold a full copy of `public/`. Folders of a build that is still running stay.
+- **`public/` on APFS, Btrfs, and XFS**: built with a Clack whose `std::fs::copy` shares blocks, copied binary and media assets take no extra space in `dist/`.
+
 ## 0.7.0 (2026-12-28)
 
 ### Animations survive the CSS purge and the port

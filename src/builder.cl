@@ -898,24 +898,48 @@ fn rename_with_retry(src: &str, dst: &str) -> Result<(), String> {
     Err(last_err)
 }
 
-fn cleanup_stale_staging_dirs(project_dir: &str, out_dir_name: &str) {
-    let prefix = format!("{}.", out_dir_name.trim_matches('/'));
-    let Ok(rd) = std::fs::read_dir(project_dir) else { return; };
+/// Removes the staging folder on every way out of a build. After publishing it has been renamed, so nothing is left to remove.
+struct StagingDir {
+    path: String,
+}
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.path.as_str());
+    }
+}
+
+/// The process id in `<out>.<pid>.<nonce>.<kind>`, for exactly that shape.
+fn build_dir_pid(name: &str, prefix: &str, suffix: &str) -> Option<u32> {
+    let (pid, nonce) = name.strip_prefix(prefix)?.strip_suffix(suffix)?.split_once('.')?;
+    if nonce.is_empty() || !nonce.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    pid.parse::<u32>().ok()
+}
+
+/// True unless the process is known to be gone.
+fn may_be_running(pid: u32, age_secs: u64) -> bool {
+    if std::env::consts::OS == "windows" { return age_secs < 3600; }
+    std::process::Command::new("/bin/kill").arg("-0").arg(pid.to_string())
+        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+        .status().map(|s| s.success()).unwrap_or(true)
+}
+
+/// Remove what killed builds left beside `out_dir`: each folder can hold a whole copy of the site.
+fn cleanup_stale_build_dirs(out_dir: &str) {
+    let out = out_dir.trim_end_matches('/');
+    let Some((parent, leaf)) = out.rsplit_once('/') else { return; };
+    let prefix = format!("{}.", leaf);
+    let Ok(rd) = std::fs::read_dir(parent) else { return; };
     for entry in rd.flatten() {
-        if let Some(name) = entry.file_name().to_str() {
-            if name.starts_with(prefix.as_str()) && name.ends_with(".staging") {
-                // Only clean up stale dirs older than 5 minutes so concurrent builds are never touched
-                let stale = entry
-                    .metadata()
-                    .ok()
-                    .and_then(|m| m.modified().ok())
-                    .and_then(|t| t.elapsed().ok())
-                    .map(|d| d.as_secs() > 300)
-                    .unwrap_or(false);
-                if stale {
-                    let _ = std::fs::remove_dir_all(entry.path());
-                }
-            }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let path = format!("{}/{}", parent, name);
+        if build_dir_pid(&name, &prefix, ".prev").is_some() {
+            // The previous output is only needed for a rollback, while nothing is published
+            if std::fs::symlink_metadata(out).is_ok() { let _ = std::fs::remove_dir_all(path.as_str()); }
+        } else if let Some(pid) = build_dir_pid(&name, &prefix, ".staging") {
+            // A concurrent build of the same site keeps its folder
+            let age = entry.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).map(|d| d.as_secs()).unwrap_or(0);
+            if !may_be_running(pid, age) { let _ = std::fs::remove_dir_all(path.as_str()); }
         }
     }
 }
@@ -967,7 +991,9 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
         .unwrap_or(0);
     let staging_dir = format!("{}.{}.{}.staging", out_dir, std::process::id(), nonce % 1_000_000);
 
+    cleanup_stale_build_dirs(out_dir.as_str());
     let _ = std::fs::remove_dir_all(staging_dir.as_str());
+    let _staging = StagingDir { path: staging_dir.clone() };
     std::fs::create_dir_all(staging_dir.as_str()).map_err(|e| format!("mkdir {}: {}", staging_dir, e))?;
 
     if let Err(e) = check_no_symlink_path(src_dir.as_str()) { let _ = std::fs::remove_dir_all(staging_dir.as_str()); return Err(e); }
