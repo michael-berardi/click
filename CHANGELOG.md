@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.2 (2026-12-28)
+
+- The release binaries are built with Clack 0.10.10. When `click build` copies binary and media files from `public/` into a new `dist/`, they share disk blocks with the originals on APFS, and on Btrfs and XFS under Linux. On APFS these copies also keep the original modification time.
+- An internal failure now ends with exit code 134 and its message, without a macOS crash report. Set `CLACK_BACKTRACE=1` to print a backtrace before the message on macOS and Linux.
+- The macOS binaries are now built for macOS 14 or newer. Earlier ones were marked as needing macOS 27, which does not run on Intel Macs.
+- The benchmarks against stock Astro are now medians of three runs. They replace the 0.7.1 figures, which came from a single run with much slower Astro results.
+
 ## 0.7.1 (2026-12-28)
 
 - With `security.allow_payment = true`, Click sends `Cross-Origin-Opener-Policy: same-origin-allow-popups` so embedded checkout and wallet popups stay connected to their opener. The default remains `same-origin`.
