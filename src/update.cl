@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-pub const VERSION: &str = "0.5.0";
+pub const VERSION: &str = "0.5.1";
 
 const AGENT: &str = "click-update-check";
 const DAY: u64 = 86400;
@@ -257,7 +257,7 @@ fn fetch_latest_tag() -> Result<String, String> {
 
 pub fn platform_asset_name_for(os_name: &str, arch_name: &str) -> Result<String, String> {
     let (os, ext) = match os_name {
-        "macos" => ("darwin", ""),
+        "macos" => ("macos", ""),
         "linux" => ("linux", ""),
         "windows" => ("windows", ".exe"),
         other => return Err(format!("unsupported OS: {}", other)),

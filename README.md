@@ -60,7 +60,7 @@ Click escapes template values by context and validates JSON-LD. The native HTTP/
 
 ## Install
 
-Install the SHA-256 verified release binary on **macOS** (Apple silicon or Intel) or **Linux** (arm64 or x86_64):
+Install the SHA-256 verified release binary on **macOS** (Apple Silicon arm64 or Apple Intel x86_64) or **Linux** (arm64 or x86_64):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/michael-berardi/click/main/install.sh | sh
@@ -100,7 +100,7 @@ Starting from a URL? Replace the first command with `click port https://your-sit
 
 ## Build and deploy
 
-The five native binaries cover macOS and Linux on arm64 and x86_64, plus Windows on x86_64. The built-in pure-Clack Gzip encoder needs no external tools. A strict three-page build took 5 ms on Linux arm64 and 22 ms on Windows x86_64.
+The five native binaries cover macOS (Apple Silicon arm64, Apple Intel x86_64), Linux (arm64, x86_64), and Windows (x86_64). The built-in pure-Clack Gzip encoder needs no external tools. A strict three-page build took 5 ms on Linux arm64 and 22 ms on Windows x86_64.
 
 - **Cloudflare Pages:** `click build --strict --target cloudflare click-preview` writes cache headers and skips redundant compressed files.
 - **AWS:** `click build --strict --target aws click-preview` emits a deployment manifest for S3 and CloudFront.

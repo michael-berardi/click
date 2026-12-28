@@ -1549,7 +1549,8 @@ fn test_v050_pure_clack_gzip_markdown_slots_scoped_css_and_targets() {
     // 2. Platform asset naming supports macOS, Linux, AND Windows
     assert_eq!(update::platform_asset_name_for("windows", "x86_64").unwrap(), "click-windows-x86_64.exe");
     assert_eq!(update::platform_asset_name_for("linux", "aarch64").unwrap(), "click-linux-arm64");
-    assert_eq!(update::platform_asset_name_for("macos", "x86_64").unwrap(), "click-darwin-x86_64");
+    assert_eq!(update::platform_asset_name_for("macos", "x86_64").unwrap(), "click-macos-x86_64");
+    assert_eq!(update::platform_asset_name_for("macos", "aarch64").unwrap(), "click-macos-arm64");
 
     // 3. Scaffold refuses non-empty directory without --force (P0.1), succeeds with --force
     let dir = portable_tmp("click-v050-features");

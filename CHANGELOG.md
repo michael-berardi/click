@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.1 (2026-12-28)
+
+### Changed
+- Renamed macOS release binaries from `click-darwin-arm64` / `click-darwin-x86_64` to `click-macos-arm64` / `click-macos-x86_64` and labeled macOS downloads explicitly as Apple Silicon (`arm64`) and Apple Intel (`x86_64`).
+
 ## 0.5.0 (2026-12-28)
 
 ### Cross-Platform & Universal Device Compatibility

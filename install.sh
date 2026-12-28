@@ -8,7 +8,8 @@ OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 ARCH="$(uname -m)"
 
 case "$OS" in
-  darwin|linux) ;;
+  darwin) OS="macos" ;;
+  linux) ;;
   *) echo "click install: unsupported OS $OS (use install.ps1 on Windows)" >&2; exit 1 ;;
 esac
 
@@ -52,7 +53,7 @@ fi
 
 if [ -n "${XDG_CACHE_HOME:-}" ]; then
   CACHE_DIR="$XDG_CACHE_HOME/click"
-elif [ "$OS" = "darwin" ]; then
+elif [ "$OS" = "macos" ]; then
   CACHE_DIR="$HOME/Library/Caches/click"
 else
   CACHE_DIR="$HOME/.cache/click"
