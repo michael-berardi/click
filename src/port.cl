@@ -91,7 +91,7 @@ fn is_asset_ext(path: &str) -> bool {
     l.ends_with(".webp") || l.ends_with(".avif") || l.ends_with(".png")
         || l.ends_with(".jpg") || l.ends_with(".jpeg") || l.ends_with(".svg")
         || l.ends_with(".ico") || l.ends_with(".woff2") || l.ends_with(".woff")
-        || l.ends_with(".gif") || l.ends_with(".webmanifest")
+        || l.ends_with(".gif") || l.ends_with(".webmanifest") || l.ends_with(".csv") || l.ends_with(".pdf")
 }
 
 fn is_http_url(s: &str) -> bool {
@@ -687,33 +687,236 @@ fn strip_unsafe_attrs(html: &str) -> String {
 }
 
 /// Generic Zero-JS Interactive Lowering: converts detected client widgets into pure CSS/HTML primitives.
-fn lower_interactive_widgets(html: &str) -> (String, String, usize) {
-    let mut out = html.to_string();
-    let mut extra_css = String::new();
-    let mut count: usize = 0;
-
-    // 1. Accessibility Options button (`data-a11y-open`) -> pure CSS `:target` WCAG 2.1 AA dialog
-    if out.contains("data-a11y-open") {
-        if let Some(pos) = out.find("data-a11y-open") {
-            if let Some(btn_s) = out[..pos].rfind("<button") {
-                if let Some(btn_e_rel) = out[btn_s..].find("</button>") {
-                    let btn_e = btn_s + btn_e_rel + 9;
-                    let orig = &out[btn_s..btn_e];
-                    let cls = sanitize_attr_token_list(extract_attr_value(orig, "class").as_str());
-                    let replacement = format!(
-                        "<a href=\"#click-a11y-dialog\" class=\"{}\">Accessibility Options</a>",
-                        cls
-                    );
-                    out = format!("{}{}{}", &out[..btn_s], replacement, &out[btn_e..]);
-                    out = format!("{}{}{}", A11Y_ZERO_JS_INPUTS_HTML, out, A11Y_ZERO_JS_DIALOG_HTML);
-                    extra_css.push_str(A11Y_ZERO_JS_DIALOG_CSS);
-                    count += 1;
+fn find_enclosing_div_open(html: &str, pos: usize) -> Option<(usize, usize)> {
+    // Walk backwards from `pos` to locate the enclosing `<div ...>` opening tag.
+    let bytes = html.as_bytes();
+    let mut i = pos;
+    let mut depth: isize = 0;
+    while i > 0 {
+        i -= 1;
+        if bytes[i] == b'<' {
+            let tail = &html[i..];
+            let lower_tail = if tail.len() >= 6 { tail[..6].to_ascii_lowercase() } else { tail.to_ascii_lowercase() };
+            if lower_tail.starts_with("</div") {
+                depth += 1;
+            } else if lower_tail.starts_with("<div") {
+                let next_b = tail.as_bytes().get(4).copied().unwrap_or(b' ');
+                if next_b == b' ' || next_b == b'>' || next_b == b'\t' || next_b == b'\n' || next_b == b'/' {
+                    if depth == 0 {
+                        if let Some(gt) = html[i..].find('>') {
+                            return Some((i, i + gt + 1));
+                        }
+                        return None;
+                    }
+                    depth -= 1;
                 }
             }
         }
     }
+    None
+}
 
-    // 2. Generic marquee pause button (`aria-label` mentioning pause + scroll/marquee) -> pure CSS checkbox pause toggle
+fn add_class_to_open_tag(open_tag: &str, extra_cls: &str) -> String {
+    if let Some(cp) = open_tag.find("class=\"") {
+        let s = cp + 7;
+        if let Some(e) = open_tag[s..].find('"') {
+            let existing = &open_tag[s..s + e];
+            if existing.split_whitespace().any(|c| c == extra_cls) {
+                return open_tag.to_string();
+            }
+            return format!("{}{} {}{}", &open_tag[..s], existing, extra_cls, &open_tag[s + e..]);
+        }
+    }
+    if open_tag.ends_with('>') {
+        format!("{} class=\"{}\">", &open_tag[..open_tag.len() - 1], extra_cls)
+    } else {
+        open_tag.to_string()
+    }
+}
+
+fn extract_inner_between(hay: &str, attr_needle: &str, close_tag: &str) -> String {
+    if let Some(p) = hay.find(attr_needle) {
+        if let Some(gt) = hay[p..].find('>') {
+            let s = p + gt + 1;
+            if let Some(e) = hay[s..].find(close_tag) {
+                return strip_tags_plain(&hay[s..s + e]);
+            }
+        }
+    }
+    String::new()
+}
+
+fn strip_tags_plain(s: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for ch in s.chars() {
+        if ch == '<' {
+            in_tag = true;
+            continue;
+        }
+        if ch == '>' {
+            in_tag = false;
+            continue;
+        }
+        if !in_tag {
+            out.push(ch);
+        }
+    }
+    out.split_whitespace().collect::<Vec<&str>>().join(" ")
+}
+
+fn extract_a11y_toggle_label(dialog_html: &str, key: &str, default_label: &str) -> String {
+    let pat = format!("data-a11y-toggle=\"{}\"", key);
+    let txt = extract_inner_between(dialog_html, pat.as_str(), "</button>");
+    if txt.is_empty() { default_label.to_string() } else { txt }
+}
+
+fn extract_a11y_btn_label(dialog_html: &str, attr_pat: &str, default_label: &str) -> String {
+    let txt = extract_inner_between(dialog_html, attr_pat, "</button>");
+    if txt.is_empty() { default_label.to_string() } else { txt }
+}
+
+/// Deprioritize large decorative `loading="eager"` images (width > 96, no explicit fetchpriority)
+/// when a page has multiple eager images so preloaded primary webfonts and LCP paint first.
+fn hint_secondary_eager_images(html: &str) -> String {
+    if html.matches("loading=\"eager\"").count() < 3 {
+        return html.to_string();
+    }
+    let mut out = String::with_capacity(html.len() + 128);
+    let mut pos: usize = 0;
+    while let Some(rel) = html[pos..].find("<img ") {
+        let s = pos + rel;
+        out.push_str(&html[pos..s]);
+        let Some(gt_rel) = html[s..].find('>') else {
+            out.push_str(&html[s..]);
+            return out;
+        };
+        let tag = &html[s..s + gt_rel + 1];
+        let tag_l = tag.to_ascii_lowercase();
+        let w_val: usize = extract_attr_value(tag, "width").parse().unwrap_or(0);
+        if tag_l.contains("loading=\"eager\"") && !tag_l.contains("fetchpriority=") && w_val > 96 {
+            let patched = tag.replacen("loading=\"eager\"", "loading=\"eager\" fetchpriority=\"low\"", 1);
+            out.push_str(patched.as_str());
+        } else {
+            out.push_str(tag);
+        }
+        pos = s + gt_rel + 1;
+    }
+    out.push_str(&html[pos..]);
+    out
+}
+
+pub fn lower_interactive_widgets(html: &str) -> (String, String, usize) {
+    let mut out = html.to_string();
+    let mut extra_css = String::new();
+    let mut count: usize = 0;
+
+    // 1. Accessibility Options triggers (`data-a11y-open`) + `<dialog id="a11y-dialog">` -> pure CSS checkbox + <form> WCAG 2.1 AA dialog (0 B JS, zero scroll jump)
+    if out.contains("data-a11y-open") {
+        let mut a11y_triggers: usize = 0;
+        let mut scan: usize = 0;
+        while let Some(rel) = out[scan..].find("data-a11y-open") {
+            let pos = scan + rel;
+            let Some(btn_s) = out[..pos].rfind("<button") else {
+                scan = pos + 14;
+                continue;
+            };
+            let Some(gt_rel) = out[btn_s..].find('>') else { break; };
+            let Some(btn_e_rel) = out[btn_s..].find("</button>") else { break; };
+            let btn_e = btn_s + btn_e_rel + 9;
+            if pos >= btn_s + gt_rel + 1 {
+                scan = pos + 14;
+                continue;
+            }
+            let open_tag = &out[btn_s..btn_s + gt_rel + 1];
+            let inner = out[btn_s + gt_rel + 1..btn_s + btn_e_rel].to_string();
+            let cls = sanitize_attr_token_list(extract_attr_value(open_tag, "class").as_str());
+            let lbl_text = if inner.trim().is_empty() { "Accessibility Options".to_string() } else { inner };
+            let replacement = format!(
+                "<label for=\"click-a11y-open\" class=\"{} cursor-pointer\" role=\"button\" tabindex=\"0\">{}</label>",
+                cls, lbl_text
+            );
+            out = format!("{}{}{}", &out[..btn_s], replacement, &out[btn_e..]);
+            scan = btn_s + replacement.len();
+            a11y_triggers += 1;
+        }
+
+        if a11y_triggers > 0 {
+            // Parse localized copy from existing `<dialog id="a11y-dialog">...</dialog>` if present, and remove dead JS dialog
+            let mut title_txt = "Accessibility Options".to_string();
+            let mut close_txt = "Close".to_string();
+            let mut size_lbl = "Text size".to_string();
+            let mut sz_norm = "Normal".to_string();
+            let mut sz_lg = "Large".to_string();
+            let mut sz_xl = "Larger".to_string();
+            let mut sw_contrast = "High contrast".to_string();
+            let mut sw_motion = "Reduce motion".to_string();
+            let mut sw_links = "Underline links".to_string();
+            let mut sw_spacing = "Readable spacing".to_string();
+            let mut reset_txt = "Reset to defaults".to_string();
+            let mut stmt_href = "/accessibility".to_string();
+            let mut stmt_txt = "Accessibility statement".to_string();
+
+            if let Some(d_pos) = out.find("<dialog id=\"a11y-dialog\"") {
+                if let Some(d_end_rel) = out[d_pos..].find("</dialog>") {
+                    let d_end = d_pos + d_end_rel + 9;
+                    let d_html = out[d_pos..d_end].to_string();
+                    let t = extract_inner_between(d_html.as_str(), "id=\"a11y-dialog-title\"", "</h2>");
+                    if !t.is_empty() { title_txt = t; }
+                    close_txt = extract_a11y_btn_label(d_html.as_str(), "data-a11y-close", "Close");
+                    let sl = extract_inner_between(d_html.as_str(), "id=\"a11y-size-label\"", "</p>");
+                    if !sl.is_empty() { size_lbl = sl; }
+                    sz_norm = extract_a11y_btn_label(d_html.as_str(), "data-a11y-text-btn=\"normal\"", "Normal");
+                    sz_lg = extract_a11y_btn_label(d_html.as_str(), "data-a11y-text-btn=\"lg\"", "Large");
+                    sz_xl = extract_a11y_btn_label(d_html.as_str(), "data-a11y-text-btn=\"xl\"", "Larger");
+                    sw_contrast = extract_a11y_toggle_label(d_html.as_str(), "contrast", "High contrast");
+                    sw_motion = extract_a11y_toggle_label(d_html.as_str(), "motion", "Reduce motion");
+                    sw_links = extract_a11y_toggle_label(d_html.as_str(), "links", "Underline links");
+                    sw_spacing = extract_a11y_toggle_label(d_html.as_str(), "spacing", "Readable spacing");
+                    reset_txt = extract_a11y_btn_label(d_html.as_str(), "data-a11y-reset", "Reset to defaults");
+                    if let Some(ap) = d_html.find("class=\"a11y-link\"") {
+                        if let Some(a_s) = d_html[..ap].rfind("<a ") {
+                            if let Some(a_gt) = d_html[a_s..].find('>') {
+                                if let Some(a_e) = d_html[a_s..].find("</a>") {
+                                    let href = extract_attr_value(&d_html[a_s..a_s + a_gt + 1], "href");
+                                    if is_safe_asset_path(href.as_str()) {
+                                        stmt_href = href;
+                                    }
+                                    let txt = strip_tags_plain(&d_html[a_s + a_gt + 1..a_s + a_e]);
+                                    if !txt.is_empty() { stmt_txt = txt; }
+                                }
+                            }
+                        }
+                    }
+                    out = format!("{}{}", &out[..d_pos], &out[d_end..]);
+                }
+            }
+
+            let a11y_modal_html = format!(
+                "<input type=\"checkbox\" id=\"click-a11y-open\" class=\"sr-only\" aria-label=\"{}\"/><div id=\"click-a11y-dialog\" class=\"click-a11y-modal\" role=\"dialog\" aria-modal=\"true\" aria-labelledby=\"click-a11y-title\"><label for=\"click-a11y-open\" class=\"click-a11y-backdrop\"><span class=\"sr-only\">{}</span></label><form class=\"a11y-dialog click-a11y-form\" action=\"#\"><input type=\"radio\" name=\"click-a11y-size\" id=\"a11y-size-normal\" class=\"sr-only\" checked/><input type=\"radio\" name=\"click-a11y-size\" id=\"a11y-size-lg\" class=\"sr-only\"/><input type=\"radio\" name=\"click-a11y-size\" id=\"a11y-size-xl\" class=\"sr-only\"/><input type=\"checkbox\" id=\"a11y-contrast\" class=\"sr-only\"/><input type=\"checkbox\" id=\"a11y-motion\" class=\"sr-only\"/><input type=\"checkbox\" id=\"a11y-underline\" class=\"sr-only\"/><input type=\"checkbox\" id=\"a11y-spacing\" class=\"sr-only\"/><div class=\"a11y-panel\"><div class=\"a11y-row\"><h2 id=\"click-a11y-title\">{}</h2><label for=\"click-a11y-open\" class=\"a11y-btn click-a11y-close\" role=\"button\" tabindex=\"0\">{}</label></div><div role=\"group\" aria-labelledby=\"click-a11y-size-label\"><p id=\"click-a11y-size-label\">{}</p><div class=\"a11y-sizes\"><label for=\"a11y-size-normal\" class=\"a11y-btn click-a11y-sz-normal\">{}</label><label for=\"a11y-size-lg\" class=\"a11y-btn click-a11y-sz-lg\">{}</label><label for=\"a11y-size-xl\" class=\"a11y-btn click-a11y-sz-xl\">{}</label></div></div><label for=\"a11y-contrast\" class=\"a11y-switch click-a11y-sw-contrast\"><span>{}</span><span class=\"a11y-knob\" aria-hidden=\"true\"></span></label><label for=\"a11y-motion\" class=\"a11y-switch click-a11y-sw-motion\"><span>{}</span><span class=\"a11y-knob\" aria-hidden=\"true\"></span></label><label for=\"a11y-underline\" class=\"a11y-switch click-a11y-sw-underline\"><span>{}</span><span class=\"a11y-knob\" aria-hidden=\"true\"></span></label><label for=\"a11y-spacing\" class=\"a11y-switch click-a11y-sw-spacing\"><span>{}</span><span class=\"a11y-knob\" aria-hidden=\"true\"></span></label><div class=\"a11y-row\"><button type=\"reset\" class=\"a11y-btn\">{}</button><a class=\"a11y-link\" href=\"{}\">{}</a></div></div></form></div>",
+                security::escape_html(title_txt.as_str()),
+                security::escape_html(close_txt.as_str()),
+                security::escape_html(title_txt.as_str()),
+                security::escape_html(close_txt.as_str()),
+                security::escape_html(size_lbl.as_str()),
+                security::escape_html(sz_norm.as_str()),
+                security::escape_html(sz_lg.as_str()),
+                security::escape_html(sz_xl.as_str()),
+                security::escape_html(sw_contrast.as_str()),
+                security::escape_html(sw_motion.as_str()),
+                security::escape_html(sw_links.as_str()),
+                security::escape_html(sw_spacing.as_str()),
+                security::escape_html(reset_txt.as_str()),
+                security::escape_html(stmt_href.as_str()),
+                security::escape_html(stmt_txt.as_str())
+            );
+            out.push_str(a11y_modal_html.as_str());
+            extra_css.push_str(A11Y_ZERO_JS_DIALOG_CSS);
+            count += a11y_triggers;
+        }
+    }
+
+    // 2. Generic marquee pause button -> insert checkbox BEFORE marquee track inside parent row + swap Pause/Play SVG (0 B JS)
     {
         let mut scan = 0usize;
         while let Some(b_rel) = out[scan..].find("<button") {
@@ -722,14 +925,28 @@ fn lower_interactive_widgets(html: &str) -> (String, String, usize) {
             let Some(btn_e_rel) = out[btn_s..].find("</button>") else { break; };
             let open_tag = &out[btn_s..btn_s + gt_rel + 1];
             let al = extract_attr_value(open_tag, "aria-label").to_ascii_lowercase();
-            if al.contains("pause") && (al.contains("scroll") || al.contains("marquee") || al.contains("list")) {
+            let cls_raw_l = extract_attr_value(open_tag, "class").to_ascii_lowercase();
+            let is_mq_pause = (al.contains("pause") && (al.contains("scroll") || al.contains("marquee") || al.contains("list")))
+                || al.contains("pausar")
+                || al.contains("暂停")
+                || cls_raw_l.split_whitespace().any(|c| c == "cm-pause" || c.contains("marquee-pause"));
+            if is_mq_pause {
                 let cls = sanitize_attr_token_list(extract_attr_value(open_tag, "class").as_str());
-                let inner = &out[btn_s + gt_rel + 1..btn_s + btn_e_rel];
-                let rep = format!(
-                    "<input type=\"checkbox\" id=\"click-marquee-pause\" class=\"sr-only click-mq-ctl\" aria-label=\"Pause scrolling\"/><label for=\"click-marquee-pause\" class=\"{} click-mq-btn\" title=\"Pause or resume scrolling\"><span class=\"sr-only\">Pause or resume scrolling</span>{}</label>",
-                    cls, inner
+                let inner = out[btn_s + gt_rel + 1..btn_s + btn_e_rel].to_string();
+                let play_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><polygon points=\"6 3 20 12 6 21 6 3\"></polygon></svg>";
+                let lbl = format!(
+                    "<label for=\"click-marquee-pause\" class=\"{} click-mq-btn\" title=\"Pause or resume scrolling\" role=\"button\" tabindex=\"0\"><span class=\"sr-only\">Pause or resume scrolling</span><span class=\"click-mq-ico-pause\">{}</span><span class=\"click-mq-ico-play\" aria-hidden=\"true\">{}</span></label>",
+                    cls, inner, play_svg
                 );
-                out = format!("{}{}{}", &out[..btn_s], rep, &out[btn_s + btn_e_rel + 9..]);
+                let cb_html = "<input type=\"checkbox\" id=\"click-marquee-pause\" class=\"sr-only click-mq-ctl\" aria-label=\"Pause scrolling\"/>";
+                if let Some((row_s, row_e)) = find_enclosing_div_open(out.as_str(), btn_s) {
+                    let row_open = add_class_to_open_tag(&out[row_s..row_e], "click-mq-row");
+                    let between = out[row_e..btn_s].to_string();
+                    let after = out[btn_s + btn_e_rel + 9..].to_string();
+                    out = format!("{}{}{}{}{}{}", &out[..row_s], row_open, cb_html, between, lbl, after);
+                } else {
+                    out = format!("{}{}{}{}", &out[..btn_s], cb_html, lbl, &out[btn_s + btn_e_rel + 9..]);
+                }
                 extra_css.push_str(MARQUEE_ZERO_JS_CSS);
                 count += 1;
                 break;
@@ -738,7 +955,7 @@ fn lower_interactive_widgets(html: &str) -> (String, String, usize) {
         }
     }
 
-    // 3. Tablist widget (`role="tablist"` + `role="tab"` + `aria-controls`) -> pure CSS radio tabs (0 B JS)
+    // 3. Tablist widget (`role="tablist"` + `role="tab"` + `aria-controls`) -> pure CSS radio tabs + dynamic captions (0 B JS)
     if out.contains("role=\"tablist\"") && out.contains("role=\"tab\"") {
         if let Some(tl_pos) = out.find("role=\"tablist\"") {
             if let Some(tl_open) = out[..tl_pos].rfind("<div") {
@@ -768,6 +985,14 @@ fn lower_interactive_widgets(html: &str) -> (String, String, usize) {
                         let tl_cls = sanitize_attr_token_list(extract_attr_value(tl_head, "class").as_str());
                         let tl_aria = sanitize_single_line(extract_attr_value(tl_head, "aria-label").as_str());
                         labels_html.push_str(&format!("<div role=\"radiogroup\" aria-label=\"{}\" class=\"{}\">", tl_aria, tl_cls));
+
+                        // Emit base rules BEFORE checked rules for clean cascade ordering
+                        extra_css.push_str(".click-tab-lbl{cursor:pointer;display:inline-flex;align-items:center;justify-content:center;min-width:44px}\n");
+                        extra_css.push_str(".click-tab-radio ~ * [role=\"tabpanel\"]{opacity:0!important;visibility:hidden!important;pointer-events:none!important;transition:opacity 240ms ease}\n");
+                        extra_css.push_str(".click-tab-radio ~ figure [data-click-exhibit]{opacity:0!important;visibility:hidden!important;pointer-events:none!important;transition:opacity 280ms ease,transform 280ms ease}\n");
+                        extra_css.push_str(".click-cap-stack{display:grid}\n");
+                        extra_css.push_str(".click-cap-stack > [data-click-caption]{grid-area:1/1;opacity:0!important;visibility:hidden!important;pointer-events:none!important;transition:opacity 220ms ease}\n");
+
                         for (idx, (_tid, ctrl, cls, label_txt)) in tabs.iter().enumerate() {
                             let rid = format!("click-tab-radio-{}", idx);
                             let checked = if idx == 0 { " checked" } else { "" };
@@ -780,7 +1005,7 @@ fn lower_interactive_widgets(html: &str) -> (String, String, usize) {
                                 rid, cls, idx, label_txt
                             ));
                             extra_css.push_str(&format!(
-                                "#click-tab-radio-{}:checked ~ [role=\"radiogroup\"] label[for=\"click-tab-radio-{}\"]{{color:var(--text-primary,var(--text-primary,#f8fafc));border-bottom-color:var(--accent-primary,var(--accent-primary,#0ea5e9));background:transparent}}\n",
+                                "#click-tab-radio-{}:checked ~ [role=\"radiogroup\"] label[for=\"click-tab-radio-{}\"]{{color:var(--text-primary,#f8fafc);border-bottom-color:var(--accent-primary,#0ea5e9);background:transparent}}\n",
                                 idx, idx
                             ));
                             extra_css.push_str(&format!(
@@ -791,27 +1016,127 @@ fn lower_interactive_widgets(html: &str) -> (String, String, usize) {
                                 "#click-tab-radio-{}:checked ~ figure [data-click-exhibit=\"{}\"]{{opacity:1!important;visibility:visible!important;pointer-events:auto!important;transform:none!important}}\n",
                                 idx, idx
                             ));
+                            extra_css.push_str(&format!(
+                                "#click-tab-radio-{}:checked ~ figure [data-click-caption=\"{}\"]{{opacity:1!important;visibility:visible!important;pointer-events:auto!important}}\n",
+                                idx, idx
+                            ));
                         }
                         labels_html.push_str("</div>");
-                        extra_css.push_str(".click-tab-lbl{cursor:pointer;display:inline-flex;align-items:center}\n");
-                        extra_css.push_str(".click-tab-radio ~ * [role=\"tabpanel\"]{opacity:0!important;visibility:hidden!important;pointer-events:none!important;transition:opacity 240ms ease}\n");
-                        extra_css.push_str(".click-tab-radio ~ figure [data-click-exhibit]{opacity:0!important;visibility:hidden!important;pointer-events:none!important;transition:opacity 280ms ease,transform 280ms ease}\n");
 
                         let mut after_tl = out[tl_end..].to_string();
+
+                        // Collect panel headings & links so synthesized captions stay accurate across tabs
+                        let mut panel_info: Vec<(String, String, String)> = Vec::new();
+                        for (_tid, ctrl, _cls, label_txt) in &tabs {
+                            let id_needle = format!("id=\"{}\"", ctrl);
+                            let mut h3_txt = label_txt.clone();
+                            let mut href_val = String::new();
+                            let mut link_txt = String::new();
+                            if let Some(pp) = after_tl.find(id_needle.as_str()) {
+                                let p_chunk_end = std::cmp::min(after_tl.len(), pp + 1600);
+                                let mut pe = p_chunk_end;
+                                while pe < after_tl.len() && !after_tl.is_char_boundary(pe) { pe += 1; }
+                                let chunk = &after_tl[pp..pe];
+                                if let Some(hs) = chunk.find("<h3") {
+                                    if let Some(hgt) = chunk[hs..].find('>') {
+                                        if let Some(he) = chunk[hs..].find("</h3>") {
+                                            let t = strip_tags_plain(&chunk[hs + hgt + 1..hs + he]);
+                                            if !t.is_empty() { h3_txt = t; }
+                                        }
+                                    }
+                                }
+                                if let Some(as_) = chunk.find("<a ") {
+                                    if let Some(agt) = chunk[as_..].find('>') {
+                                        if let Some(ae) = chunk[as_..].find("</a>") {
+                                            let atag = &chunk[as_..as_ + agt + 1];
+                                            let h = extract_attr_value(atag, "href");
+                                            if is_safe_asset_path(h.as_str()) {
+                                                href_val = h;
+                                                link_txt = chunk[as_ + agt + 1..as_ + ae].trim().to_string();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            panel_info.push((h3_txt, href_val, link_txt));
+                        }
+
                         if let Some(fig_s) = after_tl.find("<figure") {
                             if let Some(fig_e_rel) = after_tl[fig_s..].find("</figure>") {
                                 let mut fig = after_tl[fig_s..fig_s + fig_e_rel + 9].to_string();
                                 let mut ex_idx: usize = 0;
                                 let mut scan_pos: usize = 0;
+                                let mut identity_tabs: Vec<usize> = Vec::new();
                                 while ex_idx < tabs.len() {
                                     if let Some(da_rel) = fig[scan_pos..].find("data-active=\"") {
                                         let abs = scan_pos + da_rel;
+                                        // Peek exhibit content to detect non-browser / identity exhibit for lens accent
+                                        let peek_end = std::cmp::min(fig.len(), abs + 450);
+                                        let mut pe = peek_end;
+                                        while pe < fig.len() && !fig.is_char_boundary(pe) { pe += 1; }
+                                        let peek = &fig[abs..pe];
+                                        if peek.contains("identity") && !peek.contains("browser") {
+                                            identity_tabs.push(ex_idx);
+                                        }
                                         let tag_ins = format!("data-click-exhibit=\"{}\" ", ex_idx);
                                         fig = format!("{}{}{}", &fig[..abs], tag_ins, &fig[abs..]);
                                         scan_pos = abs + tag_ins.len() + 13;
                                         ex_idx += 1;
                                     } else {
                                         break;
+                                    }
+                                }
+                                for id_idx in identity_tabs {
+                                    extra_css.push_str(&format!(
+                                        "#click-tab-radio-{}:checked ~ figure [data-identity]{{border-color:color-mix(in srgb,var(--accent-verdant,#6ee87a) 30%,transparent)}}\n",
+                                        id_idx
+                                    ));
+                                }
+
+                                // Lower single SSR <figcaption> into a grid stack of per-tab captions (tab 0 untouched pixel-for-pixel!)
+                                if let Some(fc_s) = fig.find("<figcaption") {
+                                    if let Some(fc_gt) = fig[fc_s..].find('>') {
+                                        if let Some(fc_e_rel) = fig[fc_s..].find("</figcaption>") {
+                                            let fc_open = &fig[fc_s..fc_s + fc_gt + 1];
+                                            let fc_cls = sanitize_attr_token_list(extract_attr_value(fc_open, "class").as_str());
+                                            let fc_inner0 = &fig[fc_s + fc_gt + 1..fc_s + fc_e_rel];
+                                            // Extract span & link classes from caption 0 for matching typography
+                                            let mut meta_cls = String::new();
+                                            if let Some(sp) = fc_inner0.find("<span") {
+                                                if let Some(sgt) = fc_inner0[sp..].find('>') {
+                                                    meta_cls = sanitize_attr_token_list(extract_attr_value(&fc_inner0[sp..sp + sgt + 1], "class").as_str());
+                                                }
+                                            }
+                                            let mut link_cls = String::new();
+                                            if let Some(ap) = fc_inner0.find("<a ") {
+                                                if let Some(agt) = fc_inner0[ap..].find('>') {
+                                                    link_cls = sanitize_attr_token_list(extract_attr_value(&fc_inner0[ap..ap + agt + 1], "class").as_str());
+                                                }
+                                            }
+                                            let mut stack = String::from("<div class=\"click-cap-stack\">");
+                                            stack.push_str(&format!(
+                                                "<figcaption class=\"{}\" data-click-caption=\"0\">{}</figcaption>",
+                                                fc_cls, fc_inner0
+                                            ));
+                                            for idx in 1..tabs.len() {
+                                                let (ref h3_txt, ref href_val, ref link_txt) = panel_info[idx];
+                                                let link_html = if !href_val.is_empty() && !link_txt.is_empty() {
+                                                    format!("<a class=\"{}\" href=\"{}\">{}</a>", link_cls, security::escape_html(href_val.as_str()), link_txt)
+                                                } else {
+                                                    String::new()
+                                                };
+                                                stack.push_str(&format!(
+                                                    "<figcaption class=\"{}\" data-click-caption=\"{}\"><span class=\"{}\">{}</span>{}</figcaption>",
+                                                    fc_cls,
+                                                    idx,
+                                                    meta_cls,
+                                                    security::escape_html(h3_txt.as_str()),
+                                                    link_html
+                                                ));
+                                            }
+                                            stack.push_str("</div>");
+                                            fig = format!("{}{}{}", &fig[..fc_s], stack, &fig[fc_s + fc_e_rel + 13..]);
+                                        }
                                     }
                                 }
                                 after_tl = format!("{}{}{}", &after_tl[..fig_s], fig, &after_tl[fig_s + fig_e_rel + 9..]);
@@ -826,7 +1151,7 @@ fn lower_interactive_widgets(html: &str) -> (String, String, usize) {
         }
     }
 
-    // 4. Generic mobile navigation toggle (`<button aria-controls="..." aria-label="...menu...">`) -> pure CSS checkbox drawer (0 B JS)
+    // 4. Generic mobile navigation toggle -> clean portal-like checkbox drawer at end of body (0 B JS, preserves exact <nav> link count)
     {
         let mut scan = 0usize;
         while let Some(b_rel) = out[scan..].find("<button") {
@@ -836,35 +1161,75 @@ fn lower_interactive_widgets(html: &str) -> (String, String, usize) {
             let open_tag = &out[btn_s..btn_s + gt_rel + 1];
             let ctrl = sanitize_attr_token_list(extract_attr_value(open_tag, "aria-controls").as_str());
             let al = extract_attr_value(open_tag, "aria-label").to_ascii_lowercase();
-            if !ctrl.is_empty() && al.contains("menu") && ctrl.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            let ctrl_l = ctrl.to_ascii_lowercase();
+            let is_mnav = !ctrl.is_empty()
+                && ctrl.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                && (al.contains("menu") || al.contains("menú") || al.contains("菜单") || ctrl_l.contains("menu") || ctrl_l.contains("mobile-nav"));
+            if is_mnav {
                 let cls = sanitize_attr_token_list(extract_attr_value(open_tag, "class").as_str());
-                let inner = &out[btn_s + gt_rel + 1..btn_s + btn_e_rel];
-                        let mut drawer_links = String::new();
-                        if let Some(nav_s) = out[..btn_s].rfind("<nav") {
-                            let nav_chunk = &out[nav_s..btn_s];
-                            let mut lp = 0;
-                            while let Some(a_rel) = nav_chunk[lp..].find("<a ") {
-                                let as_ = lp + a_rel;
-                                let Some(agt) = nav_chunk[as_..].find('>') else { break; };
-                                let Some(ae) = nav_chunk[as_..].find("</a>") else { break; };
-                                let atag = &nav_chunk[as_..as_ + agt + 1];
-                                let href = extract_attr_value(atag, "href");
-                                let txt = nav_chunk[as_ + agt + 1..as_ + ae].trim();
-                                if href.starts_with('/') && !href.starts_with("//") && href != "/" && security::is_safe_url(href.as_str()) && !txt.is_empty() && !txt.contains('<') {
-                                    drawer_links.push_str(&format!(
-                                        "<a href=\"{}\" class=\"click-mnav-link\">{}</a>",
-                                        security::escape_html(href.as_str()),
-                                        txt
-                                    ));
-                                }
-                                lp = as_ + ae + 4;
+                let inner = out[btn_s + gt_rel + 1..btn_s + btn_e_rel].to_string();
+                let mut links: Vec<(String, String)> = Vec::new();
+                let mut lang_links: Vec<(String, String)> = Vec::new();
+                if let Some(nav_s) = out[..btn_s].rfind("<nav") {
+                    let nav_chunk = &out[nav_s..btn_s];
+                    let mut lp = 0;
+                    while let Some(a_rel) = nav_chunk[lp..].find("<a ") {
+                        let as_ = lp + a_rel;
+                        let Some(agt) = nav_chunk[as_..].find('>') else { break; };
+                        let Some(ae) = nav_chunk[as_..].find("</a>") else { break; };
+                        let atag = &nav_chunk[as_..as_ + agt + 1];
+                        let href = extract_attr_value(atag, "href");
+                        let txt = nav_chunk[as_ + agt + 1..as_ + ae].trim();
+                        if href.starts_with('/') && !href.starts_with("//") && href != "/" && security::is_safe_url(href.as_str()) && !txt.is_empty() && !txt.contains('<') {
+                            let atag_l = atag.to_ascii_lowercase();
+                            if atag_l.contains("hreflang=") || atag_l.contains(" lang=") {
+                                lang_links.push((href, txt.to_string()));
+                            } else {
+                                links.push((href, txt.to_string()));
                             }
                         }
-                        let rep = format!(
-                            "<input type=\"checkbox\" id=\"click-mobile-nav\" class=\"sr-only\" aria-label=\"Toggle navigation menu\"/><label for=\"click-mobile-nav\" class=\"{} cursor-pointer\"><span class=\"sr-only\">Open navigation menu</span>{}</label><div id=\"{}\" class=\"click-mnav-drawer\" role=\"dialog\" aria-label=\"Site navigation\"><label for=\"click-mobile-nav\" class=\"click-mnav-bg\"><span class=\"sr-only\">Close navigation menu</span></label><div class=\"click-mnav-sheet\"><div class=\"click-mnav-top\"><span>Navigation</span><label for=\"click-mobile-nav\" class=\"click-mnav-x\"><span class=\"sr-only\">Close menu</span>&times;</label></div><div class=\"click-mnav-list\">{}</div></div></div>",
-                            cls, inner, ctrl, drawer_links
+                        lp = as_ + ae + 4;
+                    }
+                }
+                let mut primary_links = String::new();
+                let mut cta_html = String::new();
+                let total_links = links.len();
+                for (li, (href, txt)) in links.iter().enumerate() {
+                    if total_links >= 2 && li + 1 == total_links && (href.contains("contact") || href.contains("book") || href.contains("start")) {
+                        cta_html = format!(
+                            "<div class=\"click-mnav-foot\"><a href=\"{}\" class=\"btn-gloss click-mnav-cta\">{}</a></div>",
+                            security::escape_html(href.as_str()),
+                            txt
                         );
-                        out = format!("{}{}{}", &out[..btn_s], rep, &out[btn_s + btn_e_rel + 9..]);
+                    } else {
+                        primary_links.push_str(&format!(
+                            "<a href=\"{}\" class=\"click-mnav-link\"><span class=\"click-mnav-dot\" aria-hidden=\"true\"></span><span>{}</span></a>",
+                            security::escape_html(href.as_str()),
+                            txt
+                        ));
+                    }
+                }
+                if !lang_links.is_empty() {
+                    primary_links.push_str("<div class=\"click-mnav-langs\">");
+                    for (href, txt) in &lang_links {
+                        primary_links.push_str(&format!(
+                            "<a href=\"{}\" class=\"click-mnav-lang\">{}</a>",
+                            security::escape_html(href.as_str()),
+                            txt
+                        ));
+                    }
+                    primary_links.push_str("</div>");
+                }
+                let trigger_lbl = format!(
+                    "<label for=\"click-mobile-nav\" class=\"{} cursor-pointer\" role=\"button\" tabindex=\"0\"><span class=\"sr-only\">Open navigation menu</span>{}</label>",
+                    cls, inner
+                );
+                let drawer_portal = format!(
+                    "<input type=\"checkbox\" id=\"click-mobile-nav\" class=\"sr-only\" aria-label=\"Toggle navigation menu\"/><div id=\"{}\" class=\"click-mnav-drawer\" role=\"dialog\" aria-modal=\"true\" aria-label=\"Site navigation\"><div class=\"click-mnav-sheet\"><div class=\"click-mnav-top\"><a href=\"/\" class=\"click-mnav-home\">Home</a><label for=\"click-mobile-nav\" class=\"click-mnav-x\" role=\"button\" tabindex=\"0\"><span class=\"sr-only\">Close menu</span>&times;</label></div><div class=\"click-mnav-list\">{}</div>{}</div></div>",
+                    ctrl, primary_links, cta_html
+                );
+                out = format!("{}{}{}", &out[..btn_s], trigger_lbl, &out[btn_s + btn_e_rel + 9..]);
+                out.push_str(drawer_portal.as_str());
                 extra_css.push_str(MOBILE_NAV_ZERO_JS_CSS);
                 count += 1;
                 break;
@@ -873,77 +1238,76 @@ fn lower_interactive_widgets(html: &str) -> (String, String, usize) {
         }
     }
 
+    // 5. Scroll progress bar (`.scroll-progress`) -> pure CSS Scroll-Driven Animation (0 B JS, 120fps compositor)
+    if out.contains("class=\"scroll-progress\"") {
+        out = out
+            .replace("class=\"scroll-progress\" style=\"transform:scaleX(0)\"", "class=\"scroll-progress\"")
+            .replace("class=\"scroll-progress\" style=\"transform: scaleX(0)\"", "class=\"scroll-progress\"");
+        extra_css.push_str(SCROLL_PROGRESS_ZERO_JS_CSS);
+        count += 1;
+    }
+
+    let out = hint_secondary_eager_images(out.as_str());
     (out, extra_css, count)
 }
 
+const SCROLL_PROGRESS_ZERO_JS_CSS: &str = r##"
+.scroll-progress{transform-origin:left center;transform:scaleX(0)}
+@supports (animation-timeline:scroll()){@keyframes click-scroll-progress{from{transform:scaleX(0)}to{transform:scaleX(1)}}.scroll-progress{animation:click-scroll-progress linear both;animation-timeline:scroll(root)}}
+@media (prefers-reduced-motion:reduce){.scroll-progress{animation:none!important}}
+"##;
+
 const MOBILE_NAV_ZERO_JS_CSS: &str = r##"
-.click-mnav-drawer{position:fixed;inset:0;z-index:9990;display:none;pointer-events:auto}
-#click-mobile-nav:checked ~ .click-mnav-drawer{display:block}
-.click-mnav-bg{position:fixed;inset:0;background:rgba(0,4,10,.76);backdrop-filter:blur(8px);cursor:pointer}
-.click-mnav-sheet{position:fixed;top:5rem;left:1.25rem;right:1.25rem;z-index:2;padding:1.25rem;border-radius:1.25rem;background:rgba(10,20,32,.96);border:1px solid rgba(148,163,184,.32);box-shadow:0 24px 64px rgba(0,0,0,.72)}
-.click-mnav-top{display:flex;align-items:center;justify-content:space-between;padding-bottom:.75rem;margin-bottom:.5rem;border-bottom:1px solid rgba(148,163,184,.16);color:var(--text-primary,#f8fafc);font-size:.875rem;font-weight:600}
-.click-mnav-x{display:inline-flex;align-items:center;justify-content:center;width:2.5rem;height:2.5rem;border-radius:999px;border:1px solid rgba(148,163,184,.24);color:var(--text-primary,#f8fafc);font-size:1.25rem;cursor:pointer}
-.click-mnav-list{display:flex;flex-direction:column;gap:.25rem}
-.click-mnav-link{display:flex;align-items:center;min-height:2.75rem;padding:.5rem .75rem;border-radius:.75rem;color:var(--text-primary,#f8fafc);font-size:1.0625rem;font-weight:500;text-decoration:none}
-.click-mnav-link:hover{background:rgba(14,165,233,.12);color:var(--accent-primary,#0ea5e9)}
+.click-mnav-drawer{position:fixed;inset:0;z-index:2147483646;display:none;flex-direction:column;background:var(--bg-deck,#020a12);pointer-events:auto}
+#click-mobile-nav:checked + .click-mnav-drawer{display:flex}
+body:has(#click-mobile-nav:checked){overflow:hidden}
+.click-mnav-sheet{display:flex;flex-direction:column;height:100%;width:100%}
+.click-mnav-top{display:flex;align-items:center;justify-content:space-between;padding:max(1rem,env(safe-area-inset-top)) 1.25rem .75rem;border-bottom:1px solid var(--material-border-subtle,rgba(148,163,184,.16))}
+.click-mnav-home{font-size:.9375rem;font-weight:600;color:var(--text-primary,#f8fafc);text-decoration:none;min-height:44px;display:inline-flex;align-items:center}
+.click-mnav-x{display:inline-flex;align-items:center;justify-content:center;width:3rem;height:3rem;border-radius:999px;border:1px solid var(--material-border,rgba(148,163,184,.28));background:var(--material-panel,rgba(10,20,32,.9));color:var(--text-primary,#f8fafc);font-size:1.5rem;cursor:pointer}
+.click-mnav-list{flex:1;overflow-y:auto;padding:1rem 1.25rem;display:flex;flex-direction:column;gap:.5rem;max-width:28rem;width:100%;margin:0 auto}
+.click-mnav-link{display:flex;align-items:center;gap:1rem;min-height:3.25rem;padding:.65rem 1.25rem;border-radius:1rem;border:1px solid var(--material-border-subtle,rgba(148,163,184,.18));background:rgba(7,31,45,.42);color:var(--text-secondary,#e2e8f0);font-size:1.25rem;font-weight:600;letter-spacing:-.02em;text-decoration:none}
+.click-mnav-link:hover{border-color:var(--material-border,rgba(148,163,184,.36));color:var(--text-primary,#f8fafc)}
+.click-mnav-dot{width:.625rem;height:.625rem;border-radius:999px;background:var(--text-muted,#64748b);flex-shrink:0}.click-mnav-langs{display:flex;flex-wrap:wrap;gap:.75rem;padding:.75rem .25rem 0;margin-top:.25rem;border-top:1px solid var(--material-border-subtle,rgba(148,163,184,.16))}.click-mnav-lang{display:inline-flex;align-items:center;min-height:44px;padding:0 .75rem;border-radius:999px;border:1px solid var(--material-border-subtle,rgba(148,163,184,.2));color:var(--text-secondary,#cbd5e1);font-size:.875rem;text-decoration:none}
+.click-mnav-foot{padding:.875rem 1.25rem max(2rem,env(safe-area-inset-bottom));border-top:1px solid var(--material-border-subtle,rgba(148,163,184,.16));background:var(--material-panel,rgba(7,22,34,.92))}
+.click-mnav-cta{display:flex;align-items:center;justify-content:center;min-height:3rem;width:100%;max-width:28rem;margin:0 auto;padding:.75rem 1.25rem;border-radius:999px;font-size:1rem;font-weight:600;text-decoration:none}
 "##;
 
 const MARQUEE_ZERO_JS_CSS: &str = r##"
 @keyframes click-mq-scroll{0%{transform:translate3d(0,0,0)}100%{transform:translate3d(-50%,0,0)}}
-#click-marquee-pause ~ div > div:first-child{animation:click-mq-scroll 38s linear infinite}
-#click-marquee-pause ~ div:hover > div:first-child,#click-marquee-pause:checked ~ div > div:first-child{animation-play-state:paused}
-#click-marquee-pause:checked + .click-mq-btn{color:var(--accent-primary,currentColor)}
-@media (prefers-reduced-motion:reduce){#click-marquee-pause ~ div > div:first-child{animation:none!important}}
+.click-mq-row > div > div:first-child,#click-marquee-pause ~ div > div:first-child{animation:click-mq-scroll 42s linear infinite;will-change:transform}
+.click-mq-row:hover > div > div:first-child,.click-mq-row:has(#click-marquee-pause:checked) > div > div:first-child,#click-marquee-pause:checked ~ div > div:first-child{animation-play-state:paused}
+.click-mq-row:has(#click-marquee-pause:checked) .click-mq-btn,#click-marquee-pause:checked ~ .click-mq-btn{color:var(--accent-primary,currentColor)}
+.click-mq-btn .click-mq-ico-pause{display:inline-flex;align-items:center;justify-content:center}
+.click-mq-btn .click-mq-ico-play{display:none;align-items:center;justify-content:center}
+.click-mq-row:has(#click-marquee-pause:checked) .click-mq-ico-pause,#click-marquee-pause:checked ~ .click-mq-btn .click-mq-ico-pause{display:none}
+.click-mq-row:has(#click-marquee-pause:checked) .click-mq-ico-play,#click-marquee-pause:checked ~ .click-mq-btn .click-mq-ico-play{display:inline-flex}
+@media (prefers-reduced-motion:reduce){.click-mq-row > div > div:first-child,#click-marquee-pause ~ div > div:first-child{animation:none!important}}
 "##;
 
-const A11Y_ZERO_JS_INPUTS_HTML: &str = r##"<input type="checkbox" id="a11y-text-lg" class="sr-only click-a11y-ctl" aria-label="Larger text"/><input type="checkbox" id="a11y-contrast" class="sr-only click-a11y-ctl" aria-label="High contrast"/><input type="checkbox" id="a11y-motion" class="sr-only click-a11y-ctl" aria-label="Reduce motion"/><input type="checkbox" id="a11y-underline" class="sr-only click-a11y-ctl" aria-label="Underline all links"/><input type="checkbox" id="a11y-spacing" class="sr-only click-a11y-ctl" aria-label="Readable line spacing"/>"##;
-
-const A11Y_ZERO_JS_DIALOG_HTML: &str = r##"
-<div id="click-a11y-dialog" class="click-a11y-modal" role="dialog" aria-modal="true" aria-labelledby="click-a11y-title">
-  <a href="#main-content" class="click-a11y-backdrop" aria-label="Close accessibility options"></a>
-  <div class="click-a11y-panel">
-    <div class="click-a11y-head">
-      <h2 id="click-a11y-title">Accessibility Options</h2>
-      <a href="#main-content" class="click-a11y-close" aria-label="Close dialog">&times;</a>
-    </div>
-    <p class="click-a11y-note">Zero-JavaScript display preferences. Changes apply immediately.</p>
-    <div class="click-a11y-grid">
-      <label for="a11y-text-lg" class="click-a11y-opt"><span>Larger text</span><span class="click-a11y-pill">Toggle</span></label>
-      <label for="a11y-contrast" class="click-a11y-opt"><span>High contrast</span><span class="click-a11y-pill">Toggle</span></label>
-      <label for="a11y-motion" class="click-a11y-opt"><span>Reduce motion</span><span class="click-a11y-pill">Toggle</span></label>
-      <label for="a11y-underline" class="click-a11y-opt"><span>Underline all links</span><span class="click-a11y-pill">Toggle</span></label>
-      <label for="a11y-spacing" class="click-a11y-opt"><span>Readable line spacing</span><span class="click-a11y-pill">Toggle</span></label>
-    </div>
-    <div class="click-a11y-foot">
-      <a href="/accessibility" class="click-a11y-link">Accessibility statement</a>
-      <a href="#main-content" class="click-a11y-done">Done</a>
-    </div>
-  </div>
-</div>
-"##;
-
-// Pure O(1) sibling selectors targeting generic top-level body content (zero `html:has()`, zero site-specific classes)
 const A11Y_ZERO_JS_DIALOG_CSS: &str = r##"
-.click-a11y-modal{position:fixed;inset:0;z-index:9999;display:none;align-items:center;justify-content:center;padding:1.25rem}
-.click-a11y-modal:target{display:flex}
-.click-a11y-backdrop{position:fixed;inset:0;background:rgba(0,4,10,.78);backdrop-filter:blur(6px)}
-.click-a11y-panel{position:relative;z-index:1;width:100%;max-width:28rem;padding:1.5rem;border-radius:1rem;background:#0a1624;border:1px solid rgba(148,163,184,.32);color:var(--text-primary,#f8fafc);box-shadow:0 24px 64px rgba(0,0,0,.7)}
-.click-a11y-head{display:flex;align-items:center;justify-content:space-between;gap:1rem;margin-bottom:.5rem}
-.click-a11y-head h2{margin:0;font-size:1.125rem;font-weight:600}
-.click-a11y-close{display:inline-flex;align-items:center;justify-content:center;width:2.5rem;height:2.5rem;border-radius:999px;border:1px solid rgba(148,163,184,.25);color:var(--text-primary,#f8fafc);font-size:1.25rem;text-decoration:none}
-.click-a11y-note{margin:0 0 1rem;font-size:.875rem;color:#9bb8ca}
-.click-a11y-grid{display:grid;gap:.625rem}
-.click-a11y-opt{display:flex;align-items:center;justify-content:space-between;min-height:2.75rem;padding:.625rem .875rem;border-radius:.75rem;border:1px solid rgba(148,163,184,.22);background:rgba(16,32,48,.65);cursor:pointer;font-size:.9375rem}
-.click-a11y-pill{font-size:.75rem;padding:.2rem .55rem;border-radius:999px;background:rgba(14,165,233,.16);color:var(--accent-primary,#0ea5e9)}
-.click-a11y-foot{display:flex;align-items:center;justify-content:space-between;margin-top:1.125rem;padding-top:.875rem;border-top:1px solid rgba(148,163,184,.16)}
-.click-a11y-link{color:var(--accent-primary,#0ea5e9);font-size:.875rem;text-decoration:underline}
-.click-a11y-done{display:inline-flex;align-items:center;min-height:2.5rem;padding:0 1.125rem;border-radius:999px;background:var(--accent-primary,#0ea5e9);color:#02101a;font-weight:600;font-size:.875rem;text-decoration:none}
-#a11y-text-lg:checked ~ div:not(#click-a11y-dialog),#a11y-text-lg:checked ~ main{zoom:1.15}
-#a11y-contrast:checked ~ div:not(#click-a11y-dialog),#a11y-contrast:checked ~ main{filter:contrast(1.22)}
-#a11y-motion:checked ~ div:not(#click-a11y-dialog) [style*="animation"],#a11y-motion:checked ~ div:not(#click-a11y-dialog) img{animation:none!important;transition:none!important}
-#a11y-underline:checked ~ div:not(#click-a11y-dialog) a,#a11y-underline:checked ~ main a{text-decoration:underline!important;text-underline-offset:3px}
-#a11y-spacing:checked ~ div:not(#click-a11y-dialog),#a11y-spacing:checked ~ main{letter-spacing:.03em;word-spacing:.08em;line-height:1.8}
-#a11y-text-lg:checked ~ #click-a11y-dialog label[for="a11y-text-lg"],#a11y-contrast:checked ~ #click-a11y-dialog label[for="a11y-contrast"],#a11y-motion:checked ~ #click-a11y-dialog label[for="a11y-motion"],#a11y-underline:checked ~ #click-a11y-dialog label[for="a11y-underline"],#a11y-spacing:checked ~ #click-a11y-dialog label[for="a11y-spacing"]{border-color:var(--accent-primary,#0ea5e9);background:rgba(14,165,233,.18)}
+.click-a11y-modal{position:fixed;inset:0;z-index:2147483647;display:none;align-items:center;justify-content:center;padding:1rem}
+#click-a11y-open:checked + .click-a11y-modal{display:flex}
+.click-a11y-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.58);-webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px);cursor:pointer}
+.click-a11y-form{position:relative;z-index:1;display:block;width:100%;max-width:min(26rem,100vw - 2rem);max-height:calc(100dvh - 2rem);color:var(--text-primary,#f8fafc);border:1px solid var(--border-default,rgba(148,163,184,.32));border-radius:var(--radius-xl,1rem);background:#0a141e;margin:auto;padding:0;overflow-y:auto;box-shadow:0 24px 64px rgba(0,0,0,.72)}
+.click-a11y-form .a11y-panel{display:grid;gap:.75rem;padding:1.25rem}
+.click-a11y-form .a11y-panel h2{margin:0;font-size:1.125rem;font-weight:600}
+.click-a11y-form .a11y-row{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:.75rem}
+.click-a11y-form .a11y-sizes{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.5rem;margin-top:.5rem}
+.click-a11y-form .a11y-btn,.click-a11y-form .a11y-switch{display:inline-flex;align-items:center;justify-content:center;border:1px solid var(--border-default,rgba(148,163,184,.32));border-radius:var(--radius-lg,.75rem);cursor:pointer;min-height:44px;padding:.5rem .875rem;background:transparent;color:var(--text-primary,#f8fafc);font-size:.9375rem}
+.click-a11y-form .a11y-switch{justify-content:space-between;text-align:left;gap:1rem;width:100%}
+.click-a11y-form .a11y-knob{border:2px solid var(--text-secondary,#9bb8ca);border-radius:999px;flex-shrink:0;width:2.5rem;height:1.5rem;position:relative;transition:background-color .18s ease,border-color .18s ease}
+.click-a11y-form .a11y-knob:after{content:"";background:var(--text-secondary,#9bb8ca);border-radius:50%;width:.875rem;height:.875rem;position:absolute;top:3px;left:3px;transition:left .18s ease,background-color .18s ease}
+.click-a11y-form .a11y-link{display:inline-flex;align-items:center;min-height:44px;color:var(--accent-primary,#35d0ff);text-decoration:underline;font-size:.875rem}
+#a11y-size-normal:checked ~ .a11y-panel .click-a11y-sz-normal,#a11y-size-lg:checked ~ .a11y-panel .click-a11y-sz-lg,#a11y-size-xl:checked ~ .a11y-panel .click-a11y-sz-xl{background:var(--accent-primary,#35d0ff);border-color:var(--accent-primary,#35d0ff);color:#00131c;font-weight:600}
+#a11y-contrast:checked ~ .a11y-panel .click-a11y-sw-contrast .a11y-knob,#a11y-motion:checked ~ .a11y-panel .click-a11y-sw-motion .a11y-knob,#a11y-underline:checked ~ .a11y-panel .click-a11y-sw-underline .a11y-knob,#a11y-spacing:checked ~ .a11y-panel .click-a11y-sw-spacing .a11y-knob{background:var(--accent-primary,#35d0ff);border-color:var(--accent-primary,#35d0ff)}
+#a11y-contrast:checked ~ .a11y-panel .click-a11y-sw-contrast .a11y-knob:after,#a11y-motion:checked ~ .a11y-panel .click-a11y-sw-motion .a11y-knob:after,#a11y-underline:checked ~ .a11y-panel .click-a11y-sw-underline .a11y-knob:after,#a11y-spacing:checked ~ .a11y-panel .click-a11y-sw-spacing .a11y-knob:after{background:#00131c;left:1.15rem}
+html:has(#a11y-size-lg:checked){font-size:112.5%}
+html:has(#a11y-size-xl:checked){font-size:125%}
+html:has(#a11y-contrast:checked){--text-primary:#fff;--text-secondary:#eaf6ff;--text-muted:#d4e8f5;--border-default:rgba(255,255,255,.55);--border-subtle:rgba(255,255,255,.35)}html:has(#a11y-contrast:checked) main,html:has(#a11y-contrast:checked) footer,html:has(#a11y-contrast:checked) nav{filter:contrast(1.18)}
+html:has(#a11y-motion:checked) *,html:has(#a11y-motion:checked) *::before,html:has(#a11y-motion:checked) *::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}
+html:has(#a11y-underline:checked) a{text-decoration:underline!important;text-underline-offset:3px}
+html:has(#a11y-spacing:checked) body{letter-spacing:.035em;word-spacing:.08em;line-height:1.8}
 "##;
 
 fn discover_nav_routes(html: &str, max_pages: usize) -> Vec<String> {
@@ -965,6 +1329,66 @@ fn discover_nav_routes(html: &str, max_pages: usize) -> Vec<String> {
             }
             pos = s + e + 1;
         } else { break; }
+    }
+    routes
+}
+
+
+pub fn parse_sitemap_locs(xml: &str, base_origin: &str) -> (Vec<String>, Vec<String>) {
+    let mut page_routes: Vec<String> = Vec::new();
+    let mut child_sitemaps: Vec<String> = Vec::new();
+    let lower = xml.to_ascii_lowercase();
+    let is_index = lower.contains("<sitemapindex");
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find("<loc>") {
+        let s = pos + rel + 5;
+        let Some(e_rel) = lower[s..].find("</loc>") else { break; };
+        let loc = security::decode_html_entities(xml[s..s + e_rel].trim());
+        if origin_of(loc.as_str()) == base_origin {
+            let path_part = strip_query_frag(&loc[base_origin.len()..]);
+            if is_index && path_part.ends_with(".xml") {
+                child_sitemaps.push(loc);
+            } else if path_part.is_empty() || path_part == "/" {
+                page_routes.push("/".to_string());
+            } else if is_safe_asset_path(path_part) && !is_asset_ext(path_part) {
+                page_routes.push(path_part.trim_end_matches('/').to_string());
+            }
+        }
+        pos = s + e_rel + 6;
+    }
+    (page_routes, child_sitemaps)
+}
+
+fn discover_sitemap_routes(base_origin: &str, max_pages: usize) -> Vec<String> {
+    let mut routes: Vec<String> = vec!["/".to_string()];
+    let mut seen: HashSet<String> = HashSet::new();
+    seen.insert("/".to_string());
+    let mut queue: Vec<String> = vec![
+        format!("{}/sitemap.xml", base_origin),
+        format!("{}/sitemap-index.xml", base_origin),
+    ];
+    let mut visited_sm: HashSet<String> = HashSet::new();
+    let mut qi = 0;
+    while qi < queue.len() && routes.len() < max_pages {
+        let sm_url = queue[qi].clone();
+        qi += 1;
+        if !visited_sm.insert(sm_url.clone()) { continue; }
+        let Ok(xml) = fetch_text_checked(sm_url.as_str(), base_origin) else { continue; };
+        let (pages, children) = parse_sitemap_locs(xml.as_str(), base_origin);
+        for c in children {
+            if !visited_sm.contains(&c) && queue.len() < 16 {
+                queue.push(c);
+            }
+        }
+        for r in pages {
+            if routes.len() >= max_pages { break; }
+            if seen.insert(r.clone()) {
+                routes.push(r);
+            }
+        }
+        if routes.len() > 1 {
+            break;
+        }
     }
     routes
 }
@@ -1008,6 +1432,17 @@ pub fn port_from_url(
     routes_csv: &str,
     max_pages: usize,
 ) -> Result<PortReport, String> {
+    port_from_url_opts(url, out_dir, local_public_dir, routes_csv, max_pages, false)
+}
+
+pub fn port_from_url_opts(
+    url: &str,
+    out_dir: &str,
+    local_public_dir: Option<&str>,
+    routes_csv: &str,
+    max_pages: usize,
+    use_sitemap: bool,
+) -> Result<PortReport, String> {
     check_out_dir_safe(out_dir)?;
     if let Some(lp) = local_public_dir {
         check_no_symlink(lp)?;
@@ -1029,6 +1464,9 @@ pub fn port_from_url(
                 else { format!("/{}", t.trim_end_matches('/')) }
             })
             .collect()
+    } else if use_sitemap {
+        let sm = discover_sitemap_routes(base_origin.as_str(), max_pages);
+        if sm.len() > 1 { sm } else { discover_nav_routes(home_html.as_str(), max_pages) }
     } else {
         discover_nav_routes(home_html.as_str(), max_pages)
     };
@@ -1038,8 +1476,48 @@ pub fn port_from_url(
     std::fs::create_dir_all(&format!("{}/src/styles", out_dir)).map_err(|e| format!("mkdir: {}", e))?;
     std::fs::create_dir_all(&format!("{}/public", out_dir)).map_err(|e| format!("mkdir: {}", e))?;
 
-    let mut all_css_seen: HashSet<String> = HashSet::new();
-    let mut all_css_blocks: Vec<String> = Vec::new();
+    // Parallel fetch all routes using a bounded 8-worker pool (8x faster on 100+ page sites)
+    let mut fetched_pages: Vec<(String, Result<String, String>)> = Vec::with_capacity(routes.len());
+    let mut remote_routes: Vec<(usize, String)> = Vec::new();
+    for (ri, route) in routes.iter().enumerate() {
+        if !is_safe_asset_path(route.as_str()) && route != "/" {
+            fetched_pages.push((route.clone(), Err(format!("unsafe route '{}'", route))));
+        } else if route == "/" {
+            fetched_pages.push((route.clone(), Ok(home_html.clone())));
+        } else {
+            fetched_pages.push((route.clone(), Err("pending".to_string())));
+            remote_routes.push((ri, route.clone()));
+        }
+    }
+    if !remote_routes.is_empty() {
+        let workers = std::cmp::min(8usize, remote_routes.len());
+        let mut buckets: Vec<Vec<(usize, String)>> = vec![Vec::new(); workers];
+        for (k, item) in remote_routes.into_iter().enumerate() {
+            buckets[k % workers].push(item);
+        }
+        let mut handles = Vec::new();
+        for bucket in buckets {
+            let origin_c = base_origin.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut res: Vec<(usize, Result<String, String>)> = Vec::with_capacity(bucket.len());
+                for (ri, r) in bucket {
+                    let u = format!("{}{}", origin_c, r);
+                    res.push((ri, fetch_text_checked(u.as_str(), origin_c.as_str())));
+                }
+                res
+            }));
+        }
+        for h in handles {
+            if let Ok(items) = h.join() {
+                for (ri, r) in items {
+                    fetched_pages[ri].1 = r;
+                }
+            }
+        }
+    }
+
+    let mut css_chunks_written: HashMap<String, usize> = HashMap::new();
+    let mut total_css_bytes: usize = 0;
     let mut all_assets: HashSet<String> = HashSet::new();
     all_assets.insert("/favicon.ico".to_string());
     let mut fetched_ext_css: HashMap<String, String> = HashMap::new();
@@ -1058,37 +1536,31 @@ pub fn port_from_url(
     let mut site_head_icons: Vec<String> = Vec::new();
     let mut site_name = "Ported Site".to_string();
 
-    for route in &routes {
-        if !is_safe_asset_path(route.as_str()) && route != "/" {
-            warnings.push(format!("skipped unsafe route '{}'", route));
-            continue;
-        }
-        let page_url = if route == "/" {
-            format!("{}/", base_origin)
-        } else {
-            format!("{}{}", base_origin, route)
-        };
-        let html = if route == "/" {
-            home_html.clone()
-        } else {
-            match fetch_text_checked(page_url.as_str(), base_origin.as_str()) {
-                Ok(h) => h,
-                Err(e) => {
-                    warnings.push(format!("skip {}: {}", route, e));
-                    continue;
-                }
+    for (route, html_res) in fetched_pages {
+        let html = match html_res {
+            Ok(h) => h,
+            Err(e) => {
+                warnings.push(format!("skip {}: {}", route, e));
+                continue;
             }
         };
 
-        if pages_ported == 0 {
-            if let Some(hs) = html.to_ascii_lowercase().find("<html") {
-                if let Some(gt) = html[hs..].find('>') {
-                    let htag = &html[hs..hs + gt + 1];
-                    site_lang = sanitize_lang(extract_attr_value(htag, "lang").as_str());
+        let mut page_lang = site_lang.clone();
+        if let Some(hs) = html.to_ascii_lowercase().find("<html") {
+            if let Some(gt) = html[hs..].find('>') {
+                let htag = &html[hs..hs + gt + 1];
+                let detected_lang = sanitize_lang(extract_attr_value(htag, "lang").as_str());
+                if !detected_lang.is_empty() {
+                    page_lang = detected_lang;
+                }
+                if pages_ported == 0 {
+                    site_lang = page_lang.clone();
                     site_html_class = sanitize_attr_token_list(extract_attr_value(htag, "class").as_str());
                     site_html_theme = sanitize_attr_token_list(extract_attr_value(htag, "data-theme").as_str());
                 }
             }
+        }
+        if pages_ported == 0 {
             if let Some(bs) = html.to_ascii_lowercase().find("<body") {
                 if let Some(gt) = html[bs..].find('>') {
                     let btag = &html[bs..bs + gt + 1];
@@ -1103,22 +1575,25 @@ pub fn port_from_url(
         if pages_ported == 0 && !title.is_empty() {
             site_name = sanitize_single_line(title.split('|').next().unwrap_or(&title));
         }
+
         let desc = sanitize_single_line(security::decode_html_entities(extract_meta_description(html.as_str()).as_str()).as_str());
         let (styles, ext_css, head_extras) = extract_styles_and_links(html.as_str(), base_origin.as_str());
 
         let mut page_css_joined = String::new();
-        let mut page_font_styles = String::new();
+        let mut page_style_chunks: Vec<String> = Vec::new();
         for st in styles {
             page_css_joined.push_str(st.as_str());
             page_css_joined.push('\n');
-            if st.contains("@font-face") && st.len() < 4096 {
-                page_font_styles.push_str(&format!("<style>{}</style>\n", st));
-                continue;
-            }
             let h = std::crypto::sha256::str(st.as_str());
-            if !all_css_seen.contains(&h) {
-                all_css_seen.insert(h);
-                all_css_blocks.push(st);
+            let fname = format!("c_{}.css", &h[..12]);
+            if !css_chunks_written.contains_key(&fname) {
+                let cpath = format!("{}/src/styles/{}", out_dir, fname);
+                std::fs::write(cpath.as_str(), st.as_str()).map_err(|e| format!("write {}: {}", cpath, e))?;
+                css_chunks_written.insert(fname.clone(), st.len());
+                total_css_bytes += st.len();
+            }
+            if !page_style_chunks.contains(&fname) {
+                page_style_chunks.push(fname);
             }
         }
         for css_url in ext_css {
@@ -1137,9 +1612,15 @@ pub fn port_from_url(
                 page_css_joined.push_str(css_text.as_str());
                 page_css_joined.push('\n');
                 let h = std::crypto::sha256::str(css_text.as_str());
-                if !all_css_seen.contains(&h) {
-                    all_css_seen.insert(h);
-                    all_css_blocks.push(css_text);
+                let fname = format!("c_{}.css", &h[..12]);
+                if !css_chunks_written.contains_key(&fname) {
+                    let cpath = format!("{}/src/styles/{}", out_dir, fname);
+                    std::fs::write(cpath.as_str(), css_text.as_str()).map_err(|e| format!("write {}: {}", cpath, e))?;
+                    css_chunks_written.insert(fname.clone(), css_text.len());
+                    total_css_bytes += css_text.len();
+                }
+                if !page_style_chunks.contains(&fname) {
+                    page_style_chunks.push(fname);
                 }
             }
         }
@@ -1155,9 +1636,15 @@ pub fn port_from_url(
         total_widgets += wcount;
         if !widget_css.is_empty() {
             let wh = std::crypto::sha256::str(widget_css.as_str());
-            if !all_css_seen.contains(&wh) {
-                all_css_seen.insert(wh);
-                all_css_blocks.push(widget_css);
+            let wname = format!("w_{}.css", &wh[..12]);
+            if !css_chunks_written.contains_key(&wname) {
+                let wpath = format!("{}/src/styles/{}", out_dir, wname);
+                std::fs::write(wpath.as_str(), widget_css.as_str()).map_err(|e| format!("write {}: {}", wpath, e))?;
+                css_chunks_written.insert(wname.clone(), widget_css.len());
+                total_css_bytes += widget_css.len();
+            }
+            if !page_style_chunks.contains(&wname) {
+                page_style_chunks.push(wname);
             }
         }
 
@@ -1176,12 +1663,13 @@ pub fn port_from_url(
         let mut page_src = String::new();
         page_src.push_str("---\n");
         page_src.push_str("layout = \"BaseLayout\"\n");
+        page_src.push_str(&format!("lang = \"{}\"\n", page_lang));
         page_src.push_str(&format!("title = \"{}\"\n", title));
         page_src.push_str(&format!("description = \"{}\"\n", desc));
-        page_src.push_str("---\n");
-        if !page_font_styles.is_empty() {
-            page_src.push_str(page_font_styles.as_str());
+        if !page_style_chunks.is_empty() {
+            page_src.push_str(&format!("styles = \"{}\"\n", page_style_chunks.join(",")));
         }
+        page_src.push_str("---\n");
         if !page_json_ld.is_empty() {
             page_src.push_str(page_json_ld.as_str());
         }
@@ -1192,12 +1680,11 @@ pub fn port_from_url(
         pages_ported += 1;
     }
 
-    let combined_css = all_css_blocks.join("\n");
-    let css_bytes = combined_css.len();
-    std::fs::write(&format!("{}/src/styles/ported.css", out_dir), combined_css.as_str())
-        .map_err(|e| format!("write ported.css: {}", e))?;
+    let css_bytes = total_css_bytes;
 
+    // Copy local assets first, then parallel-fetch remaining remote assets (8 workers)
     let mut assets_copied: usize = 0;
+    let mut remote_assets: Vec<String> = Vec::new();
     for asset_rel in &all_assets {
         let dest = format!("{}/public{}", out_dir, asset_rel);
         ensure_parent(dest.as_str())?;
@@ -1216,23 +1703,46 @@ pub fn port_from_url(
                 }
             }
         }
-        if !copied {
-            let asset_url = format!("{}{}", base_origin, asset_rel);
-            if let Ok(bytes) = fetch_bytes_checked(asset_url.as_str(), base_origin.as_str()) {
-                if std::fs::write(dest.as_str(), &bytes).is_ok() {
-                    copied = true;
-                }
-            }
-        }
         if copied {
             assets_copied += 1;
+        } else {
+            remote_assets.push(asset_rel.clone());
+        }
+    }
+    if !remote_assets.is_empty() {
+        let workers = std::cmp::min(8usize, remote_assets.len());
+        let mut buckets: Vec<Vec<String>> = vec![Vec::new(); workers];
+        for (k, a) in remote_assets.into_iter().enumerate() {
+            buckets[k % workers].push(a);
+        }
+        let mut handles = Vec::new();
+        for bucket in buckets {
+            let origin_c = base_origin.clone();
+            let out_c = out_dir.to_string();
+            handles.push(std::thread::spawn(move || {
+                let mut cnt: usize = 0;
+                for asset_rel in bucket {
+                    let asset_url = format!("{}{}", origin_c, asset_rel);
+                    if let Ok(bytes) = fetch_bytes_checked(asset_url.as_str(), origin_c.as_str()) {
+                        let dest = format!("{}/public{}", out_c, asset_rel);
+                        if std::fs::write(dest.as_str(), &bytes).is_ok() {
+                            cnt += 1;
+                        }
+                    }
+                }
+                cnt
+            }));
+        }
+        for h in handles {
+            if let Ok(c) = h.join() {
+                assets_copied += c;
+            }
         }
     }
 
     let icons_block = site_head_icons.join("\n  ");
     let layout_src = format!(
-        "<!doctype html>\n<html lang=\"{}\"{}{}>\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <title>{{title}}</title>\n  <meta name=\"description\" content=\"{{description}}\">\n  <link rel=\"canonical\" href=\"{{canonical}}\">\n  {}\n</head>\n<body{}{}>\n  <slot />\n</body>\n</html>\n",
-        site_lang,
+        "<!doctype html>\n<html lang=\"{{lang}}\"{}{}>\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <title>{{title}}</title>\n  <meta name=\"description\" content=\"{{description}}\">\n  <link rel=\"canonical\" href=\"{{canonical}}\">\n  {}\n</head>\n<body{}{}>\n  <slot />\n</body>\n</html>\n",
         if site_html_class.is_empty() { String::new() } else { format!(" class=\"{}\"", site_html_class) },
         if site_html_theme.is_empty() { String::new() } else { format!(" data-theme=\"{}\"", site_html_theme) },
         icons_block,
@@ -1705,8 +2215,16 @@ pub fn port_local_project(
 }
 
 pub fn run_port(source: &str, out_dir: &str, from_url: &str, routes_csv: &str, max_pages: usize) -> Result<PortReport, String> {
+    run_port_opts(source, out_dir, from_url, routes_csv, max_pages, false)
+}
+
+pub fn run_port_opts(source: &str, out_dir: &str, from_url: &str, routes_csv: &str, max_pages: usize, use_sitemap: bool) -> Result<PortReport, String> {
     if is_http_url(source) {
-        port_from_url(source, out_dir, None, routes_csv, max_pages)
+        port_from_url_opts(source, out_dir, None, routes_csv, max_pages, use_sitemap)
+    } else if !from_url.trim().is_empty() && use_sitemap {
+        let local_pub = format!("{}/public", source.trim_end_matches('/'));
+        let pub_opt = if std::path::Path::new(local_pub.as_str()).is_dir() { Some(local_pub.as_str()) } else { None };
+        port_from_url_opts(from_url, out_dir, pub_opt, routes_csv, max_pages, true)
     } else {
         port_local_project(source, out_dir, from_url, routes_csv, max_pages)
     }

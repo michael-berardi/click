@@ -202,7 +202,7 @@ fn is_block(name: &str) -> bool {
     matches!(name, "!doctype" | "!--" | "html" | "head" | "body" | "meta" | "link" | "title" | "style" | "script" | "base"
         | "main" | "header" | "footer" | "nav" | "section" | "article" | "aside" | "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
         | "ul" | "ol" | "li" | "dl" | "dt" | "dd" | "table" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th" | "caption" | "colgroup" | "col"
-        | "form" | "fieldset" | "legend" | "figure" | "figcaption" | "blockquote" | "pre" | "hr" | "br" | "address" | "details" | "summary"
+        | "form" | "fieldset" | "legend" | "figure" | "figcaption" | "blockquote" | "pre" | "hr" | "address" | "details" | "summary"
         | "dialog" | "option" | "optgroup" | "source" | "track")
 }
 

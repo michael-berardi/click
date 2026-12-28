@@ -214,6 +214,7 @@ fn compile_single_page(
     components: &HashMap<String, ParsedDoc>,
     layouts: &HashMap<String, ParsedDoc>,
     global_css: &str,
+    style_map: &HashMap<String, String>,
     use_br: bool,
     use_zst: bool,
     use_gz: bool,
@@ -231,8 +232,20 @@ fn compile_single_page(
         seen_style_hashes: HashMap::new(),
     };
 
-    // Cascade order: global CSS -> layout CSS -> page & component CSS
-    if !global_css.trim().is_empty() {
+    // Cascade order: per-page styles (if declared in frontmatter) OR global CSS -> layout CSS -> page & component CSS
+    if let Some(style_list) = doc.frontmatter.get("styles") {
+        for raw_name in style_list.split(',') {
+            let nm = raw_name.trim();
+            if nm.is_empty() || nm.contains('/') || nm.contains('\\') || nm.contains("..") {
+                continue;
+            }
+            if let Some(css_chunk) = style_map.get(nm) {
+                if !css_chunk.trim().is_empty() {
+                    ctx.add_style(css_chunk.as_str());
+                }
+            }
+        }
+    } else if !global_css.trim().is_empty() {
         ctx.add_style(global_css);
     }
     let layout_opt = if let Some(layout_name) = doc.frontmatter.get("layout") {
@@ -407,16 +420,22 @@ pub fn build_site_opts(project_dir: &str, fail_on_audit_error: bool, publish_out
 
     let mut global_style_files: Vec<String> = Vec::new();
     if let Err(e) = collect_files_no_symlinks(styles_dir.as_str(), &mut global_style_files) { let _ = std::fs::remove_dir_all(staging_dir.as_str()); return Err(e); }
+    global_style_files.sort();
     let mut global_css = String::new();
+    let mut style_map_raw: HashMap<String, String> = HashMap::new();
     for sf in &global_style_files {
         if sf.ends_with(".css") {
             if let Ok(c) = std::fs::read_to_string(sf.as_str()) {
+                if let Some(fname) = std::path::Path::new(sf.as_str()).file_name().and_then(|x| x.to_str()) {
+                    style_map_raw.insert(fname.to_string(), c.clone());
+                }
                 global_css.push_str(c.as_str());
                 global_css.push('\n');
             }
         }
     }
     let shared_css = Arc::new(global_css);
+    let shared_style_map = Arc::new(style_map_raw);
     let shared_cfg = Arc::new(cfg.clone());
 
     let use_br = cfg.precompress && compress::has_tool("brotli");
@@ -470,12 +489,18 @@ pub fn build_site_opts(project_dir: &str, fail_on_audit_error: bool, publish_out
             results.push(compile_single_page(
                 project_dir, src_dir.as_str(), staging_dir.as_str(), cache_dir.as_str(),
                 &cfg, pf.as_str(), route.as_str(), components.as_ref(), layouts.as_ref(),
-                shared_css.as_str(), use_br, use_zst, use_gz,
+                shared_css.as_str(), shared_style_map.as_ref(), use_br, use_zst, use_gz,
             ));
         }
     } else {
+        // Bounded worker pool (max 8 concurrent workers) prevents FD exhaustion on large multi-hundred-page sites
+        let workers = std::cmp::min(8usize, page_jobs.len());
+        let mut buckets: Vec<Vec<(String, String)>> = vec![Vec::new(); workers];
+        for (i, job) in page_jobs.into_iter().enumerate() {
+            buckets[i % workers].push(job);
+        }
         let mut handles = Vec::new();
-        for (pf, route) in page_jobs {
+        for bucket in buckets {
             let p_dir = project_dir.to_string();
             let s_dir = src_dir.clone();
             let st_dir = staging_dir.clone();
@@ -484,18 +509,23 @@ pub fn build_site_opts(project_dir: &str, fail_on_audit_error: bool, publish_out
             let comp_arc = Arc::clone(&components);
             let lay_arc = Arc::clone(&layouts);
             let css_arc = Arc::clone(&shared_css);
+            let smap_arc = Arc::clone(&shared_style_map);
             handles.push(thread::spawn(move || {
-                compile_single_page(
-                    p_dir.as_str(), s_dir.as_str(), st_dir.as_str(), c_dir.as_str(),
-                    cfg_arc.as_ref(), pf.as_str(), route.as_str(),
-                    comp_arc.as_ref(), lay_arc.as_ref(), css_arc.as_str(),
-                    use_br, use_zst, use_gz,
-                )
+                let mut local_res: Vec<Result<PageBuildResult, String>> = Vec::with_capacity(bucket.len());
+                for (pf, route) in bucket {
+                    local_res.push(compile_single_page(
+                        p_dir.as_str(), s_dir.as_str(), st_dir.as_str(), c_dir.as_str(),
+                        cfg_arc.as_ref(), pf.as_str(), route.as_str(),
+                        comp_arc.as_ref(), lay_arc.as_ref(), css_arc.as_str(),
+                        smap_arc.as_ref(), use_br, use_zst, use_gz,
+                    ));
+                }
+                local_res
             }));
         }
         for h in handles {
             match h.join() {
-                Ok(r) => results.push(r),
+                Ok(mut v) => results.append(&mut v),
                 Err(_) => results.push(Err("page compiler worker panicked".to_string())),
             }
         }

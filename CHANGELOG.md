@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.1 (2026-12-27)
+
+- **Per-page content-addressed CSS chunks (`styles` frontmatter)**: `click port` writes deduplicated CSS chunks (`src/styles/c_<hash>.css` + `w_<hash>.css`) and declares each page's exact chunk list in frontmatter, eliminating cross-page font/style leaks and duplicate Tailwind `@layer base` bundles while speeding up multi-hundred-page builds.
+- **Bounded 8-worker concurrency in `click build` and `click port`**: Prevents file-descriptor exhaustion (`EMFILE`) on 100+ page sites and accelerates full-site porting by ~5x.
+- **Full-site `--sitemap` discovery & multilingual zero-JS lowering**: `click port --sitemap` parses same-origin `/sitemap.xml` and `/sitemap-index.xml`, preserves per-page `<html lang>`, localizes `.csv`/`.pdf` downloads, and matches multilingual marquee pause and mobile drawer triggers.
+- **Pixel-exact zero-JS interactive widgets**:
+  - Accessibility Options lowers all `data-a11y-open` triggers across a page, replaces dead JS `<dialog id="a11y-dialog">` cleanly without scroll-to-top hash jumps, supports `Normal`/`Large`/`Larger` text size, 4 animated switches, native `<button type="reset">`, WebKit `-webkit-backdrop-filter` blur, and avoids `filter` on `body` (which traps `position: fixed` modals).
+  - Marquee pause places `<input>` before the track sibling inside `.click-mq-row` so CSS marquee animation runs and pauses cleanly with Pause/Play icon toggling.
+  - Tablist lowering preserves 44px WCAG tap-target width & centering, places default-hidden rules before `:checked` rules, adds per-tab `<figcaption>` stacking, and toggles identity lens styles.
+  - Scroll progress bar lowers to CSS Scroll-Driven Animations (`@supports (animation-timeline: scroll())`) and mobile nav drawers portal cleanly to the end of `<body>` with separate language switcher links.
+  - Secondary eager images (`width > 96`) receive `fetchpriority="low"` so preloaded primary webfonts and LCP paint first.
+  - HTML minifier preserves whitespace adjacent to `<br>` tags.
+
 ## 0.2.0 (2026-12-27)
 
 - Add `click port` command to convert Astro and Next.js sites (live SSR snapshot, prebuilt `dist/`/`out/`, or direct `.astro`/`.tsx` source) into zero-JS Click projects with automatic asset localization, hydration stripping, and pure-CSS interactive lowering (radio tabs, marquee pause/play, mobile nav drawer, WCAG 2.1 AA accessibility dialog).

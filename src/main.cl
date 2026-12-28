@@ -91,7 +91,13 @@ fn main() {
         "port" => {
             let mut pos_args: Vec<String> = Vec::new();
             let mut idx: usize = 0;
+            let mut use_sitemap = false;
             while idx < rest.len() {
+                if rest[idx] == "--sitemap" {
+                    use_sitemap = true;
+                    idx += 1;
+                    continue;
+                }
                 if rest[idx].starts_with("--") {
                     idx += 2;
                     continue;
@@ -102,7 +108,7 @@ fn main() {
             if pos_args.is_empty() {
                 eprintln!("click port: provide an Astro/Next.js project directory or live URL");
                 eprintln!("  example: click port ./my-astro-site ./my-click-site");
-                eprintln!("  example: click port https://example.com ./my-click-site --routes /,/about");
+                eprintln!("  example: click port https://example.com ./my-click-site --sitemap --max-pages 200");
                 2
             } else {
                 let source = pos_args[0].as_str();
@@ -110,7 +116,7 @@ fn main() {
                 let from_url = parse_flag_str(&rest, "--from-url", "");
                 let routes_csv = parse_flag_str(&rest, "--routes", "");
                 let max_pages = parse_flag_usize(&rest, "--max-pages", 12);
-                match port::run_port(source, out_dir, from_url.as_str(), routes_csv.as_str(), max_pages) {
+                match port::run_port_opts(source, out_dir, from_url.as_str(), routes_csv.as_str(), max_pages, use_sitemap) {
                     Ok(rep) => {
                         println!("click port complete ({}, mode: {}) -> {}", rep.framework, rep.mode, rep.out_dir);
                         println!("  pages ported     : {}", rep.pages_ported);
@@ -814,4 +820,63 @@ fn test_opus_round4_script_prefix_no_hang() {
 
     assert_eq!(security::decode_html_entities("Caf&eacute;&nbsp;1"), "Café\u{00a0}1");
     let _ = std::fs::remove_dir_all(base);
+}
+
+
+#[test]
+fn test_pixel_parity_zero_js_widgets_and_sitemap() {
+    // 1. Marquee checkbox placed BEFORE track inside enclosing .click-mq-row, with Pause/Play icons
+    let mq_in = r#"<section><div class="cm-row"><div class="cm-rail"><div class="cm-track"><span>Item</span></div></div><button type="button" class="cm-pause" aria-label="Pause client list"><svg class="pause"></svg></button></div></section>"#;
+    let (mq_out, mq_css, mq_n) = port::lower_interactive_widgets(mq_in);
+    assert_eq!(mq_n, 1);
+    assert!(mq_out.contains("class=\"cm-row click-mq-row\""), "row class missing: {}", mq_out);
+    let cb_pos = mq_out.find("id=\"click-marquee-pause\"").expect("checkbox missing");
+    let rail_pos = mq_out.find("class=\"cm-rail\"").expect("rail missing");
+    assert!(cb_pos < rail_pos, "checkbox must precede marquee track sibling");
+    assert!(mq_out.contains("click-mq-ico-play"), "play icon missing");
+    assert!(mq_css.contains("click-mq-scroll"), "marquee keyframes missing");
+
+    // 2. Tablist: min-width:44px + justify-content:center, hidden rules BEFORE checked rules, dynamic captions
+    let tab_in = r#"<section><div role="tablist" aria-label="Topics" class="tabs"><button type="button" role="tab" id="t0" aria-selected="true" aria-controls="p0" class="tab">One</button><button type="button" role="tab" id="t1" aria-selected="false" aria-controls="p1" class="tab">Two</button></div><figure><div class="stage"><div class="lens" data-identity="false"></div><div data-active="true"><div class="browser">A</div></div><div data-active="false"><div class="identity">B</div></div></div><figcaption class="cap"><span class="meta">Alpha</span><a class="lnk" href="/a">View A</a></figcaption></figure><div class="panels"><div role="tabpanel" id="p0" data-active="true"><h3>Alpha Work</h3><a href="/a">See Alpha</a></div><div role="tabpanel" id="p1" data-active="false"><h3>Beta Identity</h3><a href="/b">See Beta</a></div></div></section>"#;
+    let (tab_out, tab_css, tab_n) = port::lower_interactive_widgets(tab_in);
+    assert_eq!(tab_n, 1);
+    assert!(tab_css.contains("min-width:44px"), "44px touch target width missing");
+    assert!(tab_css.contains("justify-content:center"), "center alignment missing");
+    let hide_pos = tab_css.find(".click-tab-radio ~ * [role=\"tabpanel\"]").unwrap();
+    let show_pos = tab_css.find("#click-tab-radio-0:checked ~ * #p0").unwrap();
+    assert!(hide_pos < show_pos, "hidden rules must precede checked rules");
+    assert!(tab_out.contains("data-click-caption=\"0\"") && tab_out.contains("data-click-caption=\"1\""), "dynamic captions missing: {}", tab_out);
+    assert!(tab_css.contains("#click-tab-radio-1:checked ~ figure [data-identity]"), "identity lens rule missing");
+
+    // 3. Accessibility Options: ALL triggers lowered, dead <dialog id="a11y-dialog"> replaced cleanly, zero hash jump
+    let a11y_in = r#"<main><button class="btn1" data-a11y-open>Open Accessibility Options</button></main><footer><button class="btn2" data-a11y-open>Accessibility Options</button></footer><dialog id="a11y-dialog" class="a11y-dialog"><div class="a11y-panel"><h2 id="a11y-dialog-title">Accessibility Options</h2><button data-a11y-close>Close</button><p id="a11y-size-label">Text size</p><button data-a11y-text-btn="normal">Normal</button><button data-a11y-text-btn="lg">Large</button><button data-a11y-text-btn="xl">Larger</button><button data-a11y-toggle="contrast"><span>High contrast</span></button><button data-a11y-reset>Reset to defaults</button><a class="a11y-link" href="/accessibility">Statement</a></div></dialog>"#;
+    let (a11y_out, a11y_css, a11y_n) = port::lower_interactive_widgets(a11y_in);
+    assert_eq!(a11y_n, 2, "both triggers must be lowered");
+    assert!(!a11y_out.contains("data-a11y-open"), "no dead triggers remaining");
+    assert!(!a11y_out.contains("<dialog id=\"a11y-dialog\""), "orphan JS dialog must be removed");
+    assert!(!a11y_out.contains("href=\"#click-a11y-dialog\""), "must not use hash jump");
+    assert!(a11y_out.contains("type=\"reset\""), "reset button must work natively");
+    assert!(a11y_css.contains("html:has(#a11y-size-lg:checked)"), "a11y CSS missing");
+    assert!(!a11y_css.contains("body{filter:"), "filter on body breaks position:fixed modals");
+
+    // 4. Scroll progress bar & mobile nav drawer portal
+    let sp_in = r#"<div class="scroll-progress" style="transform:scaleX(0)" aria-hidden="true"></div><nav><a href="/work">Work</a><a href="/contact">Contact</a><button aria-controls="mnav" aria-label="Open menu"><svg></svg></button></nav>"#;
+    let (sp_out, sp_css, sp_n) = port::lower_interactive_widgets(sp_in);
+    assert_eq!(sp_n, 2);
+    assert!(!sp_out.contains("style=\"transform:scaleX(0)\""));
+    assert!(sp_css.contains("animation-timeline:scroll()"));
+    // Portal drawer must live AFTER </nav> so <nav> link count is untouched
+    let nav_end = sp_out.find("</nav>").unwrap();
+    let drawer_pos = sp_out.find("id=\"mnav\"").unwrap();
+    assert!(drawer_pos > nav_end, "mobile drawer must be portaled after </nav>");
+
+    // 5. HTML minifier preserves whitespace around <br/>
+    let mh = minify::minify_html("<h1>Website design <br/> by industry.</h1>");
+    assert_eq!(mh, "<h1>Website design <br/> by industry.</h1>");
+
+    // 6. Sitemap parser keeps same-origin safe paths only
+    let sm = "<urlset><url><loc>https://example.com/</loc></url><url><loc>https://example.com/about/</loc></url><url><loc>https://evil.test/xss</loc></url><url><loc>https://example.com/logo.png</loc></url></urlset>";
+    let (routes, children) = port::parse_sitemap_locs(sm, "https://example.com");
+    assert!(children.is_empty());
+    assert_eq!(routes, vec!["/".to_string(), "/about".to_string()]);
 }
