@@ -13,7 +13,7 @@
 - UTF-8 char-boundary safe slicing across accordion and marquee scanners (multi-byte CJK/Unicode safe).
 - Quote-aware HTML attribute parser in form rewriting (`title="a>b"`, exact `action` vs `data-action`, `enctype="multipart/form-data"`, derived input `name`).
 - Strict no-redirect size-capped script fetching (`--max-redirs 0 --max-filesize`) and deadlock-free subprocess wall-clock timeouts.
-- Removed all remaining site-specific selectors/heuristics from generic framework code; expanded test suite to 25 unit and adversarial tests.
+- Removed all remaining site-specific selectors/heuristics from generic framework code; expanded test suite to 26 unit and adversarial tests.
 
 ## 0.2.1 (2026-12-27)
 
