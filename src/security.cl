@@ -306,7 +306,7 @@ pub fn build_csp(cfg: &SiteConfig) -> String {
 
 // Only concrete HTTP(S) origins can grant script execution or be inferred from
 // form URLs. In particular never interpolate wildcards, paths or CSP keywords.
-fn csp_origin(url: &str) -> Option<String> {
+pub fn csp_origin(url: &str) -> Option<String> {
     let origin = config::extract_origin(&url.trim().to_ascii_lowercase())?;
     let (_, auth) = origin.split_once("://")?;
     if !auth.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':' | b'[' | b']')) {
@@ -328,15 +328,24 @@ fn csp_origin(url: &str) -> Option<String> {
     Some(origin)
 }
 
+/// The origin a `csp_extra_script` token grants, or None unless the token is exactly one bare origin.
+pub fn script_origin(token: &str) -> Option<String> {
+    let origin = csp_origin(token)?;
+    if token.strip_suffix('/').unwrap_or(token).eq_ignore_ascii_case(&origin) { Some(origin) } else { None }
+}
+
 fn script_sources(cfg: &SiteConfig) -> Vec<String> {
-    if cfg.turnstile { return vec![TURNSTILE_ORIGIN.to_string()]; }
-    let mut sources = Vec::new();
-    if cfg.allow_unsafe_scripts { sources.push("'self'".to_string()); }
+    let mut sources: Vec<String> = Vec::new();
+    let mut wasm = cfg.wasm;
     for token in cfg.csp_extra_script.split_whitespace() {
-        if let Some(origin) = csp_origin(token) {
-            if token.trim_end_matches('/').eq_ignore_ascii_case(&origin) && !sources.contains(&origin) {
-                sources.push(origin);
-            }
+        if cfg.allow_unsafe_scripts && token.eq_ignore_ascii_case("'wasm-unsafe-eval'") { wasm = true; }
+    }
+    if cfg.allow_unsafe_scripts || cfg.wasm { sources.push("'self'".to_string()); }
+    if wasm { sources.push("'wasm-unsafe-eval'".to_string()); }
+    if cfg.turnstile { sources.push(TURNSTILE_ORIGIN.to_string()); }
+    for token in cfg.csp_extra_script.split_whitespace() {
+        if let Some(origin) = script_origin(token) {
+            if !sources.contains(&origin) { sources.push(origin); }
         }
     }
     sources
@@ -344,6 +353,16 @@ fn script_sources(cfg: &SiteConfig) -> Vec<String> {
 
 fn directive(base: &str, extra: &str) -> String {
     if extra.trim().is_empty() { base.to_string() } else { format!("{} {}", base, extra.trim()) }
+}
+
+/// `name` + base sources + Turnstile when enabled + the site's extras, without repeats. Empty when there are none.
+fn additive_directive(name: &str, base: &[&str], extra: &str, cfg: &SiteConfig) -> String {
+    let mut sources: Vec<&str> = base.to_vec();
+    if cfg.turnstile { sources.push(TURNSTILE_ORIGIN); }
+    for token in extra.split_whitespace() {
+        if !sources.iter().any(|s| s.eq_ignore_ascii_case(token.trim_end_matches('/'))) { sources.push(token); }
+    }
+    if sources.is_empty() { String::new() } else { format!("{} {}", name, sources.join(" ")) }
 }
 
 pub fn build_csp_ex(cfg: &SiteConfig, https_mode: bool) -> String {
@@ -355,15 +374,9 @@ pub fn build_csp_ex(cfg: &SiteConfig, https_mode: bool) -> String {
     parts.push(directive("img-src 'self' data:", &cfg.csp_extra_img));
     parts.push(directive("font-src 'self'", &cfg.csp_extra_font));
     parts.push(directive("media-src 'self'", &cfg.csp_extra_media));
-    if cfg.turnstile {
-        parts.push(format!("frame-src {}", TURNSTILE_ORIGIN));
-        parts.push(format!("connect-src {}", TURNSTILE_ORIGIN));
-    } else {
-        if !cfg.csp_extra_frame.trim().is_empty() {
-            parts.push(directive("frame-src", &cfg.csp_extra_frame));
-        }
-        parts.push(directive("connect-src 'self'", &cfg.csp_extra_connect));
-    }
+    let frames = additive_directive("frame-src", &[], &cfg.csp_extra_frame, cfg);
+    if !frames.is_empty() { parts.push(frames); }
+    parts.push(additive_directive("connect-src", &["'self'"], &cfg.csp_extra_connect, cfg));
     let mut fa_tokens: Vec<String> = vec!["'self'".to_string()];
     for tok in cfg.csp_extra_form_action.split_whitespace() {
         if !fa_tokens.iter().any(|x| x == tok) { fa_tokens.push(tok.to_string()); }
@@ -393,6 +406,13 @@ fn hsts_header_value(cfg: &SiteConfig) -> &'static str {
     }
 }
 
+/// With `allow_payment`, `payment` is left out rather than set to `(self)`: the browser default already
+/// allows same-origin use, and `(self)` would stop a checkout iframe that carries `allow="payment"`.
+pub fn permissions_policy(cfg: &SiteConfig) -> String {
+    format!("accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), {}usb=()",
+            if cfg.allow_payment { "" } else { "payment=(), " })
+}
+
 /// Emit strict security headers — including CSP on EVERY response (HTML, SVG, XML, assets).
 pub fn build_security_headers_http(cfg: &SiteConfig, _is_html: bool, https_mode: bool) -> String {
     let mut h = String::new();
@@ -407,7 +427,7 @@ pub fn build_security_headers_http(cfg: &SiteConfig, _is_html: bool, https_mode:
     h.push_str("X-Content-Type-Options: nosniff\r\n");
     h.push_str("X-Frame-Options: DENY\r\n");
     h.push_str("Referrer-Policy: strict-origin-when-cross-origin\r\n");
-    h.push_str("Permissions-Policy: accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()\r\n");
+    h.push_str(&format!("Permissions-Policy: {}\r\n", permissions_policy(cfg)));
     h.push_str("Cross-Origin-Opener-Policy: same-origin\r\n");
     h.push_str("Cross-Origin-Resource-Policy: same-origin\r\n");
     h.push_str("X-DNS-Prefetch-Control: off\r\n");
@@ -426,7 +446,7 @@ pub fn build_cloudflare_headers(cfg: &SiteConfig) -> String {
     out.push_str("  X-Content-Type-Options: nosniff\n");
     out.push_str("  X-Frame-Options: DENY\n");
     out.push_str("  Referrer-Policy: strict-origin-when-cross-origin\n");
-    out.push_str("  Permissions-Policy: accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()\n");
+    out.push_str(&format!("  Permissions-Policy: {}\n", permissions_policy(cfg)));
     out.push_str("  Cross-Origin-Opener-Policy: same-origin\n");
     out.push_str("  Cross-Origin-Resource-Policy: same-origin\n");
     out.push_str("  X-DNS-Prefetch-Control: off\n");
@@ -436,6 +456,111 @@ pub fn build_cloudflare_headers(cfg: &SiteConfig) -> String {
     out.push_str("/_astro/*\n  ! Cache-Control\n");
     out.push_str("  Cache-Control: public, max-age=31536000, immutable\n");
     out
+}
+
+/// One path rule of a Cloudflare `_headers` file; `lines` keeps comments and `! Name` resets as written.
+struct HeaderRule {
+    path: String,
+    lines: Vec<String>,
+}
+
+/// Lowercase header name of a `Name: value` or `! Name` line, or "" for comments and anything else.
+fn header_line_name(line: &str) -> String {
+    if line.starts_with('#') { return String::new(); }
+    let name = match line.strip_prefix('!') {
+        Some(reset) => reset,
+        None => match line.split_once(':') { Some((n, _)) => n, None => return String::new() },
+    };
+    name.trim().to_ascii_lowercase()
+}
+
+/// Rules in file order, one per path; a comment belongs to the line after it. The second value lists header lines with no path.
+fn parse_header_rules(text: &str) -> (Vec<HeaderRule>, Vec<String>) {
+    let mut rules: Vec<HeaderRule> = Vec::new();
+    let mut orphans: Vec<String> = Vec::new();
+    let mut comments: Vec<String> = Vec::new();
+    let mut current: Option<usize> = None;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() { continue; }
+        if line.starts_with('#') { comments.push(line.to_string()); continue; }
+        let scheme = line.find("://").map(|p| !line[..p].contains(|c: char| c.is_whitespace() || c == ':')).unwrap_or(false);
+        if line.starts_with('/') || scheme {
+            let at = match rules.iter().position(|r| r.path == line) {
+                Some(at) => at,
+                None => { rules.push(HeaderRule { path: line.to_string(), lines: Vec::new() }); rules.len() - 1 }
+            };
+            rules[at].lines.append(&mut comments);
+            current = Some(at);
+        } else if let Some(at) = current {
+            rules[at].lines.append(&mut comments);
+            rules[at].lines.push(line.to_string());
+        } else {
+            orphans.push(line.to_string());
+        }
+    }
+    if let Some(at) = current { rules[at].lines.append(&mut comments); }
+    (rules, orphans)
+}
+
+/// Merge a site's `public/_headers` into Click's by path and header name. Cloudflare joins a header that
+/// several matching rules set, so the site's value replaces Click's in the same rule, and any other rule
+/// resets the header with `! Name` first. The browser then always gets one value: the site's.
+pub fn merge_cloudflare_headers(cfg: &SiteConfig, custom: &str) -> (String, Vec<AuditFinding>) {
+    let generated = build_cloudflare_headers(cfg);
+    let body: Vec<&str> = generated.lines().filter(|l| !l.starts_with('#')).collect();
+    let (mut rules, _) = parse_header_rules(body.join("\n").as_str());
+    let (site_rules, orphans) = parse_header_rules(custom);
+    let mut findings: Vec<AuditFinding> = Vec::new();
+    for line in &orphans {
+        findings.push(AuditFinding {
+            severity: "warn".to_string(), rule: "headers-syntax".to_string(),
+            message: format!("public/_headers: '{}' comes before any path and is ignored", line),
+        });
+    }
+    // HSTS is still a singleton when the site disables Click's generated value.
+    let mut managed = vec!["strict-transport-security".to_string()];
+    for rule in &rules {
+        for line in &rule.lines {
+            let name = header_line_name(line);
+            if !name.is_empty() && !managed.contains(&name) { managed.push(name); }
+        }
+    }
+    for site in site_rules {
+        let names: Vec<String> = site.lines.iter().map(|l| header_line_name(l)).collect();
+        if names.iter().any(|n| n == "content-security-policy") {
+            findings.push(AuditFinding {
+                severity: "warn".to_string(), rule: "headers-override".to_string(),
+                message: format!("public/_headers: {} replaces or removes Click's Content-Security-Policy", site.path),
+            });
+        }
+        let at = match rules.iter().position(|r| r.path == site.path) {
+            Some(at) => at,
+            None => { rules.push(HeaderRule { path: site.path.clone(), lines: Vec::new() }); rules.len() - 1 }
+        };
+        rules[at].lines.retain(|l| { let n = header_line_name(l); n.is_empty() || !names.contains(&n) });
+        // The last managed directive wins, including removals. Keep one explicit reset
+        // before a replacement, and leave repeatable headers (e.g. Link) untouched.
+        for (i, line) in site.lines.iter().enumerate() {
+            let name = &names[i];
+            if managed.contains(name) {
+                if names[i + 1..].contains(name) { continue; }
+                if !line.starts_with('!') {
+                    let explicit = site.lines[..i].iter().rev().find(|l| l.starts_with('!') && header_line_name(l) == *name);
+                    if let Some(reset) = explicit { rules[at].lines.push(reset.clone()); }
+                    else if site.path != "/*" { rules[at].lines.push(format!("! {}", line.split(':').next().unwrap_or("").trim())); }
+                }
+            }
+            rules[at].lines.push(line.clone());
+        }
+    }
+    let mut out = String::from("# Generated by Click framework, merged with public/_headers\n");
+    for (i, rule) in rules.iter().enumerate() {
+        if i > 0 { out.push('\n'); }
+        out.push_str(&format!("{}\n", rule.path));
+        for line in &rule.lines { out.push_str(&format!("  {}\n", line)); }
+    }
+    (out, findings)
 }
 
 /// Fail-closed CSRF verification: requires at least Origin or Sec-Fetch-Site and validates both when present.
@@ -531,7 +656,7 @@ fn parse_tag_attrs(doc: &str, bytes: &[u8], start: usize) -> (usize, Vec<(String
 }
 
 /// Tokenize HTML5 or XML(SVG) opening tags into (lowercase local tag name, Vec<(lowercase attr name, raw attr value)>, foreign).
-fn tokenize_open_tags(doc: &str, is_xml: bool) -> Vec<(String, Vec<(String, String)>, bool)> {
+pub fn tokenize_open_tags(doc: &str, is_xml: bool) -> Vec<(String, Vec<(String, String)>, bool)> {
     let bytes = doc.as_bytes();
     let n = bytes.len();
     let mut tags: Vec<(String, Vec<(String, String)>, bool)> = Vec::new();
@@ -696,6 +821,43 @@ fn tokenize_open_tags(doc: &str, is_xml: bool) -> Vec<(String, Vec<(String, Stri
     tags
 }
 
+/// True when a robots meta tag keeps the page out of search results.
+pub fn is_noindex(html: &str) -> bool {
+    tokenize_open_tags(html, false).iter().any(|(tag, attrs, _)| {
+        let attr = |name: &str| -> String {
+            attrs.iter().find(|(k, _)| k == name).map(|(_, v)| decode_html_entities(v).trim().to_ascii_lowercase()).unwrap_or_default()
+        };
+        tag == "meta" && matches!(attr("name").as_str(), "robots" | "googlebot")
+            && attr("content").split(|c: char| c == ',' || c.is_whitespace()).any(|t| t == "noindex" || t == "none")
+    })
+}
+
+/// A canonical local loader path, without query, encoded separators or dot segments.
+pub fn is_local_script_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    path.starts_with('/') && !path.contains("//") && !path.contains("..") && !path.contains("/./")
+        && (lower.ends_with(".js") || lower.ends_with(".mjs"))
+        && path.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_' | b'~'))
+}
+
+/// Use the same policy for script tags and for every JS file copied from public/.
+pub fn allows_wasm_script(cfg: &SiteConfig, path: &str) -> bool {
+    if !cfg.wasm || !is_local_script_path(path) { return false; }
+    if cfg.wasm_scripts.is_empty() { path.starts_with("/_click/") }
+    else { cfg.wasm_scripts.iter().any(|p| p == path) }
+}
+
+/// `security.wasm` loads same-origin module scripts only: one `type="module"` and one plain root-relative `src`.
+fn is_local_module_script(attrs: &[(String, String)], cfg: &SiteConfig) -> bool {
+    let types: Vec<&String> = attrs.iter().filter(|(k, _)| k == "type").map(|(_, v)| v).collect();
+    let srcs: Vec<&String> = attrs.iter().filter(|(k, _)| k == "src").map(|(_, v)| v).collect();
+    if types.len() != 1 || srcs.len() != 1 || !types[0].trim().eq_ignore_ascii_case("module") { return false; }
+    let src = decode_html_entities(srcs[0]);
+    let path = src.split('?').next().unwrap_or("");
+    allows_wasm_script(cfg, path) && src.bytes().all(|b| b.is_ascii_alphanumeric()
+        || matches!(b, b'/' | b'.' | b'-' | b'_' | b'~' | b'?' | b'=' | b'&'))
+}
+
 /// Scan independently of HTML comment and raw-text states. Scripts in XML are
 /// always forbidden. JSON-LD must be valid JSON with all literal '<' escaped.
 fn audit_scripts(route: &str, markup: &str, is_xml: bool, cfg: &SiteConfig) -> Vec<AuditFinding> {
@@ -723,7 +885,7 @@ fn audit_scripts(route: &str, markup: &str, is_xml: bool, cfg: &SiteConfig) -> V
         let json = attrs.iter().any(|(k, v)| k == "type" && v.trim().eq_ignore_ascii_case("application/ld+json"));
         let mut allowed = false;
         if !is_xml && local == i + 1 && !markup[i + 1..end].contains('<') {
-            if !json && cfg.allow_unsafe_scripts && !cfg.turnstile { i = end; continue; }
+            if !json && cfg.allow_unsafe_scripts && !cfg.wasm { i = end; continue; }
             if let Some(pos) = lower[end..].find('<') {
                 let close = end + pos;
                 if lower[close..].starts_with("</script>") {
@@ -741,7 +903,7 @@ fn audit_scripts(route: &str, markup: &str, is_xml: bool, cfg: &SiteConfig) -> V
                                 }
                             }
                         }
-                        allowed = allowed && count == 1;
+                        allowed = (allowed && count == 1) || is_local_module_script(&attrs, cfg);
                     }
                     if allowed { i = close + 9; continue; }
                 }
@@ -769,7 +931,7 @@ fn csp_permits_src(raw: &str, frame: bool, cfg: &SiteConfig) -> bool {
     let same_site = if origin.is_some() { origin == site } else {
         !absolute.split('/').next().unwrap_or("").contains(':') && !absolute.starts_with("//")
     };
-    if frame && cfg.turnstile { return origin.as_deref() == Some(TURNSTILE_ORIGIN); }
+    if frame && cfg.turnstile && origin.as_deref() == Some(TURNSTILE_ORIGIN) { return true; }
     if !frame && same_site { return true; }
     let list = if frame { &cfg.csp_extra_frame } else { &cfg.csp_extra_media };
     for token in list.split_whitespace() {

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.0 (2026-12-28)
+
+### Fleet Migration & Production Hardening
+- **Opt-in first-party WebAssembly & strict CSP validation (`src/config.cl`, `src/security.cl`, `src/builder.cl`, `src/server.cl`)**: Added `security.wasm = true` and exact-path `security.wasm_scripts` allowlisting (defaults to `/_click/*` local module scripts, sets `script-src 'self' 'wasm-unsafe-eval'`, and adds `.wasm` compression/MIME), strict whole-token `security.csp_extra_script` validation (rejecting unsafe keywords, wildcards, paths, hashes, and nonces by name), additive `frame-src`/`connect-src`/`script-src` alongside `security.turnstile = true`, `security.allow_payment = true` (omits `payment=()` from `Permissions-Policy` so checkout iframes work), and path-and-header-name `public/_headers` merging with automatic `! Name` resets and `headers-override`/`headers-syntax` diagnostics.
+- **Cloudflare Assets, nested 404, font preloads & sitemap parity (`src/builder.cl`, `src/config.cl`, `src/css_purge.cl`)**: Merges `public/.assetsignore` and appends `.click-owned` under `--target cloudflare`, renders nested `404.html` pages cleanly (e.g. `/es/404.html`), excludes `404` and `<meta name="robots" content="noindex">` routes (and their local `hreflang` alternates) from `sitemap.xml` with a `sitemap-override` warning when replacing `public/sitemap.xml`, prefers Latin `@font-face` subsets when auto-preloading, and supports an explicit `build.preload_fonts = ["/fonts/..."]` asset list.
+- **Migration diagnostics & fail-closed porting (`src/port.cl`, `src/port_render.cl`)**: Reports server/API routes and dead or CSP-blocked external `<form>` actions with fail-closed symlink-safe server-code scanning (`--strict`), plus checked tab-panel visibility overrides (`opacity:1!important;visibility:visible!important;pointer-events:auto!important`) on `.click-tp-N` / `.click-fig-N` so CSS-only tabs reveal inactive panels.
+- **Test Suite**: Expanded to 45 unit and security regression tests.
+
 ## 0.5.1 (2026-12-28)
 
 ### Changed

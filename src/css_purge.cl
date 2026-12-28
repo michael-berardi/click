@@ -802,8 +802,30 @@ pub fn purge_css_with_keep(css: &str, html: &str, keep_classes: &[String]) -> St
 }
 
 /// Extract local .woff2 URLs from `@font-face` rules so Click can emit `<link rel="preload" as="font">`.
+/// True when a `unicode-range` descriptor covers basic Latin letters, or the face has none and covers everything.
+fn face_covers_latin(block: &str) -> bool {
+    let lower = block.to_ascii_lowercase();
+    let Some(at) = lower.find("unicode-range") else { return true; };
+    let rest = lower[at + 13..].trim_start().trim_start_matches(':');
+    let value = rest.split(|c| c == ';' || c == '}').next().unwrap_or("");
+    for part in value.split(',') {
+        let Some(range) = part.trim().strip_prefix("u+") else { continue; };
+        let (first, last) = match range.split_once('-') {
+            Some((a, b)) => (a.trim().to_string(), b.trim().to_string()),
+            None => (range.replace('?', "0"), range.replace('?', "f")),
+        };
+        if let (Ok(lo), Ok(hi)) = (u32::from_str_radix(first.as_str(), 16), u32::from_str_radix(last.as_str(), 16)) {
+            if lo <= 0x61 && 0x61 <= hi { return true; }
+        }
+    }
+    false
+}
+
+/// Local `.woff2` URLs from `@font-face` rules in CSS order. Subsets without basic Latin (Vietnamese,
+/// Cyrillic, ...) are listed only when no face covers Latin.
 pub fn extract_local_woff2_urls(css: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    let mut other_subsets: Vec<String> = Vec::new();
     let lower = css.to_ascii_lowercase();
     let mut pos = 0;
     while let Some(rel) = lower[pos..].find("@font-face") {
@@ -812,6 +834,7 @@ pub fn extract_local_woff2_urls(css: &str) -> Vec<String> {
         let open_abs = start + open_rel;
         let Some(close_abs) = find_matching_brace(css.as_bytes(), open_abs) else { break; };
         let block = &css[open_abs + 1..close_abs];
+        let target = if face_covers_latin(block) { &mut out } else { &mut other_subsets };
         let mut upos = 0;
         while let Some(urel) = block[upos..].find("url(") {
             let ustart = upos + urel + 4;
@@ -821,8 +844,8 @@ pub fn extract_local_woff2_urls(css: &str) -> Vec<String> {
                     .trim_matches('"')
                     .trim_matches('\'');
                 if raw.starts_with('/') && !raw.starts_with("//") && raw.to_ascii_lowercase().ends_with(".woff2") {
-                    if !out.iter().any(|x| x == raw) {
-                        out.push(raw.to_string());
+                    if !target.iter().any(|x| x == raw) {
+                        target.push(raw.to_string());
                     }
                 }
                 upos = ustart + uend_rel + 1;
@@ -832,5 +855,5 @@ pub fn extract_local_woff2_urls(css: &str) -> Vec<String> {
         }
         pos = close_abs + 1;
     }
-    out
+    if out.is_empty() { other_subsets } else { out }
 }

@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use crate::config::{is_safe_path_segment, load_config_checked, strip_bom, SiteConfig};
+use crate::config::{is_preloadable_font, is_safe_path_segment, load_config_checked, strip_bom, SiteConfig};
 use crate::compress;
 use crate::css_purge;
 use crate::minify;
@@ -27,10 +27,13 @@ pub struct BuiltPage {
     pub zst_ok: bool,
     pub gz_ok: bool,
     pub css_bytes: usize,
-    pub js_bytes: usize,
+    /// Page-specific module transfer size is unknown without a browser's dependency graph.
+    pub js_bytes: Option<usize>,
     pub etag: String,
     pub alternates: Vec<(String, String)>,
     pub lastmod: String,
+    /// A robots meta tag keeps this page out of search, so the sitemap leaves it out too.
+    pub noindex: bool,
 }
 
 #[derive(Clone)]
@@ -42,6 +45,21 @@ pub struct BuildReport {
     pub total_raw_html: usize,
     pub total_br_html: usize,
     pub total_js_bytes: usize,
+    pub script_mode: &'static str,
+}
+
+/// A mode, not a claim about the scripts loaded by any given page.
+pub fn script_mode(cfg: &SiteConfig) -> &'static str {
+    if cfg.wasm { "WASM/module opt-in" }
+    else if cfg.allow_unsafe_scripts { "JavaScript enabled" }
+    else if cfg.turnstile || !cfg.csp_extra_script.is_empty() { "external scripts enabled" }
+    else { "Zero-JS" }
+}
+
+impl BuildReport {
+    pub fn script_summary(&self) -> String {
+        format!("{}; public JS assets: {} B", self.script_mode, self.total_js_bytes)
+    }
 }
 
 #[derive(Clone)]
@@ -168,18 +186,39 @@ fn page_file_to_route(pages_dir: &str, file_path: &str, trailing_slash: &str) ->
         "/".to_string()
     } else if let Some(prefix) = no_ext.strip_suffix("/index") {
         if never { format!("/{}", prefix) } else { format!("/{}/", prefix) }
-    } else if no_ext == "404" {
-        "/404.html".to_string()
+    } else if no_ext == "404" || no_ext.ends_with("/404") {
+        // Static hosts look for the nearest `<dir>/404.html`, whatever the trailing-slash style
+        format!("/{}.html", no_ext)
     } else {
         if never { format!("/{}", no_ext) } else { format!("/{}/", no_ext) }
     }
 }
 
+/// Root or nested (`/es/404.html`) not-found page.
+fn is_not_found_route(route: &str) -> bool {
+    route.ends_with("/404.html")
+}
+
+/// Compare local alternate URLs with the same routes omitted from <loc>. Never
+/// suppress another site's language variant just because its path matches.
+fn excluded_alternate(href: &str, cfg: &SiteConfig, excluded: &HashSet<&str>) -> bool {
+    let url = href.split(['?', '#']).next().unwrap_or("");
+    let path = if url.starts_with('/') && !url.starts_with("//") { url }
+        else if url.get(..cfg.site_url.len()).map(|s| s.eq_ignore_ascii_case(&cfg.site_url)).unwrap_or(false) {
+            &url[cfg.site_url.len()..]
+        } else { return false; };
+    if !path.is_empty() && !path.starts_with('/') { return false; }
+    let Some(route) = path.strip_prefix(&cfg.base_path) else { return false; };
+    if !route.is_empty() && !route.starts_with('/') { return false; }
+    let key = route.trim_end_matches('/');
+    is_not_found_route(key) || key.ends_with("/404") || excluded.contains(key)
+}
+
 fn route_to_out_file(out_dir: &str, route: &str, trailing_slash: &str) -> String {
     if route == "/" {
         format!("{}/index.html", out_dir)
-    } else if route == "/404.html" {
-        format!("{}/404.html", out_dir)
+    } else if is_not_found_route(route) {
+        format!("{}{}", out_dir, route)
     } else if trailing_slash == "never" {
         let clean = route.trim_matches('/');
         format!("{}/{}.html", out_dir, clean)
@@ -420,6 +459,7 @@ fn is_compressible_asset(path: &str) -> bool {
         || lower.ends_with(".csv")
         || lower.ends_with(".js")
         || lower.ends_with(".mjs")
+        || lower.ends_with(".wasm")
 }
 
 fn mime_for_aws(path: &str) -> &'static str {
@@ -444,6 +484,8 @@ fn mime_for_aws(path: &str) -> &'static str {
     else if l.ends_with(".json") || l.ends_with(".webmanifest") { "application/json; charset=utf-8" }
     else if l.ends_with(".txt") { "text/plain; charset=utf-8" }
     else if l.ends_with(".pdf") { "application/pdf" }
+    else if l.ends_with(".js") || l.ends_with(".mjs") { "application/javascript; charset=utf-8" }
+    else if l.ends_with(".wasm") { "application/wasm" }
     else { "application/octet-stream" }
 }
 
@@ -474,7 +516,7 @@ fn copy_and_audit_public_assets(
         }
         let lower = rel.to_ascii_lowercase();
         if rel == "_headers" && cfg.generate_cf_headers {
-            // Capture user-provided public/_headers so it merges AFTER generated Click headers (H11)
+            // Capture user-provided public/_headers so it merges into the generated Click headers (H11)
             let user_h = std::fs::read_to_string(src.as_str())
                 .map_err(|e| format!("read {}: {}", src, e))?;
             custom_headers = Some(strip_bom(user_h.as_str()).to_string());
@@ -487,11 +529,13 @@ fn copy_and_audit_public_assets(
         if lower.ends_with(".js") || lower.ends_with(".mjs") {
             let bytes = std::fs::read(src.as_str()).map_err(|e| format!("read {}: {}", src, e))?;
             js_bytes += bytes.len();
-            if !cfg.allow_unsafe_scripts {
+            let allowed = if cfg.wasm { security::allows_wasm_script(cfg, &format!("/{}", rel)) } else { cfg.allow_unsafe_scripts };
+            if !allowed {
                 findings.push(security::AuditFinding {
                     severity: "error".to_string(),
                     rule: "zero-js".to_string(),
-                    message: format!("/{}: JavaScript file forbidden in Zero-JS mode", rel),
+                    message: if cfg.wasm { format!("/{}: JavaScript file not allowed by security.wasm_scripts", rel) }
+                        else { format!("/{}: JavaScript file forbidden in Zero-JS mode", rel) },
                 });
             }
             std::fs::write(dst.as_str(), &bytes).map_err(|e| format!("write {}: {}", dst, e))?;
@@ -692,13 +736,15 @@ fn compile_single_page(
     } else {
         combined_css_purged
     };
-    if cfg.preload_fonts && !combined_css.is_empty() {
-        let woff2_urls = css_purge::extract_local_woff2_urls(combined_css.as_str());
+    if cfg.preload_fonts {
+        let fonts: Vec<String> = if cfg.preload_font_list.is_empty() {
+            css_purge::extract_local_woff2_urls(combined_css.as_str()).into_iter().take(1).collect()
+        } else {
+            cfg.preload_font_list.clone()
+        };
         let mut preloads = String::new();
-        for u in woff2_urls.into_iter().take(1) {
-            let safe_font = u.starts_with('/') && !u.starts_with("//") && !u.contains("..")
-                && u.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'/' || b == b'.' || b == b'-' || b == b'_');
-            if !safe_font { continue; }
+        for u in fonts {
+            if !is_preloadable_font(u.as_str()) { continue; }
             let esc = security::escape_html(u.as_str());
             let needle = format!("href=\"{}\"", esc);
             if !final_html.contains(needle.as_str()) {
@@ -775,6 +821,7 @@ fn compile_single_page(
         0
     };
     let findings = security::audit_html(route, final_html.as_str(), budget_bytes, cfg);
+    let noindex = security::is_noindex(final_html.as_str());
     let mut alternates: Vec<(String, String)> = Vec::new();
     if let Some(alts) = doc.frontmatter.get("alternates") {
         for part in alts.split('|') {
@@ -805,10 +852,11 @@ fn compile_single_page(
             zst_ok: cset.zst_ok,
             gz_ok: cset.gz_ok,
             css_bytes,
-            js_bytes: 0,
+            js_bytes: if script_mode(cfg) == "Zero-JS" { Some(0) } else { None },
             etag,
             alternates,
             lastmod,
+            noindex,
         },
         findings,
     })
@@ -870,7 +918,17 @@ pub fn build_site_opts(project_dir: &str, fail_on_audit_error: bool, publish_out
 
 pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildReport, String> {
     let t0 = Instant::now();
-    let cfg: SiteConfig = load_config_checked(project_dir)?;
+    let mut cfg: SiteConfig = load_config_checked(project_dir)?;
+    // Explicit entries may be public-root paths or already include base_path. Use
+    // the same mounted URL for HTML and the existence check, once per font.
+    if !cfg.base_path.is_empty() {
+        let prefix = format!("{}/", cfg.base_path);
+        let mut seen = HashSet::new();
+        for font in &mut cfg.preload_font_list {
+            if !font.starts_with(&prefix) { *font = format!("{}{}", cfg.base_path, font); }
+        }
+        cfg.preload_font_list.retain(|font| seen.insert(font.clone()));
+    }
     let deploy_target = if !opts.deploy_target_override.is_empty() {
         opts.deploy_target_override.to_ascii_lowercase()
     } else {
@@ -959,6 +1017,15 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
             return Err(e);
         }
     };
+
+    // A listed font that is not in the output would be a preload that always 404s
+    for font in &cfg.preload_font_list {
+        let rel = font.strip_prefix(&format!("{}/", cfg.base_path)).unwrap_or(font.as_str()).trim_start_matches('/');
+        if !std::path::Path::new(&format!("{}/{}", staging_dir, rel)).is_file() {
+            let _ = std::fs::remove_dir_all(staging_dir.as_str());
+            return Err(format!("click.toml: preload_fonts lists '{}', but {}/{} does not exist", font, cfg.public_dir, rel));
+        }
+    }
 
     // Require readable pages directory (never silently replace a site with an empty build, P0.5)
     let mut page_files: Vec<String> = Vec::new();
@@ -1078,6 +1145,8 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
     }
 
     if cfg.generate_sitemap {
+        let excluded: HashSet<&str> = built_pages.iter().filter(|p| p.noindex || is_not_found_route(&p.route))
+            .map(|p| p.route.trim_end_matches('/')).collect();
         let has_alts = built_pages.iter().any(|p| !p.alternates.is_empty());
         let mut sm = if has_alts {
             String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\" xmlns:xhtml=\"http://www.w3.org/1999/xhtml\">\n")
@@ -1085,7 +1154,7 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
             String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n")
         };
         for p in &built_pages {
-            if p.route == "/404.html" {
+            if is_not_found_route(p.route.as_str()) || p.noindex {
                 continue;
             }
             let loc = if p.route == "/" { format!("{}{}/", cfg.site_url, cfg.base_path) } else { format!("{}{}{}", cfg.site_url, cfg.base_path, p.route) };
@@ -1097,6 +1166,7 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
                     sm.push_str(&format!("    <lastmod>{}</lastmod>\n", security::escape_html(p.lastmod.as_str())));
                 }
                 for (lang_k, href_v) in &p.alternates {
+                    if excluded_alternate(href_v, &cfg, &excluded) { continue; }
                     sm.push_str(&format!(
                         "    <xhtml:link rel=\"alternate\" hreflang=\"{}\" href=\"{}\"/>\n",
                         security::escape_html(lang_k.as_str()),
@@ -1108,6 +1178,12 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
         }
         sm.push_str("</urlset>\n");
         let sm_path = format!("{}/sitemap.xml", staging_dir);
+        if std::path::Path::new(&sm_path).is_file() {
+            all_findings.push(security::AuditFinding {
+                severity: "warn".to_string(), rule: "sitemap-override".to_string(),
+                message: format!("generated sitemap replaces {}/sitemap.xml; set build.sitemap = false to keep yours", cfg.public_dir),
+            });
+        }
         std::fs::write(sm_path.as_str(), sm.as_bytes()).map_err(|e| format!("write sitemap: {}", e))?;
         if emit_sidecars {
             let _ = compress::precompress_file_ex(sm_path.as_str(), use_br, use_zst, use_gz, cache_dir.as_str(), fast_compress);
@@ -1122,7 +1198,7 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
             security::escape_html(cfg.name.as_str()),
         );
         for p in &built_pages {
-            if p.route == "/404.html" { continue; }
+            if is_not_found_route(p.route.as_str()) { continue; }
             let link = if p.route == "/" { format!("{}{}/", cfg.site_url, cfg.base_path) } else { format!("{}{}{}", cfg.site_url, cfg.base_path, p.route) };
             rss.push_str(&format!(
                 "  <item>\n    <title>{}</title>\n    <link>{}</link>\n    <description>{}</description>\n  </item>\n",
@@ -1157,9 +1233,9 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
         let mut cf_headers = security::build_cloudflare_headers(&cfg);
         if let Some(user_h) = custom_headers {
             if !user_h.trim().is_empty() {
-                cf_headers.push_str("\n# Custom headers from public/_headers\n");
-                cf_headers.push_str(user_h.trim());
-                cf_headers.push('\n');
+                let (merged, mut header_findings) = security::merge_cloudflare_headers(&cfg, user_h.as_str());
+                cf_headers = merged;
+                all_findings.append(&mut header_findings);
             }
         }
         let h_path = format!("{}/_headers", staging_dir);
@@ -1201,6 +1277,7 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
                 "X-Content-Type-Options": "nosniff",
                 "X-Frame-Options": "DENY",
                 "Referrer-Policy": "strict-origin-when-cross-origin",
+                "Permissions-Policy": security::permissions_policy(&cfg),
             },
             "objects": objects,
         });
@@ -1229,6 +1306,7 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
         "deploy_target": deploy_target,
         "duration_ms": duration_ms,
         "total_js_bytes": total_js_bytes,
+        "script_mode": script_mode(&cfg),
         "pages": routes_json
     });
     let manifest_text = serde_json::to_string_pretty(&manifest).unwrap_or_else(|_| "{}".to_string());
@@ -1240,6 +1318,24 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
     }
     std::fs::write(format!("{}/.click-owned", staging_dir).as_str(), "click\n")
         .map_err(|e| format!("write .click-owned: {}", e))?;
+    // The ownership marker is for the next local build; keep it out of the Cloudflare upload
+    if deploy_target == "cloudflare" {
+        let site_ignore = format!("{}/.assetsignore", public_dir);
+        let mut ignore = String::new();
+        if std::fs::symlink_metadata(site_ignore.as_str()).is_ok() {
+            let read = check_no_symlink_path(site_ignore.as_str())
+                .and_then(|_| std::fs::read_to_string(site_ignore.as_str()).map_err(|e| format!("read {}: {}", site_ignore, e)));
+            match read {
+                Ok(text) => ignore = strip_bom(text.as_str()).trim_end().to_string(),
+                Err(e) => { let _ = std::fs::remove_dir_all(staging_dir.as_str()); return Err(e); }
+            }
+            if !ignore.is_empty() { ignore.push('\n'); }
+        }
+        // Ignore patterns are ordered: a later negation can undo an earlier exclusion.
+        if ignore.lines().last() != Some(".click-owned") { ignore.push_str(".click-owned\n"); }
+        std::fs::write(format!("{}/.assetsignore", staging_dir).as_str(), ignore.as_str())
+            .map_err(|e| format!("write .assetsignore: {}", e))?;
+    }
 
     // Evaluate BOTH audit errors AND strict warnings BEFORE publishing output (P0.3)
     let error_count = all_findings.iter().filter(|f| f.severity == "error").count();
@@ -1269,6 +1365,7 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
             total_raw_html,
             total_br_html,
             total_js_bytes,
+            script_mode: script_mode(&cfg),
         });
     }
 
@@ -1322,6 +1419,7 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
         total_raw_html,
         total_br_html,
         total_js_bytes,
+        script_mode: script_mode(&cfg),
     })
 }
 

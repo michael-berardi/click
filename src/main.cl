@@ -258,15 +258,15 @@ fn main() {
                 match builder::build_site_ex(dir.as_str(), &bopts) {
                     Ok(rep) => {
                         println!(
-                            "click build: {} pages, {} assets in {} ms (JS: {} B)",
+                            "click build: {} pages, {} assets in {} ms ({})",
                             rep.pages.len(),
                             rep.assets_copied,
                             rep.duration_ms,
-                            rep.total_js_bytes
+                            rep.script_summary()
                         );
                         for p in &rep.pages {
                             println!(
-                                "  {:24} raw={:6} B  br={}  zst={}  gz={}  js=0 B",
+                                "  {:24} raw={:6} B  br={}  zst={}  gz={}",
                                 p.route,
                                 p.raw_bytes,
                                 fmt_codec(p.br_bytes, p.br_ok),
@@ -296,8 +296,8 @@ fn main() {
                         println!("[{}] {}: {}", f.severity, f.rule, f.message);
                     }
                     println!(
-                        "click check: {} pages audited — {} errors, {} warnings (0 B JavaScript verified)",
-                        rep.pages.len(), errs, warns
+                        "click check: {} pages audited — {} errors, {} warnings ({})",
+                        rep.pages.len(), errs, warns, rep.script_summary()
                     );
                     if errs > 0 { 1 } else { 0 }
                 }
@@ -1839,4 +1839,486 @@ fn test_v050_round3_scoped_comments_base_path_and_ownership() {
     assert_eq!(gz_left, 2, "expected 2 gz blobs left, got {}", gz_left);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn put(path: &str, text: &str) {
+    if let Some((dir, _)) = path.rsplit_once('/') { std::fs::create_dir_all(dir).unwrap(); }
+    std::fs::write(path, text).unwrap();
+}
+
+fn fresh_dir(name: &str) -> String {
+    let dir = portable_tmp(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn csp_directive(csp: &str, name: &str) -> String {
+    csp.split("; ").find(|d| d.starts_with(&format!("{} ", name))).unwrap_or("").to_string()
+}
+
+fn config_of(dir: &str, toml: &str) -> Result<config::SiteConfig, String> {
+    put(&format!("{}/click.toml", dir), toml);
+    config::load_config_checked(dir)
+}
+
+fn page_with(head: &str, body: &str) -> String {
+    format!("<!doctype html><html lang=\"en\"><head><title>T</title><meta name=\"description\" content=\"d\">{}</head><body><main><h1>H</h1>{}</main></body></html>", head, body)
+}
+
+fn has_rule(findings: &[security::AuditFinding], rule: &str) -> bool {
+    findings.iter().any(|f| f.rule == rule)
+}
+
+#[test]
+fn test_v060_g1_turnstile_csp_is_additive() {
+    let ts = "https://challenges.cloudflare.com";
+    let mut cfg = config::SiteConfig::defaults();
+    cfg.turnstile = true;
+    let csp = security::build_csp(&cfg);
+    assert_eq!(csp_directive(&csp, "script-src"), format!("script-src {}", ts));
+    assert_eq!(csp_directive(&csp, "frame-src"), format!("frame-src {}", ts));
+    assert_eq!(csp_directive(&csp, "connect-src"), format!("connect-src 'self' {}", ts));
+
+    // Extras are honoured and repeats collapse
+    cfg.csp_extra_script = format!("{} https://js.pay.test", ts);
+    cfg.csp_extra_frame = format!("https://js.pay.test {}/ https://hooks.pay.test", ts);
+    cfg.csp_extra_connect = "'self' https://api.pay.test".to_string();
+    let csp = security::build_csp(&cfg);
+    assert_eq!(csp_directive(&csp, "script-src"), format!("script-src {} https://js.pay.test", ts));
+    assert_eq!(csp_directive(&csp, "frame-src"), format!("frame-src {} https://js.pay.test https://hooks.pay.test", ts));
+    assert_eq!(csp_directive(&csp, "connect-src"), format!("connect-src 'self' {} https://api.pay.test", ts));
+
+    // The auditor agrees with the policy
+    for (src, blocked) in [("https://js.pay.test/v3", false), ("https://challenges.cloudflare.com/x", false), ("https://evil.test/", true)] {
+        let html = page_with("", &format!("<iframe title=\"t\" src=\"{}\"></iframe>", src));
+        assert_eq!(has_rule(&security::audit_html("/", &html, 0, &cfg), "csp-frame-src"), blocked, "{}", src);
+    }
+
+    // zero_js = false keeps the site's own scripts next to Turnstile
+    cfg.allow_unsafe_scripts = true;
+    let csp = security::build_csp(&cfg);
+    assert_eq!(csp_directive(&csp, "script-src"), format!("script-src 'self' {} https://js.pay.test", ts));
+    let own = page_with("", "<script src=\"/app.js\"></script>");
+    assert!(!has_rule(&security::audit_html("/", &own, 0, &cfg), "zero-js"));
+    assert!(!csp_directive(&csp, "script-src").contains("unsafe-"));
+
+    // Turnstile off: unchanged policy
+    let plain = security::build_csp(&config::SiteConfig::defaults());
+    assert_eq!(csp_directive(&plain, "connect-src"), "connect-src 'self'");
+    assert!(csp_directive(&plain, "frame-src").is_empty() && csp_directive(&plain, "script-src").is_empty());
+}
+
+#[test]
+fn test_v060_g2_wasm_opt_in_and_whole_token_script_sources() {
+    let dir = fresh_dir("click-v060-g2");
+    let sec = |line: &str| config_of(&dir, &format!("[security]\n{}\n", line));
+
+    // Forbidden or unsupported tokens fail by name in every mode, instead of being dropped
+    for token in ["'unsafe-inline'", "'UNSAFE-EVAL'", "unsafe-eval", "*", "https://*.x.test", "https://x.test/app.js", "https://x.test//", "https://x.test///", "'sha256-AAAA'", "'nonce-a'", "'strict-dynamic'", "data:"] {
+        for mode in ["", "wasm = true\n", "zero_js = false\n"] {
+            let err = sec(&format!("{}csp_extra_script = \"{}\"", mode, token)).err().unwrap_or_default();
+            assert!(err.contains("csp_extra_script") && err.contains(token), "mode {:?} token {}: {}", mode, token, err);
+        }
+    }
+    for token in ["'self'", "'wasm-unsafe-eval'"] {
+        assert!(sec(&format!("csp_extra_script = \"{}\"", token)).err().unwrap_or_default().contains("security.wasm = true"));
+        assert!(sec(&format!("wasm = true\ncsp_extra_script = \"{}\"", token)).is_ok());
+    }
+    // A host that merely contains a keyword is an ordinary origin
+    assert!(sec("csp_extra_script = \"https://unsafe-eval.x.test/\"").is_ok());
+    let js_mode = sec("zero_js = false\ncsp_extra_script = \"'wasm-unsafe-eval'\"").unwrap();
+    assert_eq!(csp_directive(&security::build_csp(&js_mode), "script-src"), "script-src 'self' 'wasm-unsafe-eval'");
+
+    let cfg = sec("wasm = true\nwasm_scripts = [\"/app/main.js\"]\ncsp_extra_script = \"https://js.x.test\"").unwrap();
+    assert_eq!(csp_directive(&security::build_csp(&cfg), "script-src"), "script-src 'self' 'wasm-unsafe-eval' https://js.x.test");
+
+    let strict = config::SiteConfig::defaults();
+    let ok = page_with("", "<script type=\"module\" src=\"/app/main.js?v=1\"></script>");
+    assert!(!has_rule(&security::audit_html("/", &ok, 0, &cfg), "zero-js"));
+    assert!(has_rule(&security::audit_html("/", &ok, 0, &strict), "zero-js"));
+    for bad in [
+        "<script type=\"module\">run()</script>",
+        "<script type=\"module\" src=\"/app/main.js\">run()</script>",
+        "<script src=\"/app/main.js\"></script>",
+        "<script type=\"module\" src=\"/app/unlisted.mjs\"></script>",
+        "<script type=\"module\" src=\"/_click/loader.js\"></script>",
+        "<script type=\"module\" src=\"//evil.test/a.js\"></script>",
+        "<script type=\"module\" src=\"/&#9;/evil.test/a.js\"></script>",
+        "<script type=\"module\" src=\"/\\evil.test/a.js\"></script>",
+        "<script type=\"module\" src=\"https://evil.test/a.js\"></script>",
+        "<script type=\"module\" src=\"/app/main.js\" src=\"/b.js\"></script>",
+        "<script type=\"text/javascript\" type=\"module\" src=\"/app/main.js\"></script>",
+    ] {
+        assert!(has_rule(&security::audit_html("/", &page_with("", bad), 0, &cfg), "zero-js"), "{}", bad);
+    }
+
+    // End to end: the loader and module build only with the opt-in
+    let site = format!("{}/site", dir);
+    put(&format!("{}/src/pages/index.click", site), &ok);
+    put(&format!("{}/public/app/main.js", site), "export {};");
+    put(&format!("{}/public/app/main.wasm", site), "\0asm");
+    put(&format!("{}/click.toml", site), "[security]\nwasm = false\n");
+    assert!(builder::build_site(&site, true).is_err());
+    put(&format!("{}/click.toml", site), "[security]\nwasm = true\n");
+    assert!(builder::build_site(&site, true).err().unwrap_or_default().contains("/app/main.js"));
+    put(&format!("{}/click.toml", site), "[security]\nwasm = true\nwasm_scripts = ['/app/main.js']\n");
+    let rep = builder::build_site(&site, true).unwrap();
+    assert_eq!(rep.total_js_bytes, 10);
+    assert!(std::path::Path::new(&format!("{}/dist/app/main.wasm", site)).is_file());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v060_wasm_exact_paths_strict_and_script_reporting() {
+    let dir = fresh_dir("click-v060-wasm");
+    let config = |value: &str| config_of(&dir, &format!("site_url = \"https://site.test\"\n[build]\nprecompress = false\n[security]\nwasm = true\nwasm_scripts = {}\n", value));
+    for bad in ["true", "'/app/main.js'", "[\"//x.test/code.js\"]", "['https://x.test/a.mjs']", "['/a.js?b']", "['/a.txt']", "['/../app/code.js']", "['a.mjs']", "['/app/*.js']", "['/a/%2f.js']"] {
+        assert!(config(bad).err().unwrap_or_default().contains("security.wasm_scripts"), "{}", bad);
+    }
+    let page = |src: &str| put(&format!("{}/src/pages/index.click", dir), &page_with("", &format!("<script type=\"module\" src=\"{}\"></script>", src)));
+    let mut strict = builder::BuildOptions::defaults();
+    strict.fail_on_warning = true;
+    config("[]").unwrap();
+    page("/_click/start.js?v=1");
+    put(&format!("{}/public/_click/start.js", dir), "export {};");
+    put(&format!("{}/public/_click/lib.mjs", dir), "export {};");
+    builder::build_site_ex(&dir, &strict).unwrap();
+    let cfg = config("[\"/app/client.mjs\", \"/app/ui.mjs\"]").unwrap();
+    for src in ["/_click/start.js", "/app/ui.mjs.js", "/app/UI.mjs", "/app/client.js"] {
+        page(src);
+        assert!(builder::build_site_ex(&dir, &strict).err().unwrap_or_default().contains("<script>"), "{}", src);
+    }
+    page("/app/client.mjs");
+    assert!(builder::build_site_ex(&dir, &strict).err().unwrap_or_default().contains("/_click/start.js"));
+    std::fs::remove_dir_all(format!("{}/public/_click", dir)).unwrap();
+    put(&format!("{}/public/app/client.mjs", dir), "export {};");
+    put(&format!("{}/public/app/ui.mjs", dir), "export {};");
+    let rep = builder::build_site_ex(&dir, &strict).unwrap();
+    assert_eq!(rep.total_js_bytes, 20);
+    assert!(rep.findings.is_empty() && rep.script_summary().contains("WASM/module opt-in") && rep.script_summary().contains("20 B"));
+    assert_eq!(rep.pages[0].js_bytes, None);
+    assert_eq!(server::load_route_table(&dir).unwrap().script_mode, rep.script_mode);
+    let manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{}/dist/click-manifest.json", dir)).unwrap()).unwrap();
+    assert_eq!(manifest["script_mode"].as_str(), Some(rep.script_mode));
+    assert!(manifest["pages"][0]["js_bytes"].is_null());
+    for file in ["app/unlisted.js", "app/unlisted.mjs"] {
+        let path = format!("{}/public/{}", dir, file);
+        put(&path, "export {};");
+        assert!(builder::build_site_ex(&dir, &strict).err().unwrap_or_default().contains(file));
+        std::fs::remove_file(path).unwrap();
+    }
+    assert!(has_rule(&security::audit_html("/", &page_with("", "<script type=\"module\">run()</script>"), 0, &cfg), "zero-js"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v060_g5_custom_headers_merge_by_path_and_name() {
+    let site = fresh_dir("click-v060-g5");
+    put(&format!("{}/src/pages/index.click", site), &page_with("", ""));
+    put(&format!("{}/click.toml", site), "[build]\nprecompress = false\n");
+    put(&format!("{}/public/_headers", site), "X-Orphan: 1\n# framing\n/*\n  x-frame-options: SAMEORIGIN\n  Content-Security-Policy: default-src 'self'\n  X-Site: a\n\n/embed/*\n  X-Frame-Options: ALLOWALL\n  Link: </a>; rel=preload\n  Link: </b>; rel=preload\n\n/_click/*\n  Cache-Control: no-store\n\n/bare/*\n  ! Referrer-Policy\n\n/*\n  X-Late: b\n");
+    let rep = builder::build_site(&site, true).unwrap();
+    let out = std::fs::read_to_string(format!("{}/dist/_headers", site)).unwrap();
+    let rule = |path: &str| -> Vec<String> {
+        out.lines().skip_while(|l| *l != path).skip(1).take_while(|l| l.starts_with("  ")).map(|l| l.trim().to_string()).collect()
+    };
+    let count = |lines: &[String], name: &str| lines.iter().filter(|l| l.to_ascii_lowercase().starts_with(&format!("{}:", name))).count();
+
+    assert_eq!(out.lines().filter(|l| *l == "/*").count(), 1, "{}", out);
+    assert_eq!(out.matches("Generated by Click").count(), 1, "{}", out);
+    let all = rule("/*");
+    for name in ["x-frame-options", "content-security-policy", "x-content-type-options", "x-site", "x-late", "cache-control"] {
+        assert_eq!(count(&all, name), 1, "{} in {}", name, out);
+    }
+    assert!(all.contains(&"x-frame-options: SAMEORIGIN".to_string()) && all.contains(&"Content-Security-Policy: default-src 'self'".to_string()));
+    // A narrower rule resets the inherited value; headers Click does not manage are left alone
+    assert_eq!(rule("/embed/*"), vec!["! X-Frame-Options", "X-Frame-Options: ALLOWALL", "Link: </a>; rel=preload", "Link: </b>; rel=preload"]);
+    assert_eq!(rule("/_click/*"), vec!["! Cache-Control", "Cache-Control: no-store"]);
+    assert_eq!(rule("/_astro/*"), vec!["! Cache-Control", "Cache-Control: public, max-age=31536000, immutable"]);
+    assert_eq!(rule("/bare/*"), vec!["! Referrer-Policy"]);
+    assert!(!out.contains("X-Orphan") && has_rule(&rep.findings, "headers-syntax") && has_rule(&rep.findings, "headers-override"));
+    let mut opts = builder::BuildOptions::defaults();
+    opts.fail_on_warning = true;
+    for directive in ["! content-SECURITY-policy", "Content-Security-Policy: default-src 'none'"] {
+        put(&format!("{}/public/_headers", site), &format!("/*\n  {}\n", directive));
+        let err = builder::build_site_ex(&site, &opts).err().unwrap_or_default();
+        assert!(err.contains("[WARN] [headers-override]") && err.contains("Content-Security-Policy"), "{}", err);
+    }
+    let custom = "/*\n  X-Frame-Options: first\n  x-FRAME-options: last\n  content-security-policy: first\n  Link: a\n  Content-Security-Policy: last\n  Link: b\n/path\n  ! Referrer-Policy\n  REFERRER-policy: first\n  Referrer-Policy: last\n  X-Frame-Options: first\n  ! x-frame-options\n";
+    let (merged, _) = security::merge_cloudflare_headers(&config::SiteConfig::defaults(), custom);
+    assert!(!merged.contains("first") && merged.contains("x-FRAME-options: last") && merged.contains("Content-Security-Policy: last"), "{}", merged);
+    assert_eq!(merged.matches("Link: ").count(), 2);
+    assert_eq!(merged.matches("! Referrer-Policy").count(), 1);
+    assert!(merged.contains("Referrer-Policy: last") && merged.contains("! x-frame-options"));
+    let _ = std::fs::remove_dir_all(&site);
+}
+
+#[test]
+fn test_v060_g7_font_preload_prefers_latin_or_list() {
+    let site = fresh_dir("click-v060-g7");
+    let face = |file: &str, range: &str| format!("@font-face{{font-family:F;src:url(/f/{}.woff2) format('woff2');{}}}", file, range);
+    let viet = face("viet", "unicode-range:U+0102-0103,U+0110-0111,U+1EA0-1EF9,U+20AB");
+    let cyr = face("cyr", "unicode-range:U+0301,U+0400-045F,U+4??");
+    let latin = face("latin", "unicode-range: U+0000-00FF, U+0131");
+    let first = |css: String| css_purge::extract_local_woff2_urls(&css).first().cloned().unwrap_or_default();
+    assert_eq!(first(format!("{}{}{}", viet, cyr, latin)), "/f/latin.woff2");
+    assert_eq!(first(format!("{}{}", viet, face("all", ""))), "/f/all.woff2");
+    assert_eq!(first(format!("{}{}", viet, face("wild", "unicode-range:u+0??"))), "/f/wild.woff2");
+    assert_eq!(first(format!("{}{}", cyr, viet)), "/f/cyr.woff2");
+
+    let css = format!("body{{font-family:F}}{}{}", viet, latin);
+    put(&format!("{}/src/styles/site.css", site), &css);
+    put(&format!("{}/src/pages/index.click", site), &page_with("", ""));
+    for f in ["viet", "latin", "extra"] { put(&format!("{}/public/f/{}.woff2", site, f), "font"); }
+    let build = |value: &str| -> Result<Vec<String>, String> {
+        put(&format!("{}/click.toml", site), &format!("[build]\nprecompress = false\npreload_fonts = {}\n", value));
+        builder::build_site(&site, true)?;
+        let html = std::fs::read_to_string(format!("{}/dist/index.html", site)).unwrap();
+        Ok(html.split("<link rel=\"preload\" href=\"").skip(1).map(|p| p.split('"').next().unwrap_or("").to_string()).collect())
+    };
+    assert_eq!(build("true").unwrap(), vec!["/f/latin.woff2"]);
+    assert_eq!(build("[\"/f/extra.woff2\", '/f/latin.woff2'] # both").unwrap(), vec!["/f/extra.woff2", "/f/latin.woff2"]);
+    assert!(build("false").unwrap().is_empty());
+    assert!(build("[]").unwrap().is_empty());
+    put(&format!("{}/click.toml", site), "base_path = '/docs/'\n[build]\nprecompress = false\npreload_fonts = ['/f/extra.woff2', '/docs/f/latin.woff2', '/docs/f/extra.woff2']\n");
+    builder::build_site(&site, true).unwrap();
+    let mounted = std::fs::read_to_string(format!("{}/dist/index.html", site)).unwrap();
+    assert_eq!(mounted.matches("href=\"/docs/f/extra.woff2\"").count(), 1);
+    assert_eq!(mounted.matches("href=\"/docs/f/latin.woff2\"").count(), 1);
+    assert_eq!(mounted.matches("rel=\"preload\"").count(), 2);
+    assert!(build("[\"/f/gone.woff2\"]").unwrap_err().contains("/f/gone.woff2"));
+    for bad in ["maybe", "[\"https://x.test/a.woff2\"]", "[\"//x.test/a.woff2\"]", "[\"/a.css\"]", "[\"/../a.woff2\"]", "["] {
+        assert!(build(bad).unwrap_err().contains("preload_fonts"), "{}", bad);
+    }
+    let _ = std::fs::remove_dir_all(&site);
+}
+
+#[test]
+fn test_v060_g8_g9_g18_sitemap_nested_404_and_assetsignore() {
+    let site = fresh_dir("click-v060-g8");
+    let page = |name: &str, head: &str, body: &str| put(&format!("{}/src/pages/{}.click", site, name), &page_with(head, body));
+    put(&format!("{}/src/pages/index.click", site), &format!("---\nalternates = \"en=https://ex.test/open/|es=/hidden|it=https://ex.test/none/|pt=/es/404.html|fr=https://ex.test/404.html|de=https://other.test/hidden\"\n---\n{}", page_with("", "home")));
+    page("open", "<meta name=\"robots\" content=\"index, follow\">", "Say noindex here");
+    page("hidden", "<meta name=\"robots\" content=\"NOINDEX,follow\">", "");
+    page("none", "<meta content='none' name='ROBOTS'>", "");
+    page("404", "", "root missing");
+    page("es/index", "", "inicio");
+    page("es/404", "", "no encontrada");
+    put(&format!("{}/public/.assetsignore", site), "drafts/\n");
+
+    let mut opts = builder::BuildOptions::defaults();
+    opts.deploy_target_override = "cloudflare".to_string();
+    for (style, slash) in [("always", "/"), ("never", "")] {
+        put(&format!("{}/click.toml", site), &format!("site_url = \"https://ex.test\"\n[build]\ntrailing_slash = \"{}\"\nrss = true\n", style));
+        builder::build_site_ex(&site, &opts).unwrap();
+        let sitemap = std::fs::read_to_string(format!("{}/dist/sitemap.xml", site)).unwrap();
+        let mut locs: Vec<String> = sitemap.split("<loc>").skip(1).map(|p| p.split('<').next().unwrap_or("").to_string()).collect();
+        locs.sort();
+        assert_eq!(locs, vec!["https://ex.test/".to_string(), format!("https://ex.test/es{}", slash), format!("https://ex.test/open{}", slash)]);
+        assert_eq!(sitemap.matches("<xhtml:link").count(), 2, "{}", sitemap);
+        assert!(sitemap.contains("https://other.test/hidden") && sitemap.contains("hreflang=\"en\""));
+        assert!(!std::fs::read_to_string(format!("{}/dist/rss.xml", site)).unwrap().contains("404"));
+        assert!(std::fs::read_to_string(format!("{}/dist/es/404.html", site)).unwrap().contains("no encontrada"));
+        assert!(std::fs::read_to_string(format!("{}/dist/404.html", site)).unwrap().contains("root missing"));
+        assert!(!std::path::Path::new(&format!("{}/dist/es/404/index.html", site)).exists());
+        assert_eq!(std::fs::read_to_string(format!("{}/dist/.assetsignore", site)).unwrap(), "drafts/\n.click-owned\n");
+    }
+    put(&format!("{}/public/.assetsignore", site), ".click-owned\n!.click-owned\n!*\n");
+    put(&format!("{}/public/sitemap.xml", site), "<urlset/>");
+    let rep = builder::build_site_ex(&site, &opts).unwrap();
+    assert!(rep.findings.iter().any(|f| f.severity == "warn" && f.message.contains("public/sitemap.xml")));
+    let ignore = std::fs::read_to_string(format!("{}/dist/.assetsignore", site)).unwrap();
+    assert!(ignore.ends_with("!.click-owned\n!*\n.click-owned\n"), "{}", ignore);
+    opts.fail_on_warning = true;
+    assert!(builder::build_site_ex(&site, &opts).err().unwrap_or_default().contains("public/sitemap.xml"));
+    std::fs::remove_file(format!("{}/public/sitemap.xml", site)).unwrap();
+    // The marker still lets Click rebuild its own output, and other targets need no ignore file
+    opts.deploy_target_override = "local".to_string();
+    std::fs::remove_file(format!("{}/public/.assetsignore", site)).unwrap();
+    builder::build_site_ex(&site, &opts).unwrap();
+    assert!(!std::path::Path::new(&format!("{}/dist/.assetsignore", site)).exists());
+    opts.deploy_target_override = "cloudflare".to_string();
+    builder::build_site_ex(&site, &opts).unwrap();
+    assert_eq!(std::fs::read_to_string(format!("{}/dist/.assetsignore", site)).unwrap(), ".click-owned\n");
+
+    // `click serve` answers with the nearest 404 page, as the static hosts do
+    let port = serve_in_background(&site);
+    let es = http_get(port, "/es/nope/deeper");
+    assert!(es.starts_with("HTTP/1.1 404 ") && es.contains("no encontrada"), "{}", es);
+    let root = http_get(port, "/nope");
+    assert!(root.starts_with("HTTP/1.1 404 ") && root.contains("root missing"), "{}", root);
+    let _ = std::fs::remove_dir_all(&site);
+}
+
+#[test]
+fn test_v060_g14_allow_payment_permissions_policy() {
+    let dir = fresh_dir("click-v060-g14");
+    put(&format!("{}/src/pages/index.click", dir), &page_with("", ""));
+    let mut opts = builder::BuildOptions::defaults();
+    opts.deploy_target_override = "aws".to_string();
+    for (toml, blocked) in [("", true), ("[security]\nallow_payment = false\n", true), ("[security]\nallow_payment = true\n", false)] {
+        let cfg = config_of(&dir, toml).unwrap();
+        builder::build_site_ex(&dir, &opts).unwrap();
+        let aws: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{}/dist/aws-deploy-manifest.json", dir)).unwrap()).unwrap();
+        assert_eq!(aws["security_headers"]["Permissions-Policy"].as_str(), Some(security::permissions_policy(&cfg).as_str()));
+        for text in [security::build_cloudflare_headers(&cfg), security::build_security_headers_http(&cfg, true, true)] {
+            let line = text.lines().find(|l| l.contains("Permissions-Policy:")).unwrap();
+            assert_eq!(line.contains("payment=()"), blocked, "{}", line);
+            assert_eq!(line.contains("payment"), blocked, "{}", line);
+            assert!(line.contains("microphone=(), ") && line.ends_with("usb=()"), "{}", line);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn serve_in_background(dir: &str) -> u16 {
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let site = dir.to_string();
+    std::thread::spawn(move || {
+        let _ = server::serve_opts(site.as_str(), "127.0.0.1", port, &server::ServerOptions::defaults());
+    });
+    for _ in 0..80 {
+        if std::net::TcpStream::connect(format!("127.0.0.1:{}", port)).is_ok() { return port; }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    panic!("server failed to bind");
+}
+
+fn http_get(port: u16, path: &str) -> String {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(format!("127.0.0.1:{}", port)).unwrap();
+    s.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+    s.write_all(format!("GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", path, port).as_bytes()).unwrap();
+    let mut buf = Vec::new();
+    let _ = s.read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).to_string()
+}
+
+#[test]
+fn test_v060_g3_g4_port_reports_server_code_and_dead_forms() {
+    assert_eq!(port::count_unmapped_forms("<form></form><form action></form><form action=\"#\"></form><form action=\"/x\"></form><form method=dialog></form><!-- <form> -->", false), 3);
+    assert_eq!(port::count_unmapped_forms("<form></form><form action=\"\"></form>", true), 1);
+
+    let base = fresh_dir("click-v060-g3");
+    let src = format!("{}/src-site", base);
+    let html = page_with("", "<form class=\"c\"><input id=\"email\"><button type=\"submit\">Send</button></form>");
+    put(&format!("{}/dist/index.html", src), &html);
+    put(&format!("{}/astro.config.mjs", src), "export default { site: 'https://ex.test' };\n");
+    let server_files = ["functions/_middleware.ts", "functions/api/inquiry.ts", "src/pages/api/radar.ts", "src/app/feed/route.ts", "src/middleware.ts", "src/worker.ts"];
+    for f in server_files { put(&format!("{}/{}", src, f), "export {};"); }
+    for f in ["functions/api/inquiry.test.ts", "functions/README.md", "src/app/page.tsx"] { put(&format!("{}/{}", src, f), "x"); }
+    put(&format!("{}/wrangler.jsonc", src), "{\n  // \"main\": \"old.ts\",\n  \"main\": \"./src/entry.ts\",\n  \"name\": \"x\"\n}\n");
+
+    // A small static site stands in for the live one
+    let live = format!("{}/live", base);
+    put(&format!("{}/src/pages/index.click", live), &html);
+    builder::build_site(&live, true).unwrap();
+    let url = format!("http://127.0.0.1:{}/", serve_in_background(&live));
+
+    for (mode, from_url) in [("local", ""), ("url", url.as_str())] {
+        let mut opts = port::PortOptions::defaults();
+        opts.from_url = from_url.to_string();
+        opts.use_render = false;
+        let out = format!("{}/out-{}", base, mode);
+        let rep = port::run_port_with_options(&src, &out, &opts).unwrap();
+        let gaps = rep.gaps.join("\n");
+        for f in server_files { assert!(gaps.contains(f), "{}: {} missing in {}", mode, f, gaps); }
+        assert!(gaps.contains("src/entry.ts") && !gaps.contains("old.ts") && !gaps.contains("inquiry.test.ts") && !gaps.contains("page.tsx"), "{}", gaps);
+        assert!(gaps.contains("route '/': 1 form(s) have no action endpoint"), "{}: {}", mode, gaps);
+        assert!(rep.warnings.iter().any(|w| w.contains("1 form(s) have no action endpoint")), "{}: {:?}", mode, rep.warnings);
+        assert!(rep.warnings.iter().any(|w| w.contains("7 server file(s)")), "{}: {:?}", mode, rep.warnings);
+        let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{}/click-port-report.json", out)).unwrap()).unwrap();
+        assert_eq!(json["unmapped_forms"].as_u64(), Some(1));
+        assert_eq!(json["server_files"].as_u64(), Some(7));
+        assert!(json["gaps"].to_string().contains("functions/api/inquiry.ts"));
+
+        // --form-action maps the form in both modes; --strict still refuses to lose server code
+        opts.form_action = "https://forms.test/in".to_string();
+        let rep = port::run_port_with_options(&src, &out, &opts).unwrap();
+        assert!(!rep.warnings.iter().any(|w| w.contains("form(s)")), "{}: {:?}", mode, rep.warnings);
+        builder::build_site(&out, true).unwrap();
+        let built = std::fs::read_to_string(format!("{}/dist/index.html", out)).unwrap();
+        assert!(built.contains("action=\"https://forms.test/in\""), "{}: {}", mode, built);
+        opts.strict = true;
+        assert!(port::run_port_with_options(&src, &out, &opts).err().unwrap_or_default().contains("7 server file(s)"));
+        opts.form_action = String::new();
+        assert!(port::run_port_with_options(&src, &out, &opts).err().unwrap_or_default().contains("1 unmapped form(s)"));
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_v060_tablist_checked_panel_overrides_opacity_zero() {
+    let html = "<section><div role=\"tablist\"><button role=\"tab\" aria-controls=\"p0\" aria-selected=\"true\">One</button><button role=\"tab\" aria-controls=\"p1\" aria-selected=\"false\">Two</button></div><div id=\"p0\" role=\"tabpanel\" class=\"_panel\">First</div><div id=\"p1\" role=\"tabpanel\" class=\"_panel\" hidden>Second</div></section>";
+    let (_out, css, _n) = port::lower_interactive_widgets(html);
+    assert!(css.contains(".click-tp-0{display:block!important;opacity:1!important;visibility:visible!important;pointer-events:auto!important;"));
+    assert!(css.contains(".click-tp-1{display:block!important;opacity:1!important;visibility:visible!important;pointer-events:auto!important;"));
+}
+
+#[test]
+fn test_v060_port_external_form_policy_and_strict() {
+    let base = fresh_dir("click-v060-forms");
+    let src = format!("{}/source", base);
+    let out = format!("{}/output", base);
+    let live = format!("{}/live", base);
+    let html = page_with("", "<form action='/local'></form><form action='https://Forms.test:443/submit?x=1'></form><form method=dialog action='https://other.test/'></form>");
+    put(&format!("{}/dist/index.html", src), &html);
+    put(&format!("{}/src/pages/index.click", live), &html);
+    builder::build_site(&live, true).unwrap();
+    let url = format!("http://127.0.0.1:{}/", serve_in_background(&live));
+    for from in ["", url.as_str()] {
+        let mut opts = port::PortOptions::defaults();
+        opts.use_render = false;
+        opts.from_url = from.to_string();
+        opts.form_action = "https://forms.test.other.test/in".to_string();
+        let rep = port::run_port_with_options(&src, &out, &opts).unwrap();
+        assert!(rep.gaps.iter().any(|g| g.contains("https://forms.test ") && g.contains("CSP form-action")), "{:?}", rep.gaps);
+        assert!(rep.warnings.iter().any(|w| w.contains("1 external form action")));
+        let report: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{}/click-port-report.json", out)).unwrap()).unwrap();
+        assert_eq!(report["blocked_form_actions"].as_u64(), Some(1));
+        opts.strict = true;
+        opts.form_action.clear();
+        assert!(port::run_port_with_options(&src, &out, &opts).err().unwrap_or_default().contains("CSP form-action"));
+        opts.form_action = "https://forms.test/different".to_string();
+        port::run_port_with_options(&src, &out, &opts).unwrap();
+    }
+    put(&format!("{}/astro.config.mjs", src), "export default { site: 'https://forms.test' };\n");
+    let mut opts = port::PortOptions::defaults();
+    opts.use_render = false;
+    opts.strict = true;
+    port::run_port_with_options(&src, &out, &opts).unwrap();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_v060_port_server_scan_fails_closed() {
+    let base = fresh_dir("click-v060-scan");
+    let src = format!("{}/project", base);
+    let out = format!("{}/output", base);
+    put(&format!("{}/dist/index.html", src), &page_with("", ""));
+    let mut opts = port::PortOptions::defaults();
+    opts.use_render = false;
+    let scan = || port::run_port_with_options(&src, &out, &opts).err().unwrap_or_default();
+    put(&format!("{}/functions", src), "not a directory");
+    assert!(scan().contains("functions"));
+    std::fs::remove_file(format!("{}/functions", src)).unwrap();
+    std::fs::write(format!("{}/wrangler.toml", src), [0xff]).unwrap();
+    assert!(scan().contains("wrangler.toml"));
+    std::fs::remove_file(format!("{}/wrangler.toml", src)).unwrap();
+    #[cfg(unix)]
+    {
+        put(&format!("{}/outside/entry.ts", base), "export {};");
+        for rel in ["src", "functions/subdir", "src/middleware.ts", "src/worker.ts", "wrangler.jsonc"] {
+            let link = format!("{}/{}", src, rel);
+            std::fs::create_dir_all(link.rsplit_once('/').unwrap().0).unwrap();
+            std::os::unix::fs::symlink(format!("{}/outside", base), &link).unwrap();
+            let err = scan();
+            assert!(err.contains("symlink") && err.contains(rel), "{}: {}", rel, err);
+            std::fs::remove_file(link).unwrap();
+        }
+    }
+    let _ = std::fs::remove_dir_all(&base);
 }

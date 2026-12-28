@@ -70,6 +70,7 @@ pub struct RouteTable {
     pub routes: HashMap<String, Arc<PrebuiltRoute>>,
     pub route_count: usize,
     pub total_ram_bytes: usize,
+    pub script_mode: &'static str,
     not_found: Arc<PrebuiltRoute>,
     security_http: String,
     security_https: String,
@@ -170,6 +171,17 @@ fn builtin(body: &[u8], mime: &str) -> Arc<PrebuiltRoute> {
     Arc::new(PrebuiltRoute { etag: String::new(), raw, br: None, zstd: None, gzip: None })
 }
 
+/// The closest `<dir>/404.html` above `path`, as static hosts choose it, else the site-wide page.
+fn nearest_not_found<'a>(tbl: &'a RouteTable, path: &str) -> &'a Arc<PrebuiltRoute> {
+    let mut dir = path;
+    while let Some(at) = dir.rfind('/') {
+        dir = &dir[..at];
+        if dir.is_empty() { break; }
+        if let Some(route) = tbl.routes.get(&format!("{}/404.html", dir)) { return route; }
+    }
+    &tbl.not_found
+}
+
 /// Load compiled routes without retaining large file contents or following symlinks.
 pub fn load_route_table(project_dir: &str) -> Result<RouteTable, String> {
     let cfg = config::load_config_checked(project_dir)?;
@@ -203,7 +215,7 @@ pub fn load_route_table(project_dir: &str) -> Result<RouteTable, String> {
         if let Some(prefix) = url.strip_suffix("/index.html") {
             routes.insert(format!("{}/", prefix), Arc::clone(&entry));
             if !prefix.is_empty() { routes.insert(prefix.to_string(), Arc::clone(&entry)); }
-        } else if url != "/404.html" && url.ends_with(".html") {
+        } else if !url.ends_with("/404.html") && url.ends_with(".html") {
             let prefix = url.strip_suffix(".html").unwrap_or(url);
             routes.insert(prefix.to_string(), Arc::clone(&entry));
             routes.insert(format!("{}/", prefix), Arc::clone(&entry));
@@ -228,6 +240,7 @@ pub fn load_route_table(project_dir: &str) -> Result<RouteTable, String> {
     routes.insert("/healthz".to_string(), builtin(b"ok\n", TEXT));
     Ok(RouteTable {
         route_count: routes.len(), total_ram_bytes: ram, routes, not_found,
+        script_mode: builder::script_mode(&cfg),
         security_http: security::build_security_headers_http(&cfg, true, false),
         security_https: security::build_security_headers_http(&cfg, true, true),
     })
@@ -504,7 +517,7 @@ fn send_response(mut stream: &TcpStream, wire: &mut Vec<u8>, tbl: &RouteTable, r
         return false;
     }
     let found = tbl.routes.get(&req.path);
-    let route = found.unwrap_or(&tbl.not_found);
+    let route = found.unwrap_or_else(|| nearest_not_found(tbl, req.path.as_str()));
     let missing = found.is_none();
     let mut status = if missing { "404 Not Found" } else { "200 OK" };
     let mut extra = String::new();
@@ -728,7 +741,7 @@ fn watch(project_dir: &str, state: &ServerState, mut cfg: config::SiteConfig) {
             Ok(rep) => match load_route_table(project_dir) {
                 Ok(table) => {
                     *state.table.write().unwrap() = Arc::new(table);
-                    println!("click dev: rebuilt {} pages in {} ms (0 B JS)", rep.pages.len(), rep.duration_ms);
+                    println!("click dev: rebuilt {} pages in {} ms ({})", rep.pages.len(), rep.duration_ms, rep.script_summary());
                 }
                 Err(e) => eprintln!("click dev reload error: {}", e),
             },
@@ -755,15 +768,15 @@ pub fn serve_opts(project_dir: &str, host: &str, port: u16, opts: &ServerOptions
     let t0 = Instant::now();
     if opts.dev_watch {
         let report = builder::build_site(project_dir, false)?;
-        println!("click dev: built {} pages in {} ms (0 B JS, {} B HTML brotli)",
-                 report.pages.len(), report.duration_ms, report.total_br_html);
+        println!("click dev: built {} pages in {} ms ({}, {} B HTML brotli)",
+                 report.pages.len(), report.duration_ms, report.script_summary(), report.total_br_html);
     }
     let table = load_route_table(project_dir)?;
     let addr = if host.contains(':') && !host.starts_with('[') { format!("[{}]:{}", host, port) }
         else { format!("{}:{}", host, port) };
     let listener = TcpListener::bind(addr.as_str()).map_err(|e| format!("cannot bind {}: {}", addr, e))?;
-    println!("click serve: http://{}/ ({} routes in {:.1} KiB RAM, ready in {} ms, 0 B JS)",
-             addr, table.route_count, table.total_ram_bytes as f64 / 1024.0, t0.elapsed().as_millis());
+    println!("click serve: http://{}/ ({} routes in {:.1} KiB RAM, ready in {} ms, {})",
+             addr, table.route_count, table.total_ram_bytes as f64 / 1024.0, t0.elapsed().as_millis(), table.script_mode);
     // Move, don't clone: replaced dev tables live only as long as in-flight responses.
     let shared = Arc::new(ServerState {
         table: RwLock::new(Arc::new(table)),

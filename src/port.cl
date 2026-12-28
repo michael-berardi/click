@@ -90,19 +90,19 @@ fn ensure_parent(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn check_no_symlink(path: &str) -> Result<(), String> {
+fn check_no_symlink(path: &str) -> Result<Option<std::fs::Metadata>, String> {
     let norm = path.trim_end_matches('/');
     let check_p = if norm.is_empty() { path } else { norm };
-    if let Ok(meta) = std::fs::symlink_metadata(check_p) {
-        if meta.file_type().is_symlink() {
-            return Err(format!("refused symlink: {}", path));
-        }
+    match std::fs::symlink_metadata(check_p) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!("refused symlink: {}", path)),
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("stat {}: {}", path, e)),
     }
-    Ok(())
 }
 
-fn check_no_symlink_ancestors(root: &str, rel_from_root: &str) -> Result<(), String> {
-    check_no_symlink(root)?;
+fn check_no_symlink_ancestors(root: &str, rel_from_root: &str) -> Result<Option<std::fs::Metadata>, String> {
+    let mut meta = check_no_symlink(root)?;
     let mut cur = root.trim_end_matches('/').to_string();
     for seg in rel_from_root.trim_start_matches('/').split('/') {
         if seg.is_empty() || seg == "." { continue; }
@@ -110,9 +110,9 @@ fn check_no_symlink_ancestors(root: &str, rel_from_root: &str) -> Result<(), Str
             return Err(format!("path traversal refused: {}", rel_from_root));
         }
         cur = format!("{}/{}", cur, seg);
-        check_no_symlink(cur.as_str())?;
+        meta = check_no_symlink(cur.as_str())?;
     }
-    Ok(())
+    Ok(meta)
 }
 
 fn is_safe_asset_path(p: &str) -> bool {
@@ -2574,8 +2574,8 @@ fn lower_interactive_widgets_ex(
                 extra_css.push_str(&format!(
                     ".{g}:has(#{g}-{i}:checked) .click-tab-lbl-{i}{{position:relative;color:{ac};background:{ab};box-shadow:inset 0 -2px 0 {au}}}\n\
 .{g}:has(#{g}-{i}:focus-visible) .click-tab-lbl-{i}{{outline:2px solid var(--accent-primary,#35d0ff);outline-offset:2px}}\n\
-.{g}:has(#{g}-{i}:checked) .click-tp-{i}{{display:block;animation:click-tab-in {tr}}}\n\
-.{g}:has(#{g}-{i}:checked) .click-fig-{i}{{display:block;animation:click-tab-in {tr}}}\n\
+.{g}:has(#{g}-{i}:checked) .click-tp-{i}{{display:block!important;opacity:1!important;visibility:visible!important;pointer-events:auto!important;animation:click-tab-in {tr}}}\n\
+.{g}:has(#{g}-{i}:checked) .click-fig-{i}{{display:block!important;opacity:1!important;visibility:visible!important;pointer-events:auto!important;animation:click-tab-in {tr}}}\n\
 @media (forced-colors:active){{.{g}:has(#{g}-{i}:checked) .click-tab-lbl-{i}{{border:2px solid Highlight}}.{g}:has(#{g}-{i}:focus-visible) .click-tab-lbl-{i}{{outline:3px solid CanvasText;outline-offset:2px}}}}\n",
                     g = gid,
                     i = ti,
@@ -3331,6 +3331,192 @@ fn note_page_gaps(route: &str, body: &str, islands: usize, gaps: &mut Vec<String
     inert.len()
 }
 
+/// Form actions retained by the port. Dialog forms and Click's accessibility panel do not submit.
+fn form_actions(html: &str) -> Vec<Option<String>> {
+    let mut actions = Vec::new();
+    for (tag, attrs, _) in security::tokenize_open_tags(html, false) {
+        if tag != "form" || attrs.iter().any(|(k, v)| k == "data-click-no-form-rewrite"
+            || (k == "method" && v.trim().eq_ignore_ascii_case("dialog"))) { continue; }
+        let action = attrs.iter().find(|(k, _)| k == "action").map(|(_, v)| security::decode_html_entities(v).trim().to_string());
+        actions.push(action);
+    }
+    actions
+}
+
+/// `[forms]` fills in a missing action but never replaces an existing one.
+fn unmapped(action: Option<&str>, mapped: bool) -> bool {
+    match action { Some(v) => v.is_empty() || v == "#", None => !mapped }
+}
+
+pub fn count_unmapped_forms(html: &str, mapped: bool) -> usize {
+    form_actions(html).iter().filter(|a| unmapped(a.as_deref(), mapped)).count()
+}
+
+#[derive(Default)]
+struct FormGaps {
+    missing: usize,
+    blocked: usize,
+}
+
+/// The generated policy grants 'self' and the origin of --form-action. Never
+/// silently add another origin just because the source HTML submits there.
+fn form_origin(url: &str) -> Option<String> {
+    let origin = security::csp_origin(url)?;
+    let default_port = if origin.starts_with("https:") { ":443" } else { ":80" };
+    Some(origin.strip_suffix(default_port).unwrap_or(&origin).to_string())
+}
+
+impl FormGaps {
+    fn note(&mut self, route: &str, body: &str, site: &str, mapping: &str, gaps: &mut Vec<String>) {
+        let site_origin = form_origin(site);
+        let mapped_origin = form_origin(&sanitize_single_line(mapping));
+        let mut dead = 0;
+        for action in form_actions(body) {
+            if unmapped(action.as_deref(), !mapping.trim().is_empty()) { dead += 1; continue; }
+            let Some(raw) = action else { continue; };
+            let mut url = raw.replace('\\', "/").replace(['\n', '\r', '\t'], "");
+            if url.starts_with("//") {
+                let scheme = if site.starts_with("http:") { "http:" } else { "https:" };
+                url = format!("{}{}", scheme, url);
+            }
+            let lower = url.to_ascii_lowercase();
+            if !is_http_url(&lower) { continue; }
+            let origin = form_origin(&url);
+            if origin.is_some() && (origin == site_origin || origin == mapped_origin) { continue; }
+            self.blocked += 1;
+            gaps.push(format!("route '{}': external form action to {} blocked by generated CSP form-action; change the action or configure security.csp_extra_form_action", route, origin.as_deref().unwrap_or("an invalid origin")));
+        }
+        if dead > 0 {
+            gaps.push(format!("route '{}': {} form(s) have no action endpoint; submitting them loses the input", route, dead));
+            self.missing += dead;
+        }
+    }
+
+    fn warn(&self, mapped: bool, warnings: &mut Vec<String>) {
+        if self.missing > 0 { warnings.push(unmapped_forms_warning(self.missing, mapped)); }
+        if self.blocked > 0 {
+            warnings.push(format!("{} external form action(s) blocked by generated CSP form-action; see \"gaps\" in click-port-report.json", self.blocked));
+        }
+    }
+}
+
+fn unmapped_forms_warning(count: usize, mapped: bool) -> String {
+    if mapped {
+        format!("{} form(s) have an empty action that --form-action does not replace; set their action in src/pages", count)
+    } else {
+        format!("{} form(s) have no action endpoint; pass --form-action URL or configure [forms] in click.toml", count)
+    }
+}
+
+/// `click.toml` lines for `--form-action`: the CSP origin when it is another site, then the `[forms]` table.
+fn form_action_config(form_action: &str, site_origin: &str) -> String {
+    let action = sanitize_single_line(form_action);
+    if action.trim().is_empty() { return String::new(); }
+    let mut out = String::new();
+    let action_origin = origin_of(action.as_str());
+    if !action_origin.is_empty() && action_origin != site_origin {
+        out.push_str(&format!("csp_extra_form_action = \"{}\"\n", action_origin));
+    }
+    out.push_str(&format!("\n[forms]\ndefault = \"{}\"\n", action));
+    out
+}
+
+const SERVER_CODE_EXTS: [&str; 8] = ["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"];
+
+fn is_server_code_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let ext = name.rsplit('.').next().unwrap_or("");
+    SERVER_CODE_EXTS.contains(&ext) && !name.contains(".test.") && !name.contains(".spec.") && !name.contains(".d.")
+}
+
+/// Code files under `root/rel`, as sorted project-relative paths. Symlinks are never followed.
+fn list_server_files(root: &str, rel: &str, out: &mut Vec<String>) -> Result<(), String> {
+    if check_no_symlink_ancestors(root, rel)?.is_none() { return Ok(()); }
+    let mut files = Vec::new();
+    collect_files_no_symlinks(&format!("{}/{}", root, rel), &mut files)?;
+    files.sort();
+    for file in files {
+        if is_server_code_file(&file) { out.push(file[root.len() + 1..].to_string()); }
+    }
+    Ok(())
+}
+
+/// Add a gap for each kind of server code in a source project, which a static port leaves behind:
+/// Pages Functions, API routes, middleware, and Worker entrypoints. Returns the number of files.
+pub fn note_server_code_gaps(root: &str, gaps: &mut Vec<String>) -> Result<usize, String> {
+    let root = root.trim_end_matches('/');
+    if !check_no_symlink(root)?.map(|m| m.is_dir()).unwrap_or(false) {
+        return Err(format!("cannot scan server code: not a project directory: {}", root));
+    }
+    let mut groups: Vec<(&str, Vec<String>)> = Vec::new();
+    let mut functions: Vec<String> = Vec::new();
+    list_server_files(root, "functions", &mut functions)?;
+    groups.push(("functions/", functions));
+
+    let mut api: Vec<String> = Vec::new();
+    for dir in ["src/pages/api", "pages/api"] { list_server_files(root, dir, &mut api)?; }
+    let mut app: Vec<String> = Vec::new();
+    for dir in ["src/app", "app"] { list_server_files(root, dir, &mut app)?; }
+    api.extend(app.into_iter().filter(|f| f.rsplit('/').next().unwrap_or("").starts_with("route.")));
+    groups.push(("API routes", api));
+
+    let existing = |stems: &[&str]| -> Result<Vec<String>, String> {
+        let mut found: Vec<String> = Vec::new();
+        for stem in stems {
+            for ext in SERVER_CODE_EXTS {
+                let rel = format!("{}.{}", stem, ext);
+                if let Some(meta) = check_no_symlink_ancestors(root, &rel)? {
+                    if meta.is_file() { found.push(rel); }
+                }
+            }
+        }
+        Ok(found)
+    };
+    groups.push(("middleware", existing(&["src/middleware", "src/middleware/index", "middleware"])?));
+
+    let mut workers = existing(&["_worker", "public/_worker", "worker", "src/worker", "worker/index", "src/worker/index"])?;
+    for name in ["wrangler.toml", "wrangler.jsonc", "wrangler.json"] {
+        let Some(meta) = check_no_symlink_ancestors(root, name)? else { continue; };
+        let path = format!("{}/{}", root, name);
+        if !meta.is_file() { return Err(format!("not a regular file: {}", path)); }
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("read {}: {}", path, e))?;
+        for (i, value) in quoted_value_after(text.as_str(), "main").iter().enumerate() {
+            let entry = collapse_single_line(value.trim_start_matches("./"));
+            // One-line JSON yields every later string on the line too; keep only what looks like code
+            if (i == 0 || is_server_code_file(entry.as_str())) && !entry.is_empty() && !workers.contains(&entry) { workers.push(entry); }
+        }
+    }
+    groups.push(("Worker entrypoint", workers));
+
+    let mut total = 0usize;
+    for (kind, files) in &groups {
+        if files.is_empty() { continue; }
+        total += files.len();
+        let more = if files.len() > 20 { format!(", and {} more", files.len() - 20) } else { String::new() };
+        let shown: Vec<String> = files.iter().take(20).cloned().collect();
+        gaps.push(format!("server code not ported ({}): {}{}", kind, shown.join(", "), more));
+    }
+    Ok(total)
+}
+
+fn server_code_warning(count: usize) -> String {
+    format!("{} server file(s) were not ported; deploy or rewrite them separately, see \"gaps\" in click-port-report.json", count)
+}
+
+/// `--strict` fails when the port lost form handling or server code.
+fn check_strict_gaps(strict: bool, forms: &FormGaps, server_files: usize) -> Result<(), String> {
+    if strict && forms.blocked > 0 {
+        return Err(format!("strict port failed: {} external form action(s) blocked by generated CSP form-action; see \"gaps\" in click-port-report.json", forms.blocked));
+    }
+    if strict && forms.missing > 0 {
+        return Err(format!("strict port failed: {} unmapped form(s) require --form-action or [forms] in click.toml", forms.missing));
+    }
+    if strict && server_files > 0 {
+        return Err(format!("strict port failed: {} server file(s) were not ported; see \"gaps\" in click-port-report.json", server_files));
+    }
+    Ok(())
+}
+
 /// Stylesheets that load another sheet with `@import` still need that file next to them.
 fn collect_css_imports(css: &str, out: &mut HashSet<String>) {
     let mut pos = 0usize;
@@ -3394,6 +3580,18 @@ pub fn port_from_url_with_options(
     local_public_dir: Option<&str>,
     opts: &PortOptions,
 ) -> Result<PortReport, String> {
+    port_url_pages(url, out_dir, local_public_dir, None, opts)
+}
+
+/// `project_dir` is the local source project when there is one, so its server code can be reported.
+fn port_url_pages(
+    url: &str,
+    out_dir: &str,
+    local_public_dir: Option<&str>,
+    project_dir: Option<&str>,
+    opts: &PortOptions,
+) -> Result<PortReport, String> {
+    let forms_mapped = !opts.form_action.trim().is_empty();
     let routes_csv = opts.routes_csv.as_str();
     let max_pages = page_limit(opts.max_pages);
     let use_sitemap = opts.use_sitemap;
@@ -3409,6 +3607,7 @@ pub fn port_from_url_with_options(
     check_fetch_origin(base_origin.as_str())?;
     let mut warnings: Vec<String> = Vec::new();
     let mut gaps: Vec<String> = Vec::new();
+    let server_files = match project_dir { Some(root) => note_server_code_gaps(root, &mut gaps)?, None => 0 };
     let render_active = opts.use_render && port_render::has_clackium();
     if opts.use_render && !render_active {
         let why = "headless renderer `clackium` was not found or did not start";
@@ -3702,7 +3901,7 @@ pub fn port_from_url_with_options(
         runtime_theme = Some((raw_shell.theme.clone(), sanitize_attr_token_list(cap.html_theme.as_str())));
         break;
     }
-    let mut total_unmapped_forms: usize = 0;
+    let mut forms = FormGaps::default();
     let mut total_copy_buttons: usize = 0;
     let mut total_controlled_inputs: usize = 0;
 
@@ -3795,7 +3994,6 @@ pub fn port_from_url_with_options(
         let locale_fb = locale_drawer_cache.get(&page_lang).or_else(|| locale_drawer_cache.get("en"));
         let page_cap_opt: Option<&RenderedCapture> = if let Some(c) = rendered_map.get(&route) {
 
-            total_unmapped_forms += c.unmapped_forms;
             total_copy_buttons += c.copy_buttons;
             total_controlled_inputs += c.controlled_inputs;
             let mut merged = c.clone();
@@ -3876,6 +4074,7 @@ pub fn port_from_url_with_options(
         );
         total_widgets += wcount;
         total_inert += note_page_gaps(route.as_str(), lowered_body.as_str(), isl, &mut gaps);
+        forms.note(&route, &lowered_body, &base_origin, &opts.form_action, &mut gaps);
         if !widget_css.is_empty() {
             write_css_chunk(out_dir, "w", widget_css.as_str(), &mut css_chunks_written, &mut page_style_chunks)?;
         }
@@ -4014,19 +4213,13 @@ pub fn port_from_url_with_options(
     if needs_media_csp {
         cfg_src.push_str("csp_extra_media = \"'self'\"\n");
     }
-    if !opts.form_action.trim().is_empty() {
-        let fa = sanitize_single_line(opts.form_action.as_str());
-        let fa_origin = origin_of(fa.as_str());
-        if !fa_origin.is_empty() && fa_origin != base_origin {
-            cfg_src.push_str(&format!("csp_extra_form_action = \"{}\"\n", fa_origin));
-        }
-        cfg_src.push_str(&format!("\n[forms]\ndefault = \"{}\"\n", fa));
-    }
+    cfg_src.push_str(form_action_config(opts.form_action.as_str(), base_origin.as_str()).as_str());
     std::fs::write(&format!("{}/click.toml", out_dir), cfg_src.as_str())
         .map_err(|e| format!("write click.toml: {}", e))?;
 
-    if total_unmapped_forms > 0 && opts.form_action.trim().is_empty() {
-        warnings.push(format!("{} form(s) have no action endpoint; pass --form-action URL or configure [forms] in click.toml", total_unmapped_forms));
+    forms.warn(forms_mapped, &mut warnings);
+    if server_files > 0 {
+        warnings.push(server_code_warning(server_files));
     }
     if any_canvas_stage && !has_stage_video {
         if opts.capture_canvas {
@@ -4047,7 +4240,6 @@ pub fn port_from_url_with_options(
     if invalid_json_ld > 0 {
         warnings.push(format!("{} JSON-LD block(s) dropped: not valid JSON on the source site", invalid_json_ld));
     }
-    let reported_unmapped = if !opts.form_action.trim().is_empty() { 0 } else { total_unmapped_forms };
     let report_json = serde_json::json!({
         "framework": framework,
         "rendered_capture": render_active,
@@ -4056,7 +4248,9 @@ pub fn port_from_url_with_options(
         "pages_ported": pages_ported,
         "trailing_slash": trailing_slash,
         "has_stage_video": has_stage_video,
-        "unmapped_forms": reported_unmapped,
+        "unmapped_forms": forms.missing,
+        "blocked_form_actions": forms.blocked,
+        "server_files": server_files,
         "controlled_inputs": total_controlled_inputs,
         "copy_buttons": total_copy_buttons,
         "warnings": warnings,
@@ -4068,9 +4262,7 @@ pub fn port_from_url_with_options(
     if opts.strict && !failed_captures.is_empty() {
         return Err(format!("strict port failed: rendered capture failed for {:?}", failed_captures));
     }
-    if opts.strict && reported_unmapped > 0 {
-        return Err(format!("strict port failed: {} unmapped form(s) require --form-action or [forms] in click.toml", reported_unmapped));
-    }
+    check_strict_gaps(opts.strict, &forms, server_files)?;
 
     Ok(PortReport {
         framework,
@@ -4089,9 +4281,9 @@ pub fn port_from_url_with_options(
 
 fn collect_files_no_symlinks(dir: &str, out: &mut Vec<String>) -> Result<(), String> {
     check_no_symlink(dir)?;
-    let Ok(entries) = std::fs::read_dir(dir) else { return Ok(()); };
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("read directory {}: {}", dir, e))?;
     for entry in entries {
-        let Ok(ent) = entry else { continue; };
+        let ent = entry.map_err(|e| format!("read entry in {}: {}", dir, e))?;
         let name = ent.file_name().to_string_lossy().to_string();
         if name.starts_with('.') || name == "node_modules" { continue; }
         let full = format!("{}/{}", dir.trim_end_matches('/'), name);
@@ -4342,16 +4534,19 @@ pub fn port_local_project_with_options(source_dir: &str, out_dir: &str, opts: &P
     let lp_opt = if std::path::Path::new(pub_dir.as_str()).is_dir() { Some(pub_dir.as_str()) } else { None };
 
     if !opts.from_url.trim().is_empty() {
-        return port_from_url_with_options(opts.from_url.trim(), out_dir, lp_opt, opts);
+        return port_url_pages(opts.from_url.trim(), out_dir, lp_opt, Some(src), opts);
     }
 
     let max_pages = page_limit(opts.max_pages);
     check_out_dir_safe(out_dir, opts.force)?;
+    let mut gaps: Vec<String> = Vec::new();
+    let server_files = note_server_code_gaps(src, &mut gaps)?;
     let framework = detect_framework_from_dir(src);
     prepare_out_dir(out_dir)?;
 
     let mut warnings: Vec<String> = Vec::new();
-    let mut gaps: Vec<String> = Vec::new();
+    let forms_mapped = !opts.form_action.trim().is_empty();
+    let mut forms = FormGaps::default();
     let mut assets_copied: usize = 0;
 
     // Copy public/ assets safely (M6: rejects symlinks!)
@@ -4423,7 +4618,7 @@ pub fn port_local_project_with_options(source_dir: &str, out_dir: &str, opts: &P
 
     if !prebuilt_htmls.is_empty() {
         // `about.html` is served as /about, `about/index.html` as /about/
-        let has_flat = prebuilt_htmls.iter().any(|(r, _)| !r.ends_with("/index.html") && r != "/404.html" && r != "/500.html");
+        let has_flat = prebuilt_htmls.iter().any(|(r, _)| !r.ends_with("/index.html") && !r.ends_with("/404.html") && r != "/500.html");
         let has_folders = prebuilt_htmls.iter().any(|(r, _)| r != "/index.html" && r.ends_with("/index.html"));
         if has_flat && !has_folders { trailing_slash = "never"; }
 
@@ -4497,6 +4692,7 @@ pub fn port_local_project_with_options(source_dir: &str, out_dir: &str, opts: &P
             islands_unwrapped += isl;
             zero_js_widgets += wc;
             total_inert += note_page_gaps(route_norm, lowered.as_str(), isl, &mut gaps);
+            forms.note(route_norm, &lowered, &site_url, &opts.form_action, &mut gaps);
             if !wcss.is_empty() && css_seen.insert(std::crypto::sha256::str(wcss.as_str())) {
                 css_blocks.push(wcss);
             }
@@ -4611,6 +4807,7 @@ pub fn port_local_project_with_options(source_dir: &str, out_dir: &str, opts: &P
                 ));
             }
             total_inert += note_page_gaps(route_str.as_str(), clean.as_str(), 0, &mut gaps);
+            forms.note(&route_str, &clean, &site_url, &opts.form_action, &mut gaps);
             let out_page = format!("{}/src/pages/{}", out_dir, route_to_page_file(route_str.as_str()));
             ensure_parent(out_page.as_str())?;
             let page_title = if title.is_empty() { route_str.clone() } else { title };
@@ -4643,7 +4840,7 @@ pub fn port_local_project_with_options(source_dir: &str, out_dir: &str, opts: &P
     let cfg_src = format!(
         "name = \"{}\"\n{}\ndefault_lang = \"{}\"\n\n[build]\ninline_css = true\npurge_css = true\npreload_fonts = true\nminify = true\nprecompress = true\ntrailing_slash = \"{}\"\n\n[security]\nzero_js = true\nhsts = true\nhsts_preload = false\n",
         escape_quoted_value(site_name.as_str()), site_url_line, site_lang, trailing_slash
-    );
+    ) + form_action_config(opts.form_action.as_str(), site_url.as_str()).as_str();
     std::fs::write(&format!("{}/click.toml", out_dir), cfg_src.as_str())
         .map_err(|e| format!("write click.toml: {}", e))?;
 
@@ -4653,18 +4850,26 @@ pub fn port_local_project_with_options(source_dir: &str, out_dir: &str, opts: &P
     if invalid_json_ld > 0 {
         warnings.push(format!("{} JSON-LD block(s) dropped: not valid JSON on the source site", invalid_json_ld));
     }
+    forms.warn(forms_mapped, &mut warnings);
+    if server_files > 0 {
+        warnings.push(server_code_warning(server_files));
+    }
     let mode = if !prebuilt_root.is_empty() { "prebuilt-html" } else { "direct-source" };
     let report_json = serde_json::json!({
         "framework": framework,
         "mode": mode,
         "pages_ported": pages_ported,
         "trailing_slash": trailing_slash,
+        "unmapped_forms": forms.missing,
+        "blocked_form_actions": forms.blocked,
+        "server_files": server_files,
         "warnings": warnings,
         "gaps": gaps,
     });
     let pretty = serde_json::to_string_pretty(&report_json).map_err(|e| format!("click-port-report.json: {}", e))?;
     std::fs::write(&format!("{}/click-port-report.json", out_dir), pretty.as_bytes())
         .map_err(|e| format!("write click-port-report.json: {}", e))?;
+    check_strict_gaps(opts.strict, &forms, server_files)?;
 
     Ok(PortReport {
         framework,

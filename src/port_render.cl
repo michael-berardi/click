@@ -63,7 +63,6 @@ pub struct RenderedCapture {
     pub turnstile_min_h: usize,
     pub has_canvas_stage: bool,
     pub canvas_stage_class: String,
-    pub unmapped_forms: usize,
     pub copy_buttons: usize,
     pub controlled_inputs: usize,
 }
@@ -547,7 +546,6 @@ const DESKTOP_PROBE_JS: &str = r##"
   });
   const hasCanvasStage = !!(fixedStage || document.querySelector("body div canvas"));
   const canvasStageClass = fixedStage && fixedStage.classList.length > 0 ? fixedStage.classList[0] : "";
-  const unmappedForms = Array.from(document.querySelectorAll("form")).filter(f => !f.getAttribute("action")).length;
   const copyButtons = document.querySelectorAll("button[data-copy]").length;
   const controlledInputs = hasCalcInputs ? document.querySelectorAll("main input[type=\"number\"], main input[type=\"range\"]").length : 0;
 
@@ -597,7 +595,6 @@ const DESKTOP_PROBE_JS: &str = r##"
     turnstile_min_h: turnstileMinH,
     has_canvas_stage: hasCanvasStage,
     canvas_stage_class: canvasStageClass,
-    unmapped_forms: unmappedForms,
     copy_buttons: copyButtons,
     controlled_inputs: controlledInputs
   });
@@ -728,7 +725,6 @@ pub fn capture_rendered_page(url: &str, origin: &str, raw_html: &str, capture_mo
     cap.turnstile_min_h = v.get("turnstile_min_h").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
     cap.has_canvas_stage = v.get("has_canvas_stage").and_then(|x| x.as_bool()).unwrap_or(false);
     cap.canvas_stage_class = v.get("canvas_stage_class").and_then(|x| x.as_str()).unwrap_or("").to_string();
-    cap.unmapped_forms = v.get("unmapped_forms").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
     cap.copy_buttons = v.get("copy_buttons").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
     cap.controlled_inputs = v.get("controlled_inputs").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
 

@@ -1,6 +1,7 @@
 // Project configuration parser for click.toml with strict cross-platform safety validation.
 
 use std::collections::{HashMap, HashSet};
+use crate::security;
 
 #[derive(Clone)]
 pub struct SiteConfig {
@@ -16,9 +17,17 @@ pub struct SiteConfig {
     pub trailing_slash: String,
     pub allow_unsafe_scripts: bool,
     pub turnstile: bool,
+    /// Opt-in browser WebAssembly: same-origin module scripts plus 'wasm-unsafe-eval'.
+    pub wasm: bool,
+    /// Exact local loader paths. An empty list limits WASM loaders to /_click/.
+    pub wasm_scripts: Vec<String>,
+    /// Leave `payment` out of Permissions-Policy so embedded checkouts can use the Payment Request API.
+    pub allow_payment: bool,
     pub inline_css: bool,
     pub purge_css: bool,
     pub preload_fonts: bool,
+    /// Explicit `preload_fonts = ["/fonts/a.woff2"]` list; empty means pick the face automatically.
+    pub preload_font_list: Vec<String>,
     pub minify: bool,
     pub precompress: bool,
     pub iw10_budget_bytes: usize,
@@ -54,9 +63,13 @@ impl SiteConfig {
             trailing_slash: "always".to_string(),
             allow_unsafe_scripts: false,
             turnstile: false,
+            wasm: false,
+            wasm_scripts: Vec::new(),
+            allow_payment: false,
             inline_css: true,
             purge_css: true,
             preload_fonts: true,
+            preload_font_list: Vec::new(),
             minify: true,
             precompress: true,
             iw10_budget_bytes: 14600,
@@ -210,6 +223,55 @@ pub fn validate_csp_token(label: &str, val: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Check `csp_extra_script` token by token, so a token that cannot be honoured fails the build
+/// instead of vanishing from the policy.
+fn validate_script_sources(cfg: &SiteConfig) -> Result<(), String> {
+    for token in cfg.csp_extra_script.split_whitespace() {
+        let low = token.to_ascii_lowercase();
+        let reason = match low.as_str() {
+            "'unsafe-inline'" | "'unsafe-eval'" | "unsafe-inline" | "unsafe-eval" => "is never allowed",
+            "'self'" | "'wasm-unsafe-eval'" => {
+                if cfg.wasm || cfg.allow_unsafe_scripts { continue; }
+                "needs security.wasm = true"
+            }
+            _ if low.contains('*') => "is never allowed: wildcards cannot grant script execution",
+            _ if security::script_origin(token).is_some() => continue,
+            _ => "is not a bare origin such as https://js.example.com (paths, hashes, nonces, and other keywords are not supported)",
+        };
+        return Err(format!("click.toml: security.csp_extra_script token {} {}", token, reason));
+    }
+    Ok(())
+}
+
+/// Parse a single-line list of local asset paths. Neither kind accepts commas in a path.
+fn parse_asset_list(key: &str, raw: &str) -> Result<Vec<String>, String> {
+    let Some(inner) = raw.trim().strip_prefix('[').and_then(|r| r.strip_suffix(']')) else {
+        return Err(format!("{} expects a single-line list of local paths, got '{}'", key, raw));
+    };
+    let mut paths: Vec<String> = Vec::new();
+    let items: Vec<&str> = inner.split(',').collect();
+    for (i, item) in items.iter().enumerate() {
+        if item.trim().is_empty() && i + 1 == items.len() { break; }
+        let path = unquote(item).map_err(|e| format!("{}: {}", key, e))?;
+        if key == "security.wasm_scripts" {
+            if !security::is_local_script_path(&path) || !(item.trim().starts_with('"') || item.trim().starts_with('\'')) {
+                return Err(format!("{} entry '{}' must be a quoted local .js or .mjs path such as /app/client.mjs", key, path));
+            }
+        } else if !is_preloadable_font(&path) {
+            return Err(format!("{} entry '{}' must be a local .woff2 path such as /fonts/body.woff2", key, path));
+        }
+        if !paths.contains(&path) { paths.push(path); }
+    }
+    Ok(paths)
+}
+
+/// Local `.woff2` path that is safe to place in a preload link as written.
+pub fn is_preloadable_font(path: &str) -> bool {
+    path.starts_with('/') && !path.starts_with("//") && !path.contains("..")
+        && path.to_ascii_lowercase().ends_with(".woff2")
+        && path.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_'))
+}
+
 pub fn validate_rel_dir(label: &str, dir: &str) -> Result<(), String> {
     let d = dir.trim();
     if d.is_empty() || d == "." || d == ".." || d.starts_with('/') || d.contains('\\') || d.contains('\0') || d.contains(':') {
@@ -312,7 +374,14 @@ pub fn load_config_checked(project_dir: &str) -> Result<SiteConfig, String> {
             }
             "build.inline_css" | "inline_css" => cfg.inline_css = parse_bool(val.as_str())?,
             "build.purge_css" | "purge_css" => cfg.purge_css = parse_bool(val.as_str())?,
-            "build.preload_fonts" | "preload_fonts" => cfg.preload_fonts = parse_bool(val.as_str())?,
+            "build.preload_fonts" | "preload_fonts" => {
+                if val == "true" || val == "false" {
+                    cfg.preload_fonts = val == "true";
+                } else {
+                    cfg.preload_font_list = parse_asset_list("preload_fonts", val.as_str()).map_err(|e| format!("click.toml:{}: {}", ln + 1, e))?;
+                    cfg.preload_fonts = !cfg.preload_font_list.is_empty();
+                }
+            }
             "build.minify" | "minify" => cfg.minify = parse_bool(val.as_str())?,
             "build.precompress" | "precompress" => cfg.precompress = parse_bool(val.as_str())?,
             "build.iw10_budget_bytes" => {
@@ -332,6 +401,12 @@ pub fn load_config_checked(project_dir: &str) -> Result<SiteConfig, String> {
             "security.zero_js" => cfg.allow_unsafe_scripts = !parse_bool(val.as_str())?,
             "security.allow_unsafe_scripts" => cfg.allow_unsafe_scripts = parse_bool(val.as_str())?,
             "security.turnstile" => cfg.turnstile = parse_bool(val.as_str())?,
+            "security.wasm" => cfg.wasm = parse_bool(val.as_str())?,
+            "security.wasm_scripts" => {
+                cfg.wasm_scripts = parse_asset_list("security.wasm_scripts", &val_str)
+                    .map_err(|e| format!("click.toml:{}: {}", ln + 1, e))?;
+            }
+            "security.allow_payment" => cfg.allow_payment = parse_bool(val.as_str())?,
             "security.hsts" => cfg.hsts = parse_bool(val.as_str())?,
             "security.hsts_preload" => cfg.hsts_preload = parse_bool(val.as_str())?,
             "security.csp_extra_img" => { validate_csp_token("csp_extra_img", val.as_str())?; cfg.csp_extra_img = val; }
@@ -353,12 +428,7 @@ pub fn load_config_checked(project_dir: &str) -> Result<SiteConfig, String> {
             _ => return Err(format!("click.toml:{}: unknown config key '{}'", ln + 1, full_key)),
         }
     }
-    if !cfg.allow_unsafe_scripts && !cfg.csp_extra_script.is_empty() {
-        let low = cfg.csp_extra_script.to_ascii_lowercase();
-        if low.contains("unsafe-inline") || low.contains("unsafe-eval") || low.contains('*') {
-            return Err("click.toml: security.csp_extra_script forbids 'unsafe-inline', 'unsafe-eval', and '*' in strict mode".to_string());
-        }
-    }
+    validate_script_sources(&cfg)?;
     validate_rel_dir("build.src_dir", cfg.src_dir.as_str())?;
     validate_rel_dir("build.public_dir", cfg.public_dir.as_str())?;
     validate_rel_dir("build.out_dir", cfg.out_dir.as_str())?;
