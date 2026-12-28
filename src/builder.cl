@@ -23,6 +23,8 @@ pub struct BuiltPage {
     pub css_bytes: usize,
     pub js_bytes: usize,
     pub etag: String,
+    pub alternates: Vec<(String, String)>,
+    pub lastmod: String,
 }
 
 #[derive(Clone)]
@@ -105,30 +107,243 @@ fn load_click_dir(dir: &str) -> Result<HashMap<String, ParsedDoc>, String> {
     Ok(map)
 }
 
-fn page_file_to_route(pages_dir: &str, file_path: &str) -> String {
+fn page_file_to_route(pages_dir: &str, file_path: &str, trailing_slash: &str) -> String {
     let rel = file_path.strip_prefix(pages_dir).unwrap_or(file_path)
         .trim_start_matches('/');
     let no_ext = rel.strip_suffix(".click").unwrap_or(rel);
+    let never = trailing_slash == "never";
     if no_ext == "index" {
         "/".to_string()
     } else if let Some(prefix) = no_ext.strip_suffix("/index") {
-        format!("/{}/", prefix)
+        if never { format!("/{}", prefix) } else { format!("/{}/", prefix) }
     } else if no_ext == "404" {
         "/404.html".to_string()
     } else {
-        format!("/{}/", no_ext)
+        if never { format!("/{}", no_ext) } else { format!("/{}/", no_ext) }
     }
 }
 
-fn route_to_out_file(out_dir: &str, route: &str) -> String {
+fn route_to_out_file(out_dir: &str, route: &str, trailing_slash: &str) -> String {
     if route == "/" {
         format!("{}/index.html", out_dir)
     } else if route == "/404.html" {
         format!("{}/404.html", out_dir)
+    } else if trailing_slash == "never" {
+        let clean = route.trim_matches('/');
+        format!("{}/{}.html", out_dir, clean)
     } else {
         let clean = route.trim_matches('/');
         format!("{}/{}/index.html", out_dir, clean)
     }
+}
+
+fn find_tag_end_quoted(html: &str, start: usize) -> Option<usize> {
+    let b = html.as_bytes();
+    let mut i = start;
+    let mut q: u8 = 0;
+    while i < b.len() {
+        let c = b[i];
+        if q != 0 {
+            if c == q { q = 0; }
+        } else if c == b'"' || c == b'\'' {
+            q = c;
+        } else if c == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn tag_has_exact_attr(tag: &str, attr_name: &str) -> bool {
+    let b = tag.as_bytes();
+    let n = b.len();
+    let mut i = 1usize;
+    while i < n && !matches!(b[i], b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/') {
+        i += 1;
+    }
+    while i < n {
+        while i < n && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r' | b'/') { i += 1; }
+        if i >= n || b[i] == b'>' { break; }
+        let ks = i;
+        while i < n && !matches!(b[i], b'=' | b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/') { i += 1; }
+        let ke = i;
+        if tag[ks..ke].eq_ignore_ascii_case(attr_name) {
+            return true;
+        }
+        while i < n && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') { i += 1; }
+        if i < n && b[i] == b'=' {
+            i += 1;
+            while i < n && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') { i += 1; }
+            if i < n && (b[i] == b'"' || b[i] == b'\'') {
+                let q = b[i];
+                i += 1;
+                while i < n && b[i] != q { i += 1; }
+                if i < n { i += 1; }
+            } else {
+                while i < n && !matches!(b[i], b' ' | b'\t' | b'\n' | b'\r' | b'>') { i += 1; }
+            }
+        }
+    }
+    false
+}
+
+fn strip_exact_disabled_attr(tag: &str) -> String {
+    let b = tag.as_bytes();
+    let n = b.len();
+    let mut out = String::with_capacity(n);
+    let mut i = 0usize;
+    while i < n && !matches!(b[i], b' ' | b'\t' | b'\n' | b'\r' | b'>') {
+        out.push(b[i] as char);
+        i += 1;
+    }
+    while i < n {
+        let ws_s = i;
+        while i < n && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') { i += 1; }
+        if i >= n || b[i] == b'>' || b[i] == b'/' {
+            out.push_str(&tag[ws_s..]);
+            break;
+        }
+        let ks = i;
+        while i < n && !matches!(b[i], b'=' | b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/') { i += 1; }
+        let ke = i;
+        let mut ae = ke;
+        let mut j = i;
+        while j < n && matches!(b[j], b' ' | b'\t' | b'\n' | b'\r') { j += 1; }
+        if j < n && b[j] == b'=' {
+            j += 1;
+            while j < n && matches!(b[j], b' ' | b'\t' | b'\n' | b'\r') { j += 1; }
+            if j < n && (b[j] == b'"' || b[j] == b'\'') {
+                let q = b[j];
+                j += 1;
+                while j < n && b[j] != q { j += 1; }
+                if j < n { j += 1; }
+            } else {
+                while j < n && !matches!(b[j], b' ' | b'\t' | b'\n' | b'\r' | b'>') { j += 1; }
+            }
+            ae = j;
+        }
+        if !tag[ks..ke].eq_ignore_ascii_case("disabled") {
+            out.push_str(&tag[ws_s..ae]);
+        }
+        i = ae;
+    }
+    out
+}
+
+fn enable_submit_and_names_in_form(form_body: &str) -> String {
+    let mut out = String::with_capacity(form_body.len() + 32);
+    let mut pos = 0usize;
+    let b = form_body.as_bytes();
+    while pos < b.len() {
+        let Some(rel) = form_body[pos..].find('<') else {
+            out.push_str(&form_body[pos..]);
+            break;
+        };
+        let s = pos + rel;
+        out.push_str(&form_body[pos..s]);
+        let Some(gt) = find_tag_end_quoted(form_body, s) else {
+            out.push_str(&form_body[s..]);
+            break;
+        };
+        let tag = &form_body[s..gt + 1];
+        let tlow = tag.to_ascii_lowercase();
+        if tlow.starts_with("<button") && (tlow.contains("type=\"submit\"") || tlow.contains("type='submit'") || tlow.contains("type=submit")) {
+            out.push_str(strip_exact_disabled_attr(tag).as_str());
+        } else if (tlow.starts_with("<input") || tlow.starts_with("<textarea") || tlow.starts_with("<select"))
+            && !tag_has_exact_attr(tag, "name") && tag_has_exact_attr(tag, "id")
+        {
+            // Derive missing `name` attribute from `id` so native form submission includes the field
+            if let Some(ip) = tlow.find(" id=\"") {
+                let vs = ip + 5;
+                if let Some(ve) = tag[vs..].find('"') {
+                    let id_v = &tag[vs..vs + ve];
+                    if !id_v.is_empty() && !id_v.contains('"') {
+                        let self_close = tag.ends_with("/>");
+                        let cut = if self_close { tag.len() - 2 } else { tag.len() - 1 };
+                        out.push_str(&tag[..cut]);
+                        out.push_str(&format!(" name=\"{}\"", id_v));
+                        out.push_str(if self_close { "/>" } else { ">" });
+                        pos = gt + 1;
+                        continue;
+                    }
+                }
+            }
+            out.push_str(tag);
+        } else {
+            out.push_str(tag);
+        }
+        pos = gt + 1;
+    }
+    out
+}
+
+fn apply_configured_forms(html: &str, route: &str, cfg: &SiteConfig) -> String {
+    let action_opt = cfg.forms.get(route)
+        .or_else(|| cfg.forms.get(route.trim_end_matches('/')))
+        .or_else(|| cfg.forms.get("default"));
+    let Some(action) = action_opt else {
+        return html.to_string();
+    };
+    if action.is_empty() {
+        return html.to_string();
+    }
+    let safe_action = security::escape_html(action.as_str());
+    let mut out = String::with_capacity(html.len() + 128);
+    let mut pos: usize = 0;
+    while pos < html.len() {
+        let low_rest = html[pos..].to_ascii_lowercase();
+        let Some(rel) = low_rest.find("<form") else {
+            out.push_str(&html[pos..]);
+            break;
+        };
+        let s = pos + rel;
+        let after = s + 5;
+        let ok_b = after >= html.len() || matches!(html.as_bytes()[after], b' ' | b'\t' | b'\n' | b'\r' | b'>');
+        if !ok_b {
+            out.push_str(&html[pos..after]);
+            pos = after;
+            continue;
+        }
+        let Some(gt) = find_tag_end_quoted(html, s) else {
+            out.push_str(&html[pos..]);
+            break;
+        };
+        let open_tag = &html[s..gt + 1];
+        out.push_str(&html[pos..s]);
+        let body_s = gt + 1;
+        let close_rel = html[body_s..].to_ascii_lowercase().find("</form>");
+        let (body_e, next_pos) = match close_rel {
+            Some(r) => (body_s + r, body_s + r + 7),
+            None => (html.len(), html.len()),
+        };
+        let form_body = &html[body_s..body_e];
+        let should_rewrite = !tag_has_exact_attr(open_tag, "action")
+            && !tag_has_exact_attr(open_tag, "data-click-no-form-rewrite");
+        if should_rewrite {
+            let mut patched = open_tag[..open_tag.len() - 1].to_string();
+            patched.push_str(&format!(" action=\"{}\"", safe_action));
+            if !tag_has_exact_attr(open_tag, "method") {
+                patched.push_str(" method=\"post\"");
+            }
+            let has_file = form_body.to_ascii_lowercase().contains("type=\"file\"")
+                || form_body.to_ascii_lowercase().contains("type='file'");
+            if has_file && !tag_has_exact_attr(open_tag, "enctype") {
+                patched.push_str(" enctype=\"multipart/form-data\"");
+            }
+            patched.push('>');
+            out.push_str(patched.as_str());
+            out.push_str(enable_submit_and_names_in_form(form_body).as_str());
+        } else {
+            out.push_str(open_tag);
+            out.push_str(form_body);
+        }
+        if close_rel.is_some() {
+            out.push_str("</form>");
+        }
+        pos = next_pos;
+    }
+    out
 }
 
 fn ensure_parent(path: &str) -> Result<(), String> {
@@ -303,10 +518,35 @@ fn compile_single_page(
         page_html
     };
     final_html = unseal(final_html.as_str());
+    if let Some(hf) = doc.frontmatter.get("head_file") {
+        let nm = hf.trim();
+        if !nm.is_empty() {
+            if nm.contains('/') || nm.contains('\\') || nm.contains("..") {
+                return Err(format!("{}: unsafe head_file '{}'", pf, nm));
+            }
+            let hpath = format!("{}/head/{}", src_dir, nm);
+            check_no_symlink_path(hpath.as_str())?;
+            let hsrc = std::fs::read_to_string(hpath.as_str())
+                .map_err(|e| format!("read head_file {}: {}", hpath, e))?;
+            if let Some(pos) = final_html.find("</head>") {
+                final_html = format!("{}{}{}", &final_html[..pos], hsrc, &final_html[pos..]);
+            }
+        }
+    }
 
+    final_html = apply_configured_forms(final_html.as_str(), route, cfg);
+    let mut keep_classes: Vec<String> = Vec::new();
+    if let Some(kc) = doc.frontmatter.get("css_keep") {
+        for tok in kc.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+            let t = tok.trim();
+            if !t.is_empty() {
+                keep_classes.push(t.to_string());
+            }
+        }
+    }
     let combined_css_raw = ctx.collected_styles.join("\n");
     let combined_css_purged = if cfg.purge_css {
-        css_purge::purge_css(combined_css_raw.as_str(), final_html.as_str())
+        css_purge::purge_css_with_keep(combined_css_raw.as_str(), final_html.as_str(), &keep_classes)
     } else {
         combined_css_raw
     };
@@ -362,7 +602,7 @@ fn compile_single_page(
         final_html = minify::minify_html(final_html.as_str());
     }
 
-    let out_path = route_to_out_file(staging_dir, route);
+    let out_path = route_to_out_file(staging_dir, route, cfg.trailing_slash.as_str());
     ensure_parent(out_path.as_str())?;
     std::fs::write(out_path.as_str(), final_html.as_bytes())
         .map_err(|e| format!("write {}: {}", out_path, e))?;
@@ -380,6 +620,19 @@ fn compile_single_page(
 
     let etag = format!("W/\"{}\"", &std::crypto::sha256::str(final_html.as_str())[..16]);
     let findings = security::audit_html(route, final_html.as_str(), cset.br_bytes, cfg);
+    let mut alternates: Vec<(String, String)> = Vec::new();
+    if let Some(alts) = doc.frontmatter.get("alternates") {
+        for part in alts.split('|') {
+            if let Some((lang_k, href_v)) = part.split_once('=') {
+                let lk = lang_k.trim();
+                let hv = href_v.trim();
+                if !lk.is_empty() && !hv.is_empty() {
+                    alternates.push((lk.to_string(), hv.to_string()));
+                }
+            }
+        }
+    }
+    let lastmod = doc.frontmatter.get("lastmod").cloned().unwrap_or_default();
 
     Ok(PageBuildResult {
         page: BuiltPage {
@@ -392,6 +645,8 @@ fn compile_single_page(
             css_bytes: css_bytes,
             js_bytes: 0,
             etag: etag,
+            alternates: alternates,
+            lastmod: lastmod,
         },
         findings: findings,
     })
@@ -479,7 +734,7 @@ pub fn build_site_opts(project_dir: &str, fail_on_audit_error: bool, publish_out
         if !pf.ends_with(".click") {
             continue;
         }
-        let route = page_file_to_route(pages_dir.as_str(), pf.as_str());
+        let route = page_file_to_route(pages_dir.as_str(), pf.as_str(), cfg.trailing_slash.as_str());
         if let Some(prev) = seen_routes.get(&route) {
             let _ = std::fs::remove_dir_all(staging_dir.as_str());
             return Err(format!("route collision for '{}': both {} and {}", route, prev, pf));
@@ -557,13 +812,48 @@ pub fn build_site_opts(project_dir: &str, fail_on_audit_error: bool, publish_out
     }
     built_pages.sort_by(|a, b| a.route.cmp(&b.route));
 
+    // Always emit 404.html so static hosts return HTTP 404 instead of SPA-falling back to index.html
+    let not_found_out = format!("{}/404.html", staging_dir);
+    if std::fs::metadata(not_found_out.as_str()).is_err() {
+        let default_404 = format!(
+            "<!doctype html><html lang=\"{}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"robots\" content=\"noindex\"><title>404 Not Found — {}</title><style>body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#070a0f;color:#f4f7fb;font-family:system-ui,-apple-system,sans-serif}}main{{text-align:center;padding:2rem}}a{{color:#38bdf8}}</style></head><body><main id=\"main-content\"><h1>404 — Page Not Found</h1><p><a href=\"/\">Return home</a></p></main></body></html>",
+            security::escape_html(cfg.default_lang.as_str()),
+            security::escape_html(cfg.name.as_str())
+        );
+        std::fs::write(not_found_out.as_str(), default_404.as_bytes()).map_err(|e| format!("write 404.html: {}", e))?;
+        if cfg.precompress {
+            let _ = compress::precompress_file(not_found_out.as_str(), use_br, use_zst, use_gz, cache_dir.as_str());
+        }
+    }
+
     if cfg.generate_sitemap {
-        let mut sm = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n");
+        let has_alts = built_pages.iter().any(|p| !p.alternates.is_empty());
+        let mut sm = if has_alts {
+            String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\" xmlns:xhtml=\"http://www.w3.org/1999/xhtml\">\n")
+        } else {
+            String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n")
+        };
         for p in &built_pages {
             if p.route == "/404.html" {
                 continue;
             }
-            sm.push_str(&format!("  <url><loc>{}{}</loc></url>\n", cfg.site_url, p.route));
+            let loc = if p.route == "/" { format!("{}/", cfg.site_url) } else { format!("{}{}", cfg.site_url, p.route) };
+            if p.alternates.is_empty() && p.lastmod.is_empty() {
+                sm.push_str(&format!("  <url><loc>{}</loc></url>\n", security::escape_html(loc.as_str())));
+            } else {
+                sm.push_str(&format!("  <url>\n    <loc>{}</loc>\n", security::escape_html(loc.as_str())));
+                if !p.lastmod.is_empty() {
+                    sm.push_str(&format!("    <lastmod>{}</lastmod>\n", security::escape_html(p.lastmod.as_str())));
+                }
+                for (lang_k, href_v) in &p.alternates {
+                    sm.push_str(&format!(
+                        "    <xhtml:link rel=\"alternate\" hreflang=\"{}\" href=\"{}\"/>\n",
+                        security::escape_html(lang_k.as_str()),
+                        security::escape_html(href_v.as_str())
+                    ));
+                }
+                sm.push_str("  </url>\n");
+            }
         }
         sm.push_str("</urlset>\n");
         let sm_path = format!("{}/sitemap.xml", staging_dir);

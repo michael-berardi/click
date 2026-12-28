@@ -7,6 +7,7 @@ mod config;
 mod css_purge;
 mod minify;
 mod port;
+mod port_render;
 mod scaffold;
 mod security;
 mod server;
@@ -92,13 +93,37 @@ fn main() {
             let mut pos_args: Vec<String> = Vec::new();
             let mut idx: usize = 0;
             let mut use_sitemap = false;
+            let mut use_render = true;
+            let mut strict_port = false;
+            let mut capture_canvas = false;
             while idx < rest.len() {
-                if rest[idx] == "--sitemap" {
+                let a = rest[idx].as_str();
+                if a == "--sitemap" {
                     use_sitemap = true;
                     idx += 1;
                     continue;
                 }
-                if rest[idx].starts_with("--") {
+                if a == "--no-render" {
+                    use_render = false;
+                    idx += 1;
+                    continue;
+                }
+                if a == "--render" {
+                    use_render = true;
+                    idx += 1;
+                    continue;
+                }
+                if a == "--strict" {
+                    strict_port = true;
+                    idx += 1;
+                    continue;
+                }
+                if a == "--capture-canvas" {
+                    capture_canvas = true;
+                    idx += 1;
+                    continue;
+                }
+                if a.starts_with("--") {
                     idx += 2;
                     continue;
                 }
@@ -115,8 +140,19 @@ fn main() {
                 let out_dir = if pos_args.len() >= 2 { pos_args[1].as_str() } else { "click-ported" };
                 let from_url = parse_flag_str(&rest, "--from-url", "");
                 let routes_csv = parse_flag_str(&rest, "--routes", "");
+                let form_action = parse_flag_str(&rest, "--form-action", "");
                 let max_pages = parse_flag_usize(&rest, "--max-pages", 12);
-                match port::run_port_opts(source, out_dir, from_url.as_str(), routes_csv.as_str(), max_pages, use_sitemap) {
+                let opts = port::PortOptions {
+                    from_url: from_url,
+                    routes_csv: routes_csv,
+                    max_pages: max_pages,
+                    use_sitemap: use_sitemap,
+                    use_render: use_render,
+                    strict: strict_port,
+                    capture_canvas: capture_canvas,
+                    form_action: form_action,
+                };
+                match port::run_port_with_options(source, out_dir, &opts) {
                     Ok(rep) => {
                         println!("click port complete ({}, mode: {}) -> {}", rep.framework, rep.mode, rep.out_dir);
                         println!("  pages ported     : {}", rep.pages_ported);
@@ -842,21 +878,22 @@ fn test_pixel_parity_zero_js_widgets_and_sitemap() {
     assert_eq!(tab_n, 1);
     assert!(tab_css.contains("min-width:44px"), "44px touch target width missing");
     assert!(tab_css.contains("justify-content:center"), "center alignment missing");
-    let hide_pos = tab_css.find(".click-tab-radio ~ * [role=\"tabpanel\"]").unwrap();
-    let show_pos = tab_css.find("#click-tab-radio-0:checked ~ * #p0").unwrap();
+    let hide_pos = tab_css.find(".click-tp, .click-tg-0 .click-fig{display:none}").unwrap();
+    let show_pos = tab_css.find(".click-tg-0:has(#click-tg-0-0:checked) .click-tp-0").unwrap();
     assert!(hide_pos < show_pos, "hidden rules must precede checked rules");
-    assert!(tab_out.contains("data-click-caption=\"0\"") && tab_out.contains("data-click-caption=\"1\""), "dynamic captions missing: {}", tab_out);
-    assert!(tab_css.contains("#click-tab-radio-1:checked ~ figure [data-identity]"), "identity lens rule missing");
+    assert!(tab_out.contains("click-tp-0") && tab_out.contains("click-tp-1"), "tab panels missing: {}", tab_out);
+    assert!(!tab_css.contains("--accent-verdant"), "site-specific tokens must not exist in generic Click");
 
-    // 3. Accessibility Options: ALL triggers lowered, dead <dialog id="a11y-dialog"> replaced cleanly, zero hash jump
+    // 3. Accessibility Options: REAL <button popovertarget="click-a11y"> + native <dialog popover="auto" class="a11y-dialog">
     let a11y_in = r#"<main><button class="btn1" data-a11y-open>Open Accessibility Options</button></main><footer><button class="btn2" data-a11y-open>Accessibility Options</button></footer><dialog id="a11y-dialog" class="a11y-dialog"><div class="a11y-panel"><h2 id="a11y-dialog-title">Accessibility Options</h2><button data-a11y-close>Close</button><p id="a11y-size-label">Text size</p><button data-a11y-text-btn="normal">Normal</button><button data-a11y-text-btn="lg">Large</button><button data-a11y-text-btn="xl">Larger</button><button data-a11y-toggle="contrast"><span>High contrast</span></button><button data-a11y-reset>Reset to defaults</button><a class="a11y-link" href="/accessibility">Statement</a></div></dialog>"#;
     let (a11y_out, a11y_css, a11y_n) = port::lower_interactive_widgets(a11y_in);
     assert_eq!(a11y_n, 2, "both triggers must be lowered");
     assert!(!a11y_out.contains("data-a11y-open"), "no dead triggers remaining");
     assert!(!a11y_out.contains("<dialog id=\"a11y-dialog\""), "orphan JS dialog must be removed");
-    assert!(!a11y_out.contains("href=\"#click-a11y-dialog\""), "must not use hash jump");
+    assert!(a11y_out.contains("popovertarget=\"click-a11y\""), "real button popovertarget required");
+    assert!(a11y_out.contains("<dialog id=\"click-a11y\" popover=\"auto\""), "native popover dialog required");
     assert!(a11y_out.contains("type=\"reset\""), "reset button must work natively");
-    assert!(a11y_css.contains("html:has(#a11y-size-lg:checked)"), "a11y CSS missing");
+    assert!(a11y_css.contains("#click-a11y:not(:popover-open)"), "popover dialog CSS missing");
     assert!(!a11y_css.contains("body{filter:"), "filter on body breaks position:fixed modals");
 
     // 4. Scroll progress bar & mobile nav drawer portal
@@ -893,14 +930,13 @@ fn test_v021_adversarial_security_and_utf8_bounds() {
     // 2. Close-tag text inside attribute values must NOT cause begin>end slice panic
     let tricky = r#"<button data-a11y-open title="</button>">Open</button><div class="x" <button class="cm-pause">Pause</button>"#;
     let (t_out, _, _) = port::lower_interactive_widgets(tricky);
-    assert!(t_out.contains("click-a11y-open"));
+    assert!(t_out.contains("popovertarget=\"click-a11y\""));
 
     // 3. Direct call to lower_interactive_widgets must neutralize XSS, tag-breakout, and {expr} injection
-    let xss_in = r#"<button data-a11y-open>{site_url}<script>alert(1)</script></label>Open</button><dialog id="a11y-dialog"><h2 id="a11y-dialog-title">{site_name}<img src=x onerror=alert(1)></h2><a class="a11y-link" href="/a"><b>{x}</b></a></dialog><div role="tablist" aria-label="{bad}<img src=x>"><button role="tab" aria-controls="p0">{a}</button><button role="tab" aria-controls="p1">Two</button></div><figure><div data-active="true">A</div><div data-active="false">B</div><figcaption><span class="m">M</span><a class="l" href="/a">L</a></figcaption></figure><div role="tabpanel" id="p0"><h3>H0</h3><a href="/a">L0</a></div><div role="tabpanel" id="p1"><h3>{h3}<script>x</script></h3><a href="/b"></a><script>evil()</script>{lnk}</a></div>"#;
+    let xss_in = r#"<button data-a11y-open>{site_url}<script>alert(1)</script></button><dialog id="a11y-dialog"><h2 id="a11y-dialog-title">{site_name}<img src=x onerror=alert(1)></h2><a class="a11y-link" href="/a"><b>{x}</b></a></dialog><section><div role="tablist" aria-label="{bad}<img src=x>"><button role="tab" aria-controls="p0">{a}</button><button role="tab" aria-controls="p1">Two</button></div><div role="tabpanel" id="p0"><h3>H0</h3><a href="/a">L0</a></div><div role="tabpanel" id="p1"><h3>H1</h3><a href="/b">L1</a></div></section>"#;
     let (xss_out, _, _) = port::lower_interactive_widgets(xss_in);
     assert!(xss_out.contains("&#123;site_url}"), "a11y trigger template expr not escaped: {}", xss_out);
     assert!(xss_out.contains("&#123;site_name}"), "a11y title template expr not escaped: {}", xss_out);
-    assert!(xss_out.contains("data-click-caption=\"1\"><span class=\"m\">&#123;h3}"), "caption template expr not escaped: {}", xss_out);
     assert!(!xss_out.contains("onerror="), "raw onerror survived in lowered widget: {}", xss_out);
     let (san_body, _, _) = port::sanitize_body_html(xss_in);
     let (full_out, _, _) = port::lower_interactive_widgets(san_body.as_str());
@@ -938,4 +974,152 @@ fn test_v021_adversarial_security_and_utf8_bounds() {
     let res = port::run_port_opts(sym_with_slash.as_str(), out_tmp.as_str(), "https://example.com", "", 1, true);
     assert!(res.is_err(), "trailing-slash symlinked source must be rejected");
     let _ = std::fs::remove_dir_all(sym_base);
+}
+
+
+#[test]
+fn test_v030_trailing_slash_404_a11y_css_accordions_and_forms() {
+    // 1. Site-owned a11y CSS rewriter preserves exact site spacing/line-height/contrast/underline rules
+    let css_in = "html[data-a11y-text=lg]{font-size:112.5%}html[data-a11y-spacing=wide] body{letter-spacing:.02em;word-spacing:.05em;line-height:1.75}html[data-a11y-links=underline] a{text-underline-offset:.18em}html[data-a11y-contrast=\"high\"]{filter:contrast(1.25)}";
+    let css_rw = port::rewrite_a11y_css_for_zero_js(css_in);
+    assert!(css_rw.contains("html:has(#a11y-size-lg:checked){font-size:112.5%}"));
+    assert!(css_rw.contains("html:has(#a11y-spacing:checked) body{letter-spacing:.02em;word-spacing:.05em;line-height:1.75}"));
+    assert!(css_rw.contains("html:has(#a11y-underline:checked) a{text-underline-offset:.18em}"));
+    assert!(css_rw.contains("html:has(#a11y-contrast:checked){filter:contrast(1.25)}"));
+
+    // 2. Accordions (`button[aria-expanded][aria-controls]`) lower cleanly to native <details>/<summary>
+    let acc_in = r#"<section><button type="button" class="faq-btn" aria-expanded="false" aria-controls="ans-0">Question?<svg></svg></button><div id="ans-0" hidden=""><p>Answer text.</p></div></section>"#;
+    let (acc_out, acc_css, acc_n) = port::lower_interactive_widgets(acc_in);
+    assert_eq!(acc_n, 1);
+    assert!(acc_out.contains("<details class=\"click-acc\"><summary class=\"faq-btn click-acc-sum\">Question?"));
+    assert!(!acc_out.contains(" hidden=\"\""), "hidden attribute must be removed from details body");
+    assert!(acc_css.contains(".click-acc[open]"));
+
+    // 3. trailing_slash = "never" + default 404.html + [forms] action + css_keep + head_file + hreflang sitemap
+    let base = "/tmp/click-test-v030-parity";
+    let _ = std::fs::remove_dir_all(base);
+    std::fs::create_dir_all(&format!("{}/src/pages", base)).unwrap();
+    std::fs::create_dir_all(&format!("{}/src/styles", base)).unwrap();
+    std::fs::create_dir_all(&format!("{}/src/head", base)).unwrap();
+    std::fs::write(&format!("{}/click.toml", base), "name = \"Parity\"\nsite_url = \"https://ex.test\"\n\n[build]\ntrailing_slash = \"never\"\n\n[security]\nzero_js = true\ncsp_extra_media = \"'self'\"\n\n[forms]\ndefault = \"/submit\"\n").unwrap();
+    std::fs::write(&format!("{}/src/styles/app.css", base), ".site-nav--scrolled{opacity:1}.unused{color:red}").unwrap();
+    std::fs::write(&format!("{}/src/head/og.html", base), "  <meta property=\"og:title\" content=\"About\">\n").unwrap();
+    std::fs::write(&format!("{}/src/pages/index.click", base), "---\ntitle = \"Home\"\n---\n<!doctype html><html lang=\"en\"><head><title>Home</title></head><body><main><a href=\"/about\">About</a></main></body></html>").unwrap();
+    std::fs::write(&format!("{}/src/pages/about.click", base), "---\ntitle = \"About\"\nhead_file = \"og.html\"\ncss_keep = \"site-nav--scrolled\"\nalternates = \"en=https://ex.test/about|es=https://ex.test/es/about\"\n---\n<!doctype html><html lang=\"en\"><head><title>About</title></head><body><main><h1>About</h1><form><button type=\"submit\" disabled>Send</button></form></main></body></html>").unwrap();
+
+    let rep = builder::build_site(base, true).expect("v030 build must succeed");
+    assert!(std::path::Path::new(&format!("{}/dist/about.html", base)).is_file(), "trailing_slash=never must write about.html");
+    assert!(std::path::Path::new(&format!("{}/dist/404.html", base)).is_file(), "404.html must always be emitted");
+    let about_html = std::fs::read_to_string(&format!("{}/dist/about.html", base)).unwrap();
+    assert!(about_html.contains("og:title"), "head_file must inject og:title");
+    assert!(about_html.contains("site-nav--scrolled"), "css_keep must preserve scrolled state class");
+    assert!(about_html.contains("action=\"/submit\""), "[forms] must attach action");
+    assert!(!about_html.contains(" disabled"), "hydration-only disabled must be stripped on configured form submit");
+    let sm = std::fs::read_to_string(&format!("{}/dist/sitemap.xml", base)).unwrap();
+    assert!(sm.contains("hreflang=\"es\""), "sitemap must include hreflang alternates");
+    assert!(sm.contains("<loc>https://ex.test/about</loc>"), "sitemap must respect trailing_slash=never");
+    let hdrs = std::fs::read_to_string(&format!("{}/dist/_headers", base)).unwrap();
+    assert!(hdrs.contains("media-src 'self'"), "csp_extra_media must emit media-src");
+    assert!(rep.pages.len() == 2);
+
+    // 4. Reject unsafe javascript: action in [forms]
+    std::fs::write(&format!("{}/click.toml", base), "name = \"Bad\"\n[forms]\ndefault = \"javascript:alert(1)\"\n").unwrap();
+    assert!(config::load_config_checked(base).is_err(), "javascript: form action must be rejected");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+
+#[test]
+fn test_v030_opus_round2_regressions() {
+    // 1. R1: Non-404 status or WAF block page (cf-error-details / cf-footer-ip) MUST be rejected
+    assert!(!port::is_valid_404_response(403, "<html><body>Sorry, you have been blocked<span id=\"cf-footer-ip\">1.2.3.4</span></body></html>"));
+    assert!(!port::is_valid_404_response(404, "<html><body id=\"cf-error-details\">blocked</body></html>"));
+    assert!(port::is_valid_404_response(404, "<!doctype html><html><head><title>Not Found</title></head><body><main>404</main></body></html>"));
+
+    // 2. S1: Chinese multi-byte text inside accordion panel & marquee scan MUST NEVER panic at any byte offset
+    let zh_pad = "中文测试内容需要确保字节切片不会落在多字节字符中间导致程序崩溃".repeat(8);
+    let zh_acc = format!(
+        "<section><button type=\"button\" class=\"faq\" aria-expanded=\"false\" aria-controls=\"z0\">常见问题</button><div id=\"z0\" hidden=\"\"><p>{}</p></div></section>",
+        zh_pad
+    );
+    let (acc_out, _, acc_n) = port::lower_interactive_widgets(zh_acc.as_str());
+    assert_eq!(acc_n, 1);
+    assert!(acc_out.contains("<details class=\"click-acc\">"));
+    // Also test marquee JS scanner with Chinese text flanking "marquee"
+    let zh_mq_html = format!("<div>{}marquee{}</div>", zh_pad, zh_pad);
+    let _ = port_render::measure_marquee_speed_from_js("https://example.com", zh_mq_html.as_str());
+
+    // 3. R4 & R3: sanitize_body_html strips data-open="" and Cloudflare Turnstile cf-chl-widget-* hidden inputs
+    let dirty = "<div data-armed=\"\" data-open=\"\"><ul><li data-in=\"\">A</li></ul></div><form><input type=\"hidden\" name=\"cf-chl-widget-abc12_response\" value=\"tok\"/></form>";
+    let (clean, _, _) = port::sanitize_body_html(dirty);
+    assert!(!clean.contains("data-open"), "data-open must be stripped: {}", clean);
+    assert!(!clean.contains("cf-chl-widget-"), "cf-chl-widget input must be stripped: {}", clean);
+
+    // 4. R8: A11y dialog localizes Spanish & Chinese size labels via data-a11y-text-btn & a11y-size-label
+    let es_a11y = r#"<button data-a11y-open>Opciones</button><dialog id="a11y-dialog"><div class="a11y-panel"><h2>Opciones de accesibilidad</h2><button data-a11y-close>Cerrar</button><p id="a11y-size-label">Tamaño del texto</p><button data-a11y-text-btn="normal">Normal</button><button data-a11y-text-btn="lg">Grande</button><button data-a11y-text-btn="xl">Más grande</button><button data-a11y-reset>Restablecer</button></div></dialog>"#;
+    let (es_out, _, _) = port::lower_interactive_widgets(es_a11y);
+    assert!(es_out.contains("Tamaño del texto") && es_out.contains("Grande") && es_out.contains("Más grande"), "ES a11y size labels not localized: {}", es_out);
+    assert!(es_out.contains("commandfor=\"click-a11y\""), "native show-modal commandfor missing");
+
+    // 5. R3 & S4: Cross-origin [forms] auto-allowed in CSP form-action; quote-aware form parser handles title="a>b" and data-action!
+    let base = "/tmp/click-test-r2-forms-csp";
+    let _ = std::fs::remove_dir_all(base);
+    std::fs::create_dir_all(&format!("{}/src/pages", base)).unwrap();
+    std::fs::write(&format!("{}/click.toml", base), "name = \"FormsTest\"\nsite_url = \"https://demo.pages.dev\"\n\n[forms]\ndefault = \"https://api.example.org/submit\"\n").unwrap();
+    std::fs::write(
+        &format!("{}/src/pages/index.click", base),
+        "---\ntitle = \"F\"\n---\n<!doctype html><html lang=\"en\"><head><title>F</title></head><body><main>\
+<form title=\"a>b\" data-action=\"keep\"><input id=\"my-field\" type=\"text\"/><input type=\"file\" name=\"cv\"/><button type=\"submit\" disabled>Go</button></form>\
+<form action=\"/existing\"><button type=\"submit\" disabled>StayDisabled</button></form>\
+</main></body></html>"
+    ).unwrap();
+    let _ = builder::build_site(base, false).expect("build must succeed");
+    let built = std::fs::read_to_string(&format!("{}/dist/index.html", base)).unwrap();
+    assert!(built.contains("title=\"a>b\""), "title with > inside quotes must not break: {}", built);
+    assert!(built.contains("action=\"https://api.example.org/submit\""), "data-action must not fool action check: {}", built);
+    assert!(built.contains("enctype=\"multipart/form-data\""), "file input form must get multipart enctype");
+    assert!(built.contains("name=\"my-field\""), "input with id but no name must derive name");
+    assert!(built.contains(">Go</button>"), "mapped form submit must be enabled");
+    assert!(built.contains("disabled>StayDisabled</button>"), "unmapped form submit must stay disabled");
+    let hdrs = std::fs::read_to_string(&format!("{}/dist/_headers", base)).unwrap();
+    assert!(hdrs.contains("form-action 'self' https://api.example.org"), "cross-origin form action must be in CSP: {}", hdrs);
+
+    // 6. R1: security::audit_html flags captured WAF block pages as error
+    let cfg = config::SiteConfig::defaults();
+    let waf_f = security::audit_html("/404.html", "<!doctype html><html lang=\"en\"><head><title>Blocked</title></head><body><main id=\"cf-error-details\">Sorry, you have been blocked</main></body></html>", 120, &cfg);
+    assert!(waf_f.iter().any(|f| f.rule == "waf-block-leak" && f.severity == "error"), "WAF block leak must be flagged");
+
+    let _ = std::fs::remove_dir_all(base);
+}
+
+
+#[test]
+fn test_v030_opus_round3_b1_b2_b3_and_lastmod() {
+    // B1 (R13): a11y dialog supports BOTH :modal ([open]) AND :popover-open, and Close button carries command="close"
+    let a11y = r#"<button data-a11y-open>Options</button><dialog id="a11y-dialog"><div class="a11y-panel"><h2>Options</h2><button data-a11y-close>Close</button></div></dialog>"#;
+    let (a_out, a_css, _) = port::lower_interactive_widgets(a11y);
+    assert!(a_css.contains("#click-a11y:not(:popover-open):not([open]){display:none}"), "dialog must stay visible in :modal [open] state");
+    assert!(a_css.contains("#click-a11y:popover-open,#click-a11y[open]{display:block"), "dialog must display:block in [open] state");
+    assert!(a_out.contains("commandfor=\"click-a11y\" command=\"close\""), "Close button must have command=close");
+
+    // B2 (R4): mobile hero cards get data-open + view() unfan keyframes so labels and links work on mobile
+    let hero = r#"<section><div data-armed=""><ul><li data-in=""><a href="/w"><span>Img</span><span>Label</span></a></li></ul></div></section>"#;
+    let (h_out, h_css, _) = port::lower_interactive_widgets(hero);
+    assert!(h_out.contains("data-armed=\"\" data-open=\"\""), "mobile hero rail must settle open: {}", h_out);
+    assert!(h_css.contains("click-card-unfan") && h_css.contains("click-lbl-unfan"), "mobile unfan view() keyframes missing");
+
+    // B3 (R5): set_mobile_drawer_current transfers active styles AND localized CURRENT badge to target route
+    let drawer = r#"<div id="mnav"><a aria-current="page" href="/about" style="border-color: var(--material-border); background-color: var(--material-panel);"><span style="background-color: var(--accent-primary);"></span><span style="color: var(--text-primary);">About</span><span class="ml-auto text-xs uppercase">Current</span></a><a href="/work" style="border-color: var(--material-border-subtle); background-color: rgba(7,31,45,.36);"><span style="background-color: var(--text-muted);"></span><span style="color: var(--text-secondary);">Work</span></a></div>"#;
+    let moved = port::set_mobile_drawer_current(drawer, "/work");
+    let work_pos = moved.find("href=\"/work\"").unwrap();
+    let work_end = moved[work_pos..].find("</a>").unwrap() + work_pos;
+    let work_seg = &moved[work_pos.saturating_sub(30)..work_end];
+    assert!(work_seg.contains("aria-current=\"page\""), "aria-current not moved to /work: {}", work_seg);
+    assert!(work_seg.contains("Current"), "Current badge not moved to /work: {}", work_seg);
+    assert!(work_seg.contains("var(--text-primary)"), "active text color not moved to /work: {}", work_seg);
+
+    // R10: sitemap <lastmod> extraction
+    let xml = "<urlset><url><loc>https://ex.test/about</loc><lastmod>2026-12-27</lastmod></url></urlset>";
+    let lms = port::parse_sitemap_lastmods(xml, "https://ex.test");
+    assert_eq!(lms.get("/about").map(|x| x.as_str()), Some("2026-12-27"));
 }

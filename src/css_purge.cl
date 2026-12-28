@@ -693,10 +693,21 @@ fn render_items_in_place(items: &[CssItem], ref_corpus: Option<&str>) -> String 
 
 /// Tree-shake and cascade-safely deduplicate CSS against a rendered HTML page.
 pub fn purge_css(css: &str, html: &str) -> String {
+    purge_css_with_keep(css, html, &[])
+}
+
+/// Tree-shake CSS while keeping specified dynamic state class tokens (e.g. scroll-driven states).
+pub fn purge_css_with_keep(css: &str, html: &str, keep_classes: &[String]) -> String {
     if css.trim().is_empty() {
         return String::new();
     }
-    let dom = extract_dom_tokens(html);
+    let mut dom = extract_dom_tokens(html);
+    for kc in keep_classes {
+        let t = kc.trim().trim_start_matches('.');
+        if !t.is_empty() {
+            dom.classes.insert(t.to_string());
+        }
+    }
     let Ok(items) = parse_and_purge_items(css, &dom, 0) else {
         return css.to_string();
     };

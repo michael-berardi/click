@@ -1,5 +1,7 @@
 // Project configuration parser for click.toml with strict safety validation.
 
+use std::collections::HashMap;
+
 #[derive(Clone)]
 pub struct SiteConfig {
     pub name: String,
@@ -8,6 +10,7 @@ pub struct SiteConfig {
     pub public_dir: String,
     pub out_dir: String,
     pub default_lang: String,
+    pub trailing_slash: String,
     pub allow_unsafe_scripts: bool,
     pub inline_css: bool,
     pub purge_css: bool,
@@ -19,6 +22,9 @@ pub struct SiteConfig {
     pub csp_extra_font: String,
     pub csp_extra_style: String,
     pub csp_extra_connect: String,
+    pub csp_extra_media: String,
+    pub csp_extra_form_action: String,
+    pub forms: HashMap<String, String>,
     pub hsts: bool,
     pub hsts_preload: bool,
     pub generate_sitemap: bool,
@@ -35,6 +41,7 @@ impl SiteConfig {
             public_dir: "public".to_string(),
             out_dir: "dist".to_string(),
             default_lang: "en".to_string(),
+            trailing_slash: "always".to_string(),
             allow_unsafe_scripts: false,
             inline_css: true,
             purge_css: true,
@@ -46,6 +53,9 @@ impl SiteConfig {
             csp_extra_font: String::new(),
             csp_extra_style: String::new(),
             csp_extra_connect: String::new(),
+            csp_extra_media: String::new(),
+            csp_extra_form_action: String::new(),
+            forms: HashMap::new(),
             hsts: true,
             hsts_preload: false,
             generate_sitemap: true,
@@ -156,6 +166,12 @@ pub fn load_config_checked(project_dir: &str) -> Result<SiteConfig, String> {
             "build.sitemap" => cfg.generate_sitemap = parse_bool(val.as_str())?,
             "build.robots" => cfg.generate_robots = parse_bool(val.as_str())?,
             "build.cf_headers" => cfg.generate_cf_headers = parse_bool(val.as_str())?,
+            "build.trailing_slash" | "trailing_slash" => {
+                if val != "always" && val != "never" {
+                    return Err(format!("click.toml:{}: trailing_slash must be 'always' or 'never'", ln + 1));
+                }
+                cfg.trailing_slash = val;
+            }
             "security.zero_js" => cfg.allow_unsafe_scripts = !parse_bool(val.as_str())?,
             "security.allow_unsafe_scripts" => cfg.allow_unsafe_scripts = parse_bool(val.as_str())?,
             "security.hsts" => cfg.hsts = parse_bool(val.as_str())?,
@@ -164,6 +180,16 @@ pub fn load_config_checked(project_dir: &str) -> Result<SiteConfig, String> {
             "security.csp_extra_font" => { validate_csp_token("csp_extra_font", val.as_str())?; cfg.csp_extra_font = val; }
             "security.csp_extra_style" => { validate_csp_token("csp_extra_style", val.as_str())?; cfg.csp_extra_style = val; }
             "security.csp_extra_connect" => { validate_csp_token("csp_extra_connect", val.as_str())?; cfg.csp_extra_connect = val; }
+            "security.csp_extra_media" => { validate_csp_token("csp_extra_media", val.as_str())?; cfg.csp_extra_media = val; }
+            "security.csp_extra_form_action" => { validate_csp_token("csp_extra_form_action", val.as_str())?; cfg.csp_extra_form_action = val; }
+            _ if section == "forms" => {
+                let vlow = val.trim().to_ascii_lowercase();
+                if vlow.starts_with("javascript:") || vlow.starts_with("data:") || vlow.starts_with("vbscript:") || val.contains('\r') || val.contains('\n') || val.contains('"') || val.contains('\'') || val.contains('<') {
+                    return Err(format!("click.toml:{}: unsafe form action '{}'", ln + 1, val));
+                }
+                let clean_k = unquote(key);
+                cfg.forms.insert(clean_k, val);
+            }
             _ => return Err(format!("click.toml:{}: unknown config key '{}'", ln + 1, full_key)),
         }
     }

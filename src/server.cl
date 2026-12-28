@@ -254,6 +254,13 @@ pub fn load_route_table(project_dir: &str) -> Result<RouteTable, String> {
             let no_slash = format!("/{}", prefix);
             routes.insert(with_slash, Arc::clone(&entry));
             routes.insert(no_slash, entry);
+        } else if rel != "404.html" && rel.ends_with(".html") {
+            let prefix = rel.strip_suffix(".html").unwrap_or(rel);
+            let no_slash = format!("/{}", prefix);
+            let with_slash = format!("/{}/", prefix);
+            routes.insert(no_slash, Arc::clone(&entry));
+            routes.insert(with_slash, Arc::clone(&entry));
+            routes.insert(url_path, entry);
         } else {
             routes.insert(url_path, entry);
         }

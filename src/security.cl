@@ -314,7 +314,29 @@ pub fn build_csp_ex(cfg: &SiteConfig, https_mode: bool) -> String {
         format!("connect-src 'self' {}", cfg.csp_extra_connect)
     };
     parts.push(connect_src);
-    parts.push("form-action 'self'".to_string());
+    if !cfg.csp_extra_media.is_empty() {
+        parts.push(format!("media-src {}", cfg.csp_extra_media));
+    }
+    let mut fa_tokens: Vec<String> = vec!["'self'".to_string()];
+    if !cfg.csp_extra_form_action.is_empty() {
+        for tok in cfg.csp_extra_form_action.split_whitespace() {
+            if !tok.is_empty() && !fa_tokens.iter().any(|x| x == tok) {
+                fa_tokens.push(tok.to_string());
+            }
+        }
+    }
+    for act in cfg.forms.values() {
+        let a = act.trim();
+        if let Some(scheme_end) = a.find("://") {
+            let rest = &a[scheme_end + 3..];
+            let host_end = rest.find('/').unwrap_or(rest.len());
+            let orig = &a[..scheme_end + 3 + host_end];
+            if (orig.starts_with("https://") || orig.starts_with("http://")) && !fa_tokens.iter().any(|x| x == orig) {
+                fa_tokens.push(orig.to_string());
+            }
+        }
+    }
+    parts.push(format!("form-action {}", fa_tokens.join(" ")));
     parts.push("base-uri 'none'".to_string());
     parts.push("frame-ancestors 'none'".to_string());
     parts.push("object-src 'none'".to_string());
@@ -836,6 +858,13 @@ pub fn audit_markup_asset(route: &str, markup: &str, cfg: &SiteConfig) -> Vec<Au
 /// Full static security + zero-JS + WCAG 2.1 AA + IW10 performance budget audit of compiled HTML.
 pub fn audit_html(route: &str, html: &str, brotli_bytes: usize, cfg: &SiteConfig) -> Vec<AuditFinding> {
     let mut findings = audit_markup_asset(route, html, cfg);
+    if html.contains("cf-error-details") || html.contains("cf-footer-ip") || html.contains("Sorry, you have been blocked") {
+        findings.push(AuditFinding {
+            severity: "error".to_string(),
+            rule: "waf-block-leak".to_string(),
+            message: format!("{}: contains captured WAF block/error page markup", route),
+        });
+    }
     let tags = tokenize_open_tags(html, false);
 
     let mut has_html_lang = false;

@@ -18,7 +18,35 @@
 
 use std::collections::{HashMap, HashSet};
 use std::process::Command;
+use crate::port_render::{self, RenderedCapture};
 use crate::security;
+
+#[derive(Clone)]
+pub struct PortOptions {
+    pub from_url: String,
+    pub routes_csv: String,
+    pub max_pages: usize,
+    pub use_sitemap: bool,
+    pub use_render: bool,
+    pub strict: bool,
+    pub capture_canvas: bool,
+    pub form_action: String,
+}
+
+impl PortOptions {
+    pub fn defaults() -> PortOptions {
+        PortOptions {
+            from_url: String::new(),
+            routes_csv: String::new(),
+            max_pages: 12,
+            use_sitemap: false,
+            use_render: true,
+            strict: false,
+            capture_canvas: false,
+            form_action: String::new(),
+        }
+    }
+}
 
 pub struct PortReport {
     pub framework: String,
@@ -382,6 +410,274 @@ fn extract_attr_value(tag: &str, attr_name: &str) -> String {
     String::new()
 }
 
+
+fn remove_empty_live_sections(html: &str) -> String {
+    let mut s = html.to_string();
+    let mut scan = 0usize;
+    loop {
+        let low = s.to_ascii_lowercase();
+        let Some(rel) = low[scan..].find("<section") else { break; };
+        let start = scan + rel;
+        let Some(gt_rel) = s[start..].find('>') else { break; };
+        let body_s = start + gt_rel + 1;
+        let Some(end_rel) = low[body_s..].find("</section>") else { break; };
+        let end = body_s + end_rel + 10;
+        let open_tag = &s[start..body_s];
+        let inner = &s[body_s..body_s + end_rel];
+        let ol = open_tag.to_ascii_lowercase();
+        let is_live = ol.contains("aria-live=") || (ol.contains("aria-label=") && !ol.contains("class="));
+        if is_live && !inner.contains("<section") && strip_tags_text(inner).trim().is_empty() && !inner.contains("<img") && !inner.contains("<svg") {
+            s = format!("{}{}", &s[..start], &s[end..]);
+            scan = start;
+            continue;
+        }
+        scan = body_s;
+    }
+    s
+}
+
+fn strip_challenge_inputs(html: &str) -> String {
+    let mut out = html.to_string();
+    let mut scan = 0usize;
+    while let Some(rel) = out[scan..].find("cf-chl-widget-") {
+        let pos = scan + rel;
+        if let Some(is_) = out[..pos].rfind("<input") {
+            if let Some(gt) = out[is_..].find('>') {
+                out = format!("{}{}", &out[..is_], &out[is_ + gt + 1..]);
+                scan = is_;
+                continue;
+            }
+        }
+        scan = pos + 14;
+    }
+    out
+}
+
+fn strip_tags_text(html: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for ch in html.chars() {
+        if ch == '<' { in_tag = true; }
+        else if ch == '>' { in_tag = false; }
+        else if !in_tag { out.push(ch); }
+    }
+    out
+}
+
+/// Rewrite site-owned `html[data-a11y-*=...]` rules to pure CSS `html:has(#a11y-...:checked)`
+/// so ported sites retain 100% identical spacing, line-height, underline offset, and contrast filter.
+pub fn rewrite_a11y_css_for_zero_js(css: &str) -> String {
+    let mut out = css.to_string();
+    for (pat, rep) in [
+        ("html[data-a11y-text=\"lg\"]", "html:has(#a11y-size-lg:checked)"),
+        ("html[data-a11y-text='lg']", "html:has(#a11y-size-lg:checked)"),
+        ("html[data-a11y-text=lg]", "html:has(#a11y-size-lg:checked)"),
+        ("html[data-a11y-text=\"xl\"]", "html:has(#a11y-size-xl:checked)"),
+        ("html[data-a11y-text='xl']", "html:has(#a11y-size-xl:checked)"),
+        ("html[data-a11y-text=xl]", "html:has(#a11y-size-xl:checked)"),
+        ("html[data-a11y-contrast=\"high\"]", "html:has(#a11y-contrast:checked)"),
+        ("html[data-a11y-contrast='high']", "html:has(#a11y-contrast:checked)"),
+        ("html[data-a11y-contrast=high]", "html:has(#a11y-contrast:checked)"),
+        ("html[data-a11y-motion=\"reduce\"]", "html:has(#a11y-motion:checked)"),
+        ("html[data-a11y-motion='reduce']", "html:has(#a11y-motion:checked)"),
+        ("html[data-a11y-motion=reduce]", "html:has(#a11y-motion:checked)"),
+        ("html[data-a11y-links=\"underline\"]", "html:has(#a11y-underline:checked)"),
+        ("html[data-a11y-links='underline']", "html:has(#a11y-underline:checked)"),
+        ("html[data-a11y-links=underline]", "html:has(#a11y-underline:checked)"),
+        ("html[data-a11y-spacing=\"wide\"]", "html:has(#a11y-spacing:checked)"),
+        ("html[data-a11y-spacing='wide']", "html:has(#a11y-spacing:checked)"),
+        ("html[data-a11y-spacing=wide]", "html:has(#a11y-spacing:checked)"),
+    ] {
+        out = out.replace(pat, rep);
+    }
+    out
+}
+
+/// When porting without a rendered snapshot, resolve `@media (scripting: enabled|none)` for zero-JS visibility.
+fn resolve_scripting_media_for_zero_js(css: &str) -> String {
+    css.replace("(scripting:enabled)", "(max-width:0px)")
+        .replace("(scripting: enabled)", "(max-width:0px)")
+        .replace("(scripting:none)", "all")
+        .replace("(scripting: none)", "all")
+}
+
+/// Detect whether the source site redirects trailing slashes away (`trailing_slash = "never"`).
+fn detect_trailing_slash(base_origin: &str, routes: &[String]) -> String {
+    let probe_route = routes.iter()
+        .find(|r| r.as_str() != "/" && !r.contains('.'))
+        .cloned()
+        .unwrap_or_else(|| "/about".to_string());
+    let with_slash = format!("{}/{}/", base_origin.trim_end_matches('/'), probe_route.trim_matches('/'));
+    if let Ok(out) = Command::new("curl")
+        .args(["-q", "--globoff", "-sSI", "--max-redirs", "0", "--max-time", "5", with_slash.as_str()])
+        .output()
+    {
+        let hdr = String::from_utf8_lossy(&out.stdout);
+        let first_line = hdr.lines().next().unwrap_or("");
+        if first_line.contains(" 301") || first_line.contains(" 308") || first_line.contains(" 302") {
+            for line in hdr.lines() {
+                let low = line.to_ascii_lowercase();
+                if low.starts_with("location:") {
+                    let loc = line[9..].trim();
+                    let target_no_slash = format!("/{}", probe_route.trim_matches('/'));
+                    if loc == target_no_slash || loc == format!("{}{}", base_origin.trim_end_matches('/'), target_no_slash) {
+                        return "never".to_string();
+                    }
+                }
+            }
+        }
+    }
+    "always".to_string()
+}
+
+/// Validate that a fetched 404 body is a genuine HTTP 404 page and NOT a WAF/challenge block page.
+pub fn is_valid_404_response(http_status: u16, body: &str) -> bool {
+    if http_status != 404 || body.is_empty() {
+        return false;
+    }
+    let low = body.to_ascii_lowercase();
+    if low.contains("cf-error-details")
+        || low.contains("cf-footer-ip")
+        || low.contains("sorry, you have been blocked")
+        || low.contains("attention required! | cloudflare")
+        || low.contains("cdn-cgi/challenge-platform")
+    {
+        return false;
+    }
+    low.contains("<html") || low.contains("<!doctype")
+}
+
+/// Fetch a URL strictly requiring HTTP 404 status and rejecting WAF block/challenge pages.
+fn fetch_text_allow_404(url: &str, expected_origin: &str) -> Option<String> {
+    if !is_http_url(url) || origin_of(url) != expected_origin {
+        return None;
+    }
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-q", "--globoff", "-sS", "--max-redirs", "0",
+        "--max-filesize", "10485760", "--max-time", "10",
+        "-A", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "-w", "\n__CLICK_STATUS__:%{http_code}",
+        url,
+    ]);
+    let out = port_render::run_cmd_timeout(cmd, 15)?;
+    if !out.status.success() || out.stdout.is_empty() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let marker = "\n__CLICK_STATUS__:";
+    let pos = raw.rfind(marker)?;
+    let status_str = raw[pos + marker.len()..].trim();
+    let status: u16 = status_str.parse().ok()?;
+    let body = &raw[..pos];
+    if is_valid_404_response(status, body) {
+        Some(body.to_string())
+    } else {
+        None
+    }
+}
+
+/// Extract per-page head metadata (`og:*`, `twitter:*`, `theme-color`, `robots`, `viewport`,
+/// `hreflang` alternates, `manifest`, icons) and collect same-origin `og:image`/`twitter:image`/`manifest` assets.
+fn extract_page_head_meta(
+    html: &str,
+    base_origin: &str,
+    assets_out: &mut HashSet<String>,
+) -> (Vec<String>, Vec<(String, String)>, String) {
+    let mut head_tags: Vec<String> = Vec::new();
+    let mut alternates: Vec<(String, String)> = Vec::new();
+    let mut viewport_content = String::new();
+    let lower = html.to_ascii_lowercase();
+    let head_end = lower.find("</head>").unwrap_or(html.len());
+    let head_html = &html[..head_end];
+    let head_low = &lower[..head_end];
+
+    let mut pos = 0usize;
+    while let Some(rel) = head_low[pos..].find("<meta") {
+        let s = pos + rel;
+        let Some(gt) = head_html[s..].find('>') else { break; };
+        let tag = &head_html[s..s + gt + 1];
+        let prop = extract_attr_value(tag, "property");
+        let name = extract_attr_value(tag, "name");
+        let content = extract_attr_value(tag, "content");
+        let prop_l = prop.to_ascii_lowercase();
+        let name_l = name.to_ascii_lowercase();
+        if name_l == "viewport" && !content.is_empty() {
+            viewport_content = sanitize_single_line(content.as_str());
+        } else if (prop_l.starts_with("og:") || prop_l.starts_with("article:")) && !content.is_empty() {
+            let mut val = content.clone();
+            if (prop_l == "og:image" || prop_l == "og:image:url" || prop_l == "og:image:secure_url") && !base_origin.is_empty() {
+                if val.starts_with(base_origin) {
+                    let rel_p = strip_query_frag(&val[base_origin.len()..]);
+                    if is_safe_asset_path(rel_p) {
+                        assets_out.insert(rel_p.to_string());
+                    }
+                } else if is_safe_asset_path(strip_query_frag(val.as_str())) {
+                    assets_out.insert(strip_query_frag(val.as_str()).to_string());
+                }
+            }
+            val = sanitize_single_line(security::decode_html_entities(val.as_str()).as_str());
+            head_tags.push(format!(
+                "<meta property=\"{}\" content=\"{}\">",
+                security::escape_html(prop.as_str()),
+                security::escape_html(val.as_str())
+            ));
+        } else if (name_l.starts_with("twitter:") || name_l == "theme-color" || name_l == "robots" || name_l == "author") && !content.is_empty() {
+            if name_l == "twitter:image" && !base_origin.is_empty() {
+                if content.starts_with(base_origin) {
+                    let rel_p = strip_query_frag(&content[base_origin.len()..]);
+                    if is_safe_asset_path(rel_p) {
+                        assets_out.insert(rel_p.to_string());
+                    }
+                } else if is_safe_asset_path(strip_query_frag(content.as_str())) {
+                    assets_out.insert(strip_query_frag(content.as_str()).to_string());
+                }
+            }
+            let dec_c = sanitize_single_line(security::decode_html_entities(content.as_str()).as_str());
+            head_tags.push(format!(
+                "<meta name=\"{}\" content=\"{}\">",
+                security::escape_html(name.as_str()),
+                security::escape_html(dec_c.as_str())
+            ));
+        }
+        pos = s + gt + 1;
+    }
+
+    pos = 0;
+    while let Some(rel) = head_low[pos..].find("<link") {
+        let s = pos + rel;
+        let Some(gt) = head_html[s..].find('>') else { break; };
+        let tag = &head_html[s..s + gt + 1];
+        let rval = extract_attr_value(tag, "rel").to_ascii_lowercase();
+        let href = extract_attr_value(tag, "href");
+        if rval == "alternate" {
+            let hl = extract_attr_value(tag, "hreflang");
+            if !hl.is_empty() && !href.is_empty() && security::is_safe_url(href.as_str()) {
+                let clean_hl = sanitize_attr_token_list(hl.as_str());
+                let clean_href = sanitize_single_line(href.as_str());
+                alternates.push((clean_hl.clone(), clean_href.clone()));
+                head_tags.push(format!(
+                    "<link rel=\"alternate\" hreflang=\"{}\" href=\"{}\">",
+                    security::escape_html(clean_hl.as_str()),
+                    security::escape_html(clean_href.as_str())
+                ));
+            }
+        } else if rval == "manifest" && !href.is_empty() {
+            let clean_href = strip_query_frag(href.as_str());
+            if is_safe_asset_path(clean_href) {
+                assets_out.insert(clean_href.to_string());
+                head_tags.push(format!(
+                    "<link rel=\"manifest\" href=\"{}\">",
+                    security::escape_html(clean_href)
+                ));
+            }
+        }
+        pos = s + gt + 1;
+    }
+
+    (head_tags, alternates, viewport_content)
+}
+
 fn extract_styles_and_links(html: &str, base_origin: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut inline_styles: Vec<String> = Vec::new();
     let mut external_css_refs: Vec<String> = Vec::new();
@@ -460,7 +756,7 @@ fn collect_asset_paths(html: &str, css: &str, out: &mut HashSet<String>) {
             let s = pos + rel + attr.len();
             if let Some(e) = html[s..].find(q) {
                 let raw = strip_query_frag(html[s..s + e].trim());
-                if is_safe_asset_path(raw) && is_asset_ext(raw) {
+                if is_safe_asset_path(raw) && is_asset_ext(raw) && !raw.starts_with("/cdn-cgi/") {
                     out.insert(raw.to_string());
                 }
                 pos = s + e + 1;
@@ -551,11 +847,9 @@ pub fn sanitize_body_html(body_inner: &str) -> (String, usize, usize) {
         .replace("<!--/$-->", "")
         .replace(" data-nimg=\"1\"", "");
 
-    if let Some(ns) = s.find("<section aria-label=\"Notifications alt+T\"") {
-        if let Some(ne) = s[ns..].find("</section>") {
-            s = format!("{}{}", &s[..ns], &s[ns + ne + 10..]);
-        }
-    }
+    s = remove_empty_live_sections(s.as_str());
+    s = strip_challenge_inputs(s.as_str());
+    s = s.replace(" data-open=\"\"", "");
 
     s = strip_unsafe_attrs(s.as_str());
 
@@ -835,122 +1129,495 @@ fn hint_secondary_eager_images(html: &str) -> String {
     out
 }
 
+/// Lower common JS-backed interactive patterns into zero-JS native HTML/CSS equivalents.
+/// When a `RenderedCapture` is provided, uses exact captured DOM/geometry/velocity/styles
+/// rather than guessing or inventing copy.
 pub fn lower_interactive_widgets(html: &str) -> (String, String, usize) {
+    let (h, c, n, _keep) = lower_interactive_widgets_ex(html, None, "/", "");
+    (h, c, n)
+}
+
+fn extract_first_style_val(chunk: &str) -> String {
+    extract_attr_value(chunk, "style")
+}
+
+fn replace_first_style_val(chunk: &str, new_style: &str) -> String {
+    if new_style.is_empty() { return chunk.to_string(); }
+    if let Some(sp) = chunk.find("style=\"") {
+        let vs = sp + 7;
+        if let Some(ve) = chunk[vs..].find('"') {
+            return format!("{}style=\"{}\"{}", &chunk[..sp], new_style, &chunk[vs + ve + 1..]);
+        }
+    }
+    chunk.to_string()
+}
+
+pub fn set_mobile_drawer_current(drawer_html: &str, route: &str) -> String {
+    // Generic active-route highlight transfer for cached per-locale mobile drawers:
+    // extracts the active row's own inline styles + current-page badge from the captured inner-page drawer,
+    // resets the previously active row to the sibling inactive row's styles, and promotes the target route's link.
+    let clean_r = if route == "/" { "/" } else { route.trim_end_matches('/') };
+    let mut out = drawer_html.to_string();
+
+    // Find an inactive nav row (an <a> with >=2 child <span>s and no aria-current="page") to read inactive styles
+    let mut inact_a_style = String::new();
+    let mut inact_s1_style = String::new();
+    let mut inact_s2_style = String::new();
+    {
+        let mut scan = 0usize;
+        while let Some(ar) = out[scan..].find("<a ") {
+            let as_ = scan + ar;
+            let Some(ae_r) = out[as_..].find("</a>") else { break; };
+            let chunk = &out[as_..as_ + ae_r + 4];
+            if !chunk.contains("aria-current=\"page\"") && chunk.matches("<span").count() >= 2 {
+                if let Some(gt) = chunk.find('>') {
+                    inact_a_style = extract_first_style_val(&chunk[..gt + 1]);
+                    let rest = &chunk[gt + 1..];
+                    if let Some(p1) = rest.find("<span") {
+                        if let Some(g1) = rest[p1..].find('>') {
+                            inact_s1_style = extract_first_style_val(&rest[p1..p1 + g1 + 1]);
+                            let r2 = &rest[p1 + g1 + 1..];
+                            if let Some(p2) = r2.find("<span") {
+                                if let Some(g2) = r2[p2..].find('>') {
+                                    inact_s2_style = extract_first_style_val(&r2[p2..p2 + g2 + 1]);
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+            scan = as_ + ae_r + 4;
+        }
+    }
+
+    // Extract active row's styles + badge from the existing aria-current="page" nav row, then reset it to inactive
+    let mut act_a_style = String::new();
+    let mut act_s1_style = String::new();
+    let mut act_s2_style = String::new();
+    let mut badge_html = String::new();
+    if let Some(ac_pos) = out.find("aria-current=\"page\"") {
+        if let Some(a_s) = out[..ac_pos].rfind("<a ") {
+            if let Some(a_e_rel) = out[a_s..].find("</a>") {
+                let a_e = a_s + a_e_rel + 4;
+                let a_chunk = out[a_s..a_e].to_string();
+                if a_chunk.matches("<span").count() >= 2 {
+                    if let Some(gt) = a_chunk.find('>') {
+                        act_a_style = extract_first_style_val(&a_chunk[..gt + 1]);
+                        let mut body = a_chunk[gt + 1..a_chunk.len() - 4].to_string();
+                        if let Some(sp_s) = body.rfind("<span") {
+                            if let Some(sp_e_rel) = body[sp_s..].find("</span>") {
+                                let cand = &body[sp_s..sp_s + sp_e_rel + 7];
+                                if cand.to_ascii_lowercase().contains("uppercase") || cand.contains("ml-auto") {
+                                    badge_html = cand.to_string();
+                                    body = format!("{}{}", &body[..sp_s], &body[sp_s + sp_e_rel + 7..]);
+                                }
+                            }
+                        }
+                        if let Some(p1) = body.find("<span") {
+                            if let Some(g1) = body[p1..].find('>') {
+                                act_s1_style = extract_first_style_val(&body[p1..p1 + g1 + 1]);
+                                let s1_new = replace_first_style_val(&body[p1..p1 + g1 + 1], inact_s1_style.as_str());
+                                body = format!("{}{}{}", &body[..p1], s1_new, &body[p1 + g1 + 1..]);
+                                let after_s1 = p1 + s1_new.len();
+                                if let Some(p2_r) = body[after_s1..].find("<span") {
+                                    let p2 = after_s1 + p2_r;
+                                    if let Some(g2) = body[p2..].find('>') {
+                                        act_s2_style = extract_first_style_val(&body[p2..p2 + g2 + 1]);
+                                        let s2_new = replace_first_style_val(&body[p2..p2 + g2 + 1], inact_s2_style.as_str());
+                                        body = format!("{}{}{}", &body[..p2], s2_new, &body[p2 + g2 + 1..]);
+                                    }
+                                }
+                            }
+                        }
+                        let open_reset = replace_first_style_val(&a_chunk[..gt + 1], inact_a_style.as_str())
+                            .replace(" aria-current=\"page\"", "");
+                        out = format!("{}{}{}{}</a>{}", &out[..a_s], open_reset, body, "", &out[a_e..]);
+                    }
+                }
+            }
+        }
+    }
+    out = out.replace(" aria-current=\"page\"", "");
+
+    // Promote the matching route link (preferring exact match inside nav list; or top-level section prefix match e.g. /work/foo -> /work)
+    let find_link = |doc: &str, target: &str| -> Option<usize> {
+        let needle = format!("href=\"{}\"", target);
+        let mut scan = 0usize;
+        while let Some(r) = doc[scan..].find(needle.as_str()) {
+            let pos = scan + r;
+            if let Some(a_s) = doc[..pos].rfind("<a ") {
+                if let Some(ae) = doc[a_s..].find("</a>") {
+                    if doc[a_s..a_s + ae].matches("<span").count() >= 2 {
+                        return Some(a_s);
+                    }
+                }
+            }
+            scan = pos + needle.len();
+        }
+        // Fallback: first exact href match (e.g. home logo link for /, /es, /zh)
+        doc.find(needle.as_str()).and_then(|p| doc[..p].rfind("<a "))
+    };
+
+    let target_a = find_link(out.as_str(), clean_r).or_else(|| {
+        // For nested routes like /work/foo or /es/work/foo, match parent section nav row
+        let parts: Vec<&str> = clean_r.trim_start_matches('/').split('/').collect();
+        if parts.len() >= 2 {
+            let parent = if parts[0].len() == 2 && parts.len() >= 3 {
+                format!("/{}/{}", parts[0], parts[1])
+            } else {
+                format!("/{}", parts[0])
+            };
+            find_link(out.as_str(), parent.as_str())
+        } else {
+            None
+        }
+    });
+
+    if let Some(a_s) = target_a {
+        if let Some(a_e_rel) = out[a_s..].find("</a>") {
+            let a_e = a_s + a_e_rel + 4;
+            let a_chunk = out[a_s..a_e].to_string();
+            if let Some(gt) = a_chunk.find('>') {
+                let mut open_t = if a_chunk.matches("<span").count() >= 2 && !act_a_style.is_empty() {
+                    replace_first_style_val(&a_chunk[..gt + 1], act_a_style.as_str())
+                } else {
+                    a_chunk[..gt + 1].to_string()
+                };
+                open_t = format!("{} aria-current=\"page\">", &open_t[..open_t.len() - 1]);
+                let mut body = a_chunk[gt + 1..a_chunk.len() - 4].to_string();
+                if body.matches("<span").count() >= 2 {
+                    if !act_s1_style.is_empty() {
+                        if let Some(p1) = body.find("<span") {
+                            if let Some(g1) = body[p1..].find('>') {
+                                let s1_new = replace_first_style_val(&body[p1..p1 + g1 + 1], act_s1_style.as_str());
+                                body = format!("{}{}{}", &body[..p1], s1_new, &body[p1 + g1 + 1..]);
+                                let after_s1 = p1 + s1_new.len();
+                                if !act_s2_style.is_empty() {
+                                    if let Some(p2_r) = body[after_s1..].find("<span") {
+                                        let p2 = after_s1 + p2_r;
+                                        if let Some(g2) = body[p2..].find('>') {
+                                            let s2_new = replace_first_style_val(&body[p2..p2 + g2 + 1], act_s2_style.as_str());
+                                            body = format!("{}{}{}", &body[..p2], s2_new, &body[p2 + g2 + 1..]);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !badge_html.is_empty() {
+                        body.push_str(badge_html.as_str());
+                    }
+                }
+                out = format!("{}{}{}</a>{}", &out[..a_s], open_t, body, &out[a_e..]);
+            }
+        }
+    }
+    out
+}
+
+fn inject_popover_on_drawer(drawer_html: &str, drawer_id: &str) -> String {
+    // Convert root opening tag of captured mobile drawer to native `popover="auto"` and wire its close button.
+    let mut out = drawer_html.to_string();
+    if let Some(gt) = out.find('>') {
+        let open = &out[..gt];
+        let mut new_open = open.to_string();
+        if !open.to_ascii_lowercase().contains("id=") {
+            new_open.push_str(&format!(" id=\"{}\"", drawer_id));
+        }
+        if !open.to_ascii_lowercase().contains("popover") {
+            new_open.push_str(" popover=\"auto\"");
+        }
+        new_open = add_class_to_open_tag(&format!("{}>", new_open), "click-mnav-pop");
+        out = format!("{}{}", new_open, &out[gt + 1..]);
+    }
+    // Wire first `<button` inside drawer as native popover hide trigger
+    if let Some(bs) = out.find("<button") {
+        if let Some(bgt) = out[bs..].find('>') {
+            let btag = &out[bs..bs + bgt];
+            if !btag.to_ascii_lowercase().contains("popovertarget=") {
+                let patched = format!(
+                    "{} popovertarget=\"{}\" popovertargetaction=\"hide\">",
+                    btag, drawer_id
+                );
+                out = format!("{}{}{}", &out[..bs], patched, &out[bs + bgt + 1..]);
+            }
+        }
+    }
+    out
+}
+
+fn lower_accordions_to_details(html: &str, cap: Option<&RenderedCapture>) -> (String, String, usize) {
+    let mut out = html.to_string();
+    let mut count = 0usize;
+    let mut scan = 0usize;
+    let mut panel_map: HashMap<String, String> = HashMap::new();
+    if let Some(c) = cap {
+        for acc in &c.accordions {
+            panel_map.insert(acc.controls_id.clone(), acc.panel_html.clone());
+        }
+    }
+
+    while let Some(b_rel) = out[scan..].find("<button") {
+        let btn_s = scan + b_rel;
+        let Some(gt_rel) = out[btn_s..].find('>') else { break; };
+        let body_s = btn_s + gt_rel + 1;
+        let Some(btn_e_rel) = out[body_s..].find("</button>") else { break; };
+        let btn_e = body_s + btn_e_rel + 9;
+        let open_tag = &out[btn_s..body_s];
+        let ctrl = extract_attr_value(open_tag, "aria-controls");
+        let exp = extract_attr_value(open_tag, "aria-expanded");
+        if ctrl.is_empty() || exp.is_empty() || ctrl.to_ascii_lowercase().contains("menu") || ctrl.to_ascii_lowercase().contains("nav") {
+            scan = btn_e;
+            continue;
+        }
+        let id_pat_dq = format!("id=\"{}\"", ctrl);
+        let id_pat_sq = format!("id='{}'", ctrl);
+        let search_end = port_render::ceil_char_boundary(out.as_str(), (btn_e + 400).min(out.len()));
+        let panel_id_rel = out[btn_e..search_end].find(id_pat_dq.as_str())
+            .or_else(|| out[btn_e..search_end].find(id_pat_sq.as_str()));
+        let Some(pid_rel) = panel_id_rel else {
+            scan = btn_e;
+            continue;
+        };
+        let pid_abs = btn_e + pid_rel;
+        let Some(div_s) = out[btn_e..pid_abs].rfind('<').map(|x| btn_e + x) else {
+            scan = btn_e;
+            continue;
+        };
+        let Some(div_gt) = out[div_s..].find('>') else {
+            scan = btn_e;
+            continue;
+        };
+        let div_open = &out[div_s..div_s + div_gt + 1];
+        let tag_name: String = div_open[1..].chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+        if tag_name.is_empty() {
+            scan = btn_e;
+            continue;
+        }
+        let open_tok = format!("<{}", tag_name);
+        let close_tok = format!("</{}>", tag_name);
+        let mut depth: i32 = 1;
+        let mut cur = div_s + div_gt + 1;
+        let mut div_end = 0usize;
+        while cur < out.len() && depth > 0 {
+            let next_o = out[cur..].find(open_tok.as_str());
+            let next_c = out[cur..].find(close_tok.as_str());
+            match (next_o, next_c) {
+                (Some(o), Some(c)) if o < c => {
+                    let after = cur + o + open_tok.len();
+                    if after < out.len() && matches!(out.as_bytes()[after], b' ' | b'>' | b'\t' | b'\n') {
+                        depth += 1;
+                    }
+                    cur += o + open_tok.len();
+                }
+                (_, Some(c)) => {
+                    depth -= 1;
+                    if depth == 0 {
+                        div_end = cur + c + close_tok.len();
+                        break;
+                    }
+                    cur += c + close_tok.len();
+                }
+                _ => break,
+            }
+        }
+        if div_end == 0 {
+            scan = btn_e;
+            continue;
+        }
+        let btn_cls = sanitize_attr_token_list(extract_attr_value(open_tag, "class").as_str());
+        let btn_inner = &out[body_s..body_s + btn_e_rel];
+        let mut clean_div_open = div_open
+            .replace(" hidden=\"\"", "")
+            .replace(" hidden=\"hidden\"", "")
+            .replace(" hidden=''", "")
+            .replace(" hidden>", ">")
+            .replace(" hidden ", " ");
+        if clean_div_open.is_empty() {
+            clean_div_open = format!("<div id=\"{}\">", security::escape_html(ctrl.as_str()));
+        }
+        let panel_inner = if let Some(captured) = panel_map.get(&ctrl) {
+            if !captured.trim().is_empty() {
+                sanitize_body_html(captured.as_str()).0
+            } else {
+                out[div_s + div_gt + 1..div_end - close_tok.len()].to_string()
+            }
+        } else {
+            out[div_s + div_gt + 1..div_end - close_tok.len()].to_string()
+        };
+        let replacement = format!(
+            "<details class=\"click-acc\"><summary class=\"{} click-acc-sum\">{}</summary>{}{}{}</details>",
+            btn_cls, btn_inner, clean_div_open, panel_inner, close_tok
+        );
+        out = format!("{}{}{}", &out[..btn_s], replacement, &out[div_end..]);
+        scan = btn_s + replacement.len();
+        count += 1;
+    }
+
+    let css = if count > 0 {
+        ".click-acc-sum{list-style:none;cursor:pointer}.click-acc-sum::-webkit-details-marker{display:none}.click-acc[open] > .click-acc-sum svg{transform:rotate(180deg);transition:transform .2s ease}\n".to_string()
+    } else {
+        String::new()
+    };
+    (out, css, count)
+}
+
+fn lower_interactive_widgets_ex(
+    html: &str,
+    cap_opt: Option<&RenderedCapture>,
+    route: &str,
+    canvas_video_html: &str,
+) -> (String, String, usize, Vec<String>) {
     let mut out = html.to_string();
     let mut extra_css = String::new();
     let mut count: usize = 0;
+    let mut css_keep: Vec<String> = Vec::new();
 
-    // 1. Accessibility Options triggers (`data-a11y-open`) + `<dialog id="a11y-dialog">` -> pure CSS checkbox + <form> WCAG 2.1 AA dialog (0 B JS, zero scroll jump)
+    // 1. Accessibility Options modal -> Native <button popovertarget="click-a11y"> + <dialog id="click-a11y" popover="auto" class="a11y-dialog">
+    // Preserves real <button> semantics, native Escape-to-close, native ::backdrop, and site's own CSS!
     if out.contains("data-a11y-open") {
+        let mut dlg_title = "Accessibility Options".to_string();
+        let mut close_txt = "Close".to_string();
+        let mut sz_lbl = "Text size".to_string();
+        let mut sz_n = "Normal".to_string();
+        let mut sz_l = "Large".to_string();
+        let mut sz_x = "Larger".to_string();
+        let mut hc_txt = "High contrast".to_string();
+        let mut rm_txt = "Reduce motion".to_string();
+        let mut ul_txt = "Underline links".to_string();
+        let mut sp_txt = "Readable spacing".to_string();
+        let mut rs_txt = "Reset to defaults".to_string();
+        let mut stmt_href = "/accessibility".to_string();
+        let mut stmt_txt = "Accessibility statement".to_string();
+
+        if let Some(ds) = out.find("<dialog") {
+            if let Some(de_rel) = out[ds..].find("</dialog>") {
+                let de = ds + de_rel + 9;
+                let dlg = &out[ds..de];
+                if dlg.contains("a11y") {
+                    let t = extract_tag_inner(dlg, "<h2", "</h2>");
+                    let t_plain = strip_tags_text(t.as_str());
+                    if !t_plain.trim().is_empty() { dlg_title = t_plain.trim().to_string(); }
+                    let mut sp_pos = 0usize;
+                    while let Some(rel) = dlg[sp_pos..].find("<button") {
+                        let s = sp_pos + rel;
+                        let Some(gt) = dlg[s..].find('>') else { break; };
+                        let b = s + gt + 1;
+                        let Some(e_rel) = dlg[b..].find("</button>") else { break; };
+                        let tag = &dlg[s..b];
+                        let body = dlg[b..b + e_rel].trim();
+                        let label_txt = extract_tag_inner(body, "<span", "</span>");
+                        let clean_lbl = if !label_txt.is_empty() && !label_txt.contains('<') { label_txt.trim() } else { body };
+                        if tag.contains("data-a11y-close") && !clean_lbl.is_empty() && !clean_lbl.contains('<') { close_txt = clean_lbl.to_string(); }
+                        else if tag.contains("data-a11y-text=\"normal\"") || tag.contains("data-a11y-text-btn=\"normal\"") { sz_n = clean_lbl.to_string(); }
+                        else if tag.contains("data-a11y-text=\"lg\"") || tag.contains("data-a11y-text-btn=\"lg\"") { sz_l = clean_lbl.to_string(); }
+                        else if tag.contains("data-a11y-text=\"xl\"") || tag.contains("data-a11y-text-btn=\"xl\"") { sz_x = clean_lbl.to_string(); }
+                        else if tag.contains("data-a11y-toggle=\"contrast\"") { hc_txt = clean_lbl.to_string(); }
+                        else if tag.contains("data-a11y-toggle=\"motion\"") { rm_txt = clean_lbl.to_string(); }
+                        else if tag.contains("data-a11y-toggle=\"links\"") { ul_txt = clean_lbl.to_string(); }
+                        else if tag.contains("data-a11y-toggle=\"spacing\"") { sp_txt = clean_lbl.to_string(); }
+                        else if tag.contains("data-a11y-reset") && !clean_lbl.is_empty() && !clean_lbl.contains('<') { rs_txt = clean_lbl.to_string(); }
+                        sp_pos = b + e_rel + 9;
+                    }
+                    let legend_t = extract_tag_inner(dlg, "<legend", "</legend>");
+                    if !legend_t.trim().is_empty() && !legend_t.contains('<') {
+                        sz_lbl = legend_t.trim().to_string();
+                    } else if let Some(sl_p) = dlg.find("a11y-size-label") {
+                        if let Some(gt) = dlg[sl_p..].find('>') {
+                            let bs = sl_p + gt + 1;
+                            if let Some(pe) = dlg[bs..].find("</") {
+                                let pt = strip_tags_text(&dlg[bs..bs + pe]);
+                                if !pt.trim().is_empty() { sz_lbl = pt.trim().to_string(); }
+                            }
+                        }
+                    }
+                    if let Some(ap) = dlg.find("<a ") {
+                        if let Some(agt) = dlg[ap..].find('>') {
+                            let atag = &dlg[ap..ap + agt + 1];
+                            let h = extract_attr_value(atag, "href");
+                            if h.starts_with('/') && !h.starts_with("//") && security::is_safe_url(h.as_str()) {
+                                stmt_href = h;
+                            }
+                            if let Some(ae) = dlg[ap + agt + 1..].find("</a>") {
+                                let at = dlg[ap + agt + 1..ap + agt + 1 + ae].trim();
+                                if !at.is_empty() && !at.contains('<') { stmt_txt = at.to_string(); }
+                            }
+                        }
+                    }
+                    out = format!("{}{}", &out[..ds], &out[de..]);
+                }
+            }
+        }
+
+        // Convert every `data-a11y-open` trigger into a REAL native `<button type="button" popovertarget="click-a11y">`
         let mut a11y_triggers: usize = 0;
-        let mut scan: usize = 0;
-        while let Some(rel) = out[scan..].find("data-a11y-open") {
-            let pos = scan + rel;
+        let mut scan = 0usize;
+        while let Some(pos_rel) = out[scan..].find("data-a11y-open") {
+            let pos = scan + pos_rel;
             let Some(btn_s) = out[..pos].rfind("<button") else {
                 scan = pos + 14;
                 continue;
             };
             let Some(gt_rel) = out[btn_s..].find('>') else { break; };
             let body_s = btn_s + gt_rel + 1;
-            if pos >= body_s {
-                scan = pos + 14;
-                continue;
-            }
             let Some(btn_e_rel) = out[body_s..].find("</button>") else { break; };
             let btn_e = body_s + btn_e_rel + 9;
             let open_tag = &out[btn_s..body_s];
-            let inner = &out[body_s..body_s + btn_e_rel];
             let cls = sanitize_attr_token_list(extract_attr_value(open_tag, "class").as_str());
-            let clean_txt = escape_click_text(inner);
-            let lbl_text = if clean_txt.is_empty() { "Accessibility Options".to_string() } else { clean_txt };
-            let replacement = format!(
-                "<label for=\"click-a11y-open\" class=\"{} cursor-pointer\" role=\"button\" tabindex=\"0\">{}</label>",
-                cls, lbl_text
+            let inner = sanitize_widget_fragment(&out[body_s..body_s + btn_e_rel], &["</button>"]);
+            let repl = format!(
+                "<button type=\"button\" popovertarget=\"click-a11y\" commandfor=\"click-a11y\" command=\"show-modal\" class=\"{}\">{}</button>",
+                cls, inner
             );
-            out = format!("{}{}{}", &out[..btn_s], replacement, &out[btn_e..]);
-            scan = btn_s + replacement.len();
+            out = format!("{}{}{}", &out[..btn_s], repl, &out[btn_e..]);
+            scan = btn_s + repl.len();
             a11y_triggers += 1;
         }
-
         if a11y_triggers > 0 {
-            let mut title_txt = "Accessibility Options".to_string();
-            let mut close_txt = "Close".to_string();
-            let mut size_lbl = "Text size".to_string();
-            let mut sz_norm = "Normal".to_string();
-            let mut sz_lg = "Large".to_string();
-            let mut sz_xl = "Larger".to_string();
-            let mut sw_contrast = "High contrast".to_string();
-            let mut sw_motion = "Reduce motion".to_string();
-            let mut sw_links = "Underline links".to_string();
-            let mut sw_spacing = "Readable spacing".to_string();
-            let mut reset_txt = "Reset to defaults".to_string();
-            let mut stmt_href = "/accessibility".to_string();
-            let mut stmt_txt = "Accessibility statement".to_string();
-
-            if let Some(d_pos) = out.find("<dialog id=\"a11y-dialog\"") {
-                if let Some(d_gt) = out[d_pos..].find('>') {
-                    let d_body = d_pos + d_gt + 1;
-                    if let Some(d_end_rel) = out[d_body..].find("</dialog>") {
-                        let d_end = d_body + d_end_rel + 9;
-                        let d_html = out[d_pos..d_end].to_string();
-                        let t = extract_inner_between(d_html.as_str(), "id=\"a11y-dialog-title\"", "</h2>");
-                        if !t.is_empty() { title_txt = t; }
-                        close_txt = extract_a11y_btn_label(d_html.as_str(), "data-a11y-close", "Close");
-                        let sl = extract_inner_between(d_html.as_str(), "id=\"a11y-size-label\"", "</p>");
-                        if !sl.is_empty() { size_lbl = sl; }
-                        sz_norm = extract_a11y_btn_label(d_html.as_str(), "data-a11y-text-btn=\"normal\"", "Normal");
-                        sz_lg = extract_a11y_btn_label(d_html.as_str(), "data-a11y-text-btn=\"lg\"", "Large");
-                        sz_xl = extract_a11y_btn_label(d_html.as_str(), "data-a11y-text-btn=\"xl\"", "Larger");
-                        sw_contrast = extract_a11y_toggle_label(d_html.as_str(), "contrast", "High contrast");
-                        sw_motion = extract_a11y_toggle_label(d_html.as_str(), "motion", "Reduce motion");
-                        sw_links = extract_a11y_toggle_label(d_html.as_str(), "links", "Underline links");
-                        sw_spacing = extract_a11y_toggle_label(d_html.as_str(), "spacing", "Readable spacing");
-                        reset_txt = extract_a11y_btn_label(d_html.as_str(), "data-a11y-reset", "Reset to defaults");
-                        if let Some(ap) = d_html.find("class=\"a11y-link\"") {
-                            if let Some(a_s) = d_html[..ap].rfind("<a ") {
-                                if let Some(a_gt) = d_html[a_s..].find('>') {
-                                    let a_body = a_s + a_gt + 1;
-                                    if let Some(a_e_rel) = d_html[a_body..].find("</a>") {
-                                        let href = extract_attr_value(&d_html[a_s..a_body], "href");
-                                        if is_safe_asset_path(href.as_str()) {
-                                            stmt_href = href;
-                                        }
-                                        let txt = strip_tags_plain(&d_html[a_body..a_body + a_e_rel]);
-                                        if !txt.is_empty() { stmt_txt = txt; }
-                                    }
-                                }
-                            }
-                        }
-                        out = format!("{}{}", &out[..d_pos], &out[d_end..]);
-                    }
-                }
-            }
-
             let a11y_modal_html = format!(
-                "<input type=\"checkbox\" id=\"click-a11y-open\" class=\"sr-only\" aria-label=\"{}\"/><div id=\"click-a11y-dialog\" class=\"click-a11y-modal\" role=\"dialog\" aria-modal=\"true\" aria-labelledby=\"click-a11y-title\"><label for=\"click-a11y-open\" class=\"click-a11y-backdrop\"><span class=\"sr-only\">{}</span></label><form class=\"a11y-dialog click-a11y-form\" action=\"#\"><input type=\"radio\" name=\"click-a11y-size\" id=\"a11y-size-normal\" class=\"sr-only\" checked/><input type=\"radio\" name=\"click-a11y-size\" id=\"a11y-size-lg\" class=\"sr-only\"/><input type=\"radio\" name=\"click-a11y-size\" id=\"a11y-size-xl\" class=\"sr-only\"/><input type=\"checkbox\" id=\"a11y-contrast\" class=\"sr-only\"/><input type=\"checkbox\" id=\"a11y-motion\" class=\"sr-only\"/><input type=\"checkbox\" id=\"a11y-underline\" class=\"sr-only\"/><input type=\"checkbox\" id=\"a11y-spacing\" class=\"sr-only\"/><div class=\"a11y-panel\"><div class=\"a11y-row\"><h2 id=\"click-a11y-title\">{}</h2><label for=\"click-a11y-open\" class=\"a11y-btn click-a11y-close\" role=\"button\" tabindex=\"0\">{}</label></div><div role=\"group\" aria-labelledby=\"click-a11y-size-label\"><p id=\"click-a11y-size-label\">{}</p><div class=\"a11y-sizes\"><label for=\"a11y-size-normal\" class=\"a11y-btn click-a11y-sz-normal\">{}</label><label for=\"a11y-size-lg\" class=\"a11y-btn click-a11y-sz-lg\">{}</label><label for=\"a11y-size-xl\" class=\"a11y-btn click-a11y-sz-xl\">{}</label></div></div><label for=\"a11y-contrast\" class=\"a11y-switch click-a11y-sw-contrast\"><span>{}</span><span class=\"a11y-knob\" aria-hidden=\"true\"></span></label><label for=\"a11y-motion\" class=\"a11y-switch click-a11y-sw-motion\"><span>{}</span><span class=\"a11y-knob\" aria-hidden=\"true\"></span></label><label for=\"a11y-underline\" class=\"a11y-switch click-a11y-sw-underline\"><span>{}</span><span class=\"a11y-knob\" aria-hidden=\"true\"></span></label><label for=\"a11y-spacing\" class=\"a11y-switch click-a11y-sw-spacing\"><span>{}</span><span class=\"a11y-knob\" aria-hidden=\"true\"></span></label><div class=\"a11y-row\"><button type=\"reset\" class=\"a11y-btn\">{}</button><a class=\"a11y-link\" href=\"{}\">{}</a></div></div></form></div>",
-                escape_click_text(title_txt.as_str()),
+                "<dialog id=\"click-a11y\" popover=\"auto\" class=\"a11y-dialog\" aria-labelledby=\"click-a11y-title\">\
+<form class=\"a11y-panel\" data-click-no-form-rewrite=\"1\">\
+<input type=\"radio\" name=\"click_a11y_sz\" id=\"a11y-size-normal\" class=\"sr-only\" checked/>\
+<input type=\"radio\" name=\"click_a11y_sz\" id=\"a11y-size-lg\" class=\"sr-only\"/>\
+<input type=\"radio\" name=\"click_a11y_sz\" id=\"a11y-size-xl\" class=\"sr-only\"/>\
+<input type=\"checkbox\" id=\"a11y-contrast\" class=\"sr-only\"/>\
+<input type=\"checkbox\" id=\"a11y-motion\" class=\"sr-only\"/>\
+<input type=\"checkbox\" id=\"a11y-underline\" class=\"sr-only\"/>\
+<input type=\"checkbox\" id=\"a11y-spacing\" class=\"sr-only\"/>\
+<div class=\"a11y-row\"><h2 id=\"click-a11y-title\">{}</h2><button type=\"button\" popovertarget=\"click-a11y\" popovertargetaction=\"hide\" commandfor=\"click-a11y\" command=\"close\" class=\"a11y-btn\">{}</button></div>\
+<fieldset><legend>{}</legend><div class=\"a11y-sizes\">\
+<label for=\"a11y-size-normal\" class=\"a11y-btn click-a11y-sz-normal\">{}</label>\
+<label for=\"a11y-size-lg\" class=\"a11y-btn click-a11y-sz-lg\">{}</label>\
+<label for=\"a11y-size-xl\" class=\"a11y-btn click-a11y-sz-xl\">{}</label>\
+</div></fieldset>\
+<label for=\"a11y-contrast\" class=\"a11y-switch click-a11y-sw-contrast\"><span>{}</span><span class=\"a11y-knob\" aria-hidden=\"true\"></span></label>\
+<label for=\"a11y-motion\" class=\"a11y-switch click-a11y-sw-motion\"><span>{}</span><span class=\"a11y-knob\" aria-hidden=\"true\"></span></label>\
+<label for=\"a11y-underline\" class=\"a11y-switch click-a11y-sw-underline\"><span>{}</span><span class=\"a11y-knob\" aria-hidden=\"true\"></span></label>\
+<label for=\"a11y-spacing\" class=\"a11y-switch click-a11y-sw-spacing\"><span>{}</span><span class=\"a11y-knob\" aria-hidden=\"true\"></span></label>\
+<div class=\"a11y-row\"><button type=\"reset\" class=\"a11y-btn\">{}</button><a class=\"a11y-link\" href=\"{}\">{}</a></div>\
+</form></dialog>",
+                escape_click_text(dlg_title.as_str()),
                 escape_click_text(close_txt.as_str()),
-                escape_click_text(title_txt.as_str()),
-                escape_click_text(close_txt.as_str()),
-                escape_click_text(size_lbl.as_str()),
-                escape_click_text(sz_norm.as_str()),
-                escape_click_text(sz_lg.as_str()),
-                escape_click_text(sz_xl.as_str()),
-                escape_click_text(sw_contrast.as_str()),
-                escape_click_text(sw_motion.as_str()),
-                escape_click_text(sw_links.as_str()),
-                escape_click_text(sw_spacing.as_str()),
-                escape_click_text(reset_txt.as_str()),
+                escape_click_text(sz_lbl.as_str()),
+                escape_click_text(sz_n.as_str()),
+                escape_click_text(sz_l.as_str()),
+                escape_click_text(sz_x.as_str()),
+                escape_click_text(hc_txt.as_str()),
+                escape_click_text(rm_txt.as_str()),
+                escape_click_text(ul_txt.as_str()),
+                escape_click_text(sp_txt.as_str()),
+                escape_click_text(rs_txt.as_str()),
                 security::escape_html(stmt_href.as_str()).replace('{', "&#123;"),
                 escape_click_text(stmt_txt.as_str())
             );
             out.push_str(a11y_modal_html.as_str());
-            extra_css.push_str(A11Y_ZERO_JS_DIALOG_CSS);
+            extra_css.push_str(A11Y_POPOVER_ZERO_JS_CSS);
             count += a11y_triggers;
         }
     }
 
-    // 2. Generic marquee pause button -> insert checkbox BEFORE marquee track inside parent row + swap Pause/Play SVG (0 B JS)
+    // 2. Generic marquee pause button -> Exact measured stride & velocity (0px jump, exact px/s, localized label)
     {
         let mut scan = 0usize;
         while let Some(b_rel) = out[scan..].find("<button") {
@@ -960,21 +1627,30 @@ pub fn lower_interactive_widgets(html: &str) -> (String, String, usize) {
             let Some(btn_e_rel) = out[body_s..].find("</button>") else { break; };
             let btn_e = body_s + btn_e_rel + 9;
             let open_tag = &out[btn_s..body_s];
-            let al = extract_attr_value(open_tag, "aria-label").to_ascii_lowercase();
+            let al_orig = extract_attr_value(open_tag, "aria-label");
+            let al = al_orig.to_ascii_lowercase();
             let cls_raw_l = extract_attr_value(open_tag, "class").to_ascii_lowercase();
             let is_mq_pause = (al.contains("pause") && (al.contains("scroll") || al.contains("marquee") || al.contains("list")))
                 || al.contains("pausar")
                 || al.contains("暂停")
-                || cls_raw_l.split_whitespace().any(|c| c == "cm-pause" || c.contains("marquee-pause"));
+                || cls_raw_l.split_whitespace().any(|c| c.contains("pause"));
             if is_mq_pause {
                 let cls = sanitize_attr_token_list(extract_attr_value(open_tag, "class").as_str());
                 let inner = sanitize_widget_fragment(&out[body_s..body_s + btn_e_rel], &["</label>", "</span>"]);
                 let play_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><polygon points=\"6 3 20 12 6 21 6 3\"></polygon></svg>";
+                let effective_lbl = if let Some(c) = cap_opt {
+                    if !c.mq_pause_label.is_empty() { c.mq_pause_label.clone() } else if !al_orig.is_empty() { al_orig.clone() } else { "Pause scrolling".to_string() }
+                } else if !al_orig.is_empty() {
+                    al_orig.clone()
+                } else {
+                    "Pause scrolling".to_string()
+                };
+                let safe_lbl = escape_click_text(effective_lbl.as_str());
                 let lbl = format!(
-                    "<label for=\"click-marquee-pause\" class=\"{} click-mq-btn\" title=\"Pause or resume scrolling\" role=\"button\" tabindex=\"0\"><span class=\"sr-only\">Pause or resume scrolling</span><span class=\"click-mq-ico-pause\">{}</span><span class=\"click-mq-ico-play\" aria-hidden=\"true\">{}</span></label>",
-                    cls, inner, play_svg
+                    "<label for=\"click-marquee-pause\" class=\"{} click-mq-btn\" title=\"{}\"><span class=\"sr-only\">{}</span><span class=\"click-mq-ico-pause\">{}</span><span class=\"click-mq-ico-play\" aria-hidden=\"true\">{}</span></label>",
+                    cls, safe_lbl, safe_lbl, inner, play_svg
                 );
-                let cb_html = "<input type=\"checkbox\" id=\"click-marquee-pause\" class=\"sr-only click-mq-ctl\" aria-label=\"Pause scrolling\"/>";
+                let cb_html = format!("<input type=\"checkbox\" id=\"click-marquee-pause\" class=\"sr-only click-mq-ctl\" aria-label=\"{}\"/>", safe_lbl);
                 if let Some((row_s, row_e)) = find_enclosing_div_open(out.as_str(), btn_s) {
                     let row_open = add_class_to_open_tag(&out[row_s..row_e], "click-mq-row");
                     let between = out[row_e..btn_s].to_string();
@@ -983,7 +1659,40 @@ pub fn lower_interactive_widgets(html: &str) -> (String, String, usize) {
                 } else {
                     out = format!("{}{}{}{}", &out[..btn_s], cb_html, lbl, &out[btn_e..]);
                 }
-                extra_css.push_str(MARQUEE_ZERO_JS_CSS);
+                // Compute exact pixel stride & duration from rendered capture (or repeat count fallback)
+                let (d_stride, m_stride, speed) = if let Some(c) = cap_opt {
+                    let sp = if c.mq_speed_px_s > 0.0 { c.mq_speed_px_s } else { 18.0 };
+                    (c.mq_stride_desktop, c.mq_stride_mobile, sp)
+                } else {
+                    (0.0, 0.0, 18.0)
+                };
+                if d_stride > 40.0 {
+                    let d_dur = d_stride / speed;
+                    extra_css.push_str(&format!(
+                        "@keyframes click-mq-scroll{{0%{{transform:translate3d(0,0,0)}}100%{{transform:translate3d(-{:.2}px,0,0)}}}}\n\
+.click-mq-row > div > div:first-child,#click-marquee-pause ~ div > div:first-child{{animation:click-mq-scroll {:.2}s linear infinite;will-change:transform}}\n",
+                        d_stride, d_dur
+                    ));
+                    if m_stride > 40.0 && (m_stride - d_stride).abs() > 2.0 {
+                        let m_dur = m_stride / speed;
+                        extra_css.push_str(&format!(
+                            "@media (max-width:767px){{@keyframes click-mq-scroll-m{{0%{{transform:translate3d(0,0,0)}}100%{{transform:translate3d(-{:.2}px,0,0)}}}}.click-mq-row > div > div:first-child,#click-marquee-pause ~ div > div:first-child{{animation-name:click-mq-scroll-m;animation-duration:{:.2}s}}}}\n",
+                            m_stride, m_dur
+                        ));
+                    }
+                } else {
+                    // Fallback when --no-render: count repeated aria-hidden tracks (3 copies -> -33.3333%, 2 -> -50%)
+                    let aria_copies = out.matches("aria-hidden=\"true\"").count().min(3);
+                    let pct = if aria_copies >= 2 { "-33.333333%" } else { "-50%" };
+                    let dur = if aria_copies >= 2 { "190s" } else { "95s" };
+                    extra_css.push_str(&format!(
+                        "@keyframes click-mq-scroll{{0%{{transform:translate3d(0,0,0)}}100%{{transform:translate3d({},0,0)}}}}\n\
+.click-mq-row > div > div:first-child,#click-marquee-pause ~ div > div:first-child{{animation:click-mq-scroll {} linear infinite;will-change:transform}}\n",
+                        pct, dur
+                    ));
+                }
+                // Pause strictly on rail hover/focus-within (NOT pause-button hover), no fake accent color override
+                extra_css.push_str(MARQUEE_CONTROLS_ZERO_JS_CSS);
                 count += 1;
                 break;
             }
@@ -991,217 +1700,170 @@ pub fn lower_interactive_widgets(html: &str) -> (String, String, usize) {
         }
     }
 
-    // 3. Tablist widget (`role="tablist"` + `role="tab"` + `aria-controls`) -> pure CSS radio tabs + dynamic captions (0 B JS)
-    if out.contains("role=\"tablist\"") && out.contains("role=\"tab\"") {
-        if let Some(tl_pos) = out.find("role=\"tablist\"") {
-            if let Some(tl_open) = out[..tl_pos].rfind("<div") {
-                if let Some(tl_gt) = out[tl_open..].find('>') {
-                    let tl_body = tl_open + tl_gt + 1;
-                    if let Some(tl_close_rel) = out[tl_body..].find("</div>") {
-                        let tl_end = tl_body + tl_close_rel + 6;
-                        let tablist_html = out[tl_open..tl_end].to_string();
-                        let mut tabs: Vec<(String, String, String, String)> = Vec::new();
-                        let mut p = 0;
-                        while let Some(b_rel) = tablist_html[p..].find("<button") {
-                            let bs = p + b_rel;
-                            let Some(gt_rel) = tablist_html[bs..].find('>') else { break; };
-                            let body_s = bs + gt_rel + 1;
-                            let Some(be_rel) = tablist_html[body_s..].find("</button>") else { break; };
-                            let open_tag = &tablist_html[bs..body_s];
-                            let label_txt = strip_tags_plain(&tablist_html[body_s..body_s + be_rel]);
-                            let tid = extract_attr_value(open_tag, "id");
-                            let ctrl = sanitize_attr_token_list(extract_attr_value(open_tag, "aria-controls").as_str());
-                            let cls = sanitize_attr_token_list(extract_attr_value(open_tag, "class").as_str());
-                            if !ctrl.is_empty() && ctrl.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
-                                tabs.push((tid, ctrl, cls, label_txt));
-                            }
-                            p = body_s + be_rel + 9;
-                        }
-                        if tabs.len() >= 2 {
-                            let mut radios = String::new();
-                            let mut labels_html = String::new();
-                            let tl_head = &tablist_html[..tl_gt + 1];
-                            let tl_cls = sanitize_attr_token_list(extract_attr_value(tl_head, "class").as_str());
-                            let tl_aria = escape_click_text(extract_attr_value(tl_head, "aria-label").as_str());
-                            labels_html.push_str(&format!("<div role=\"radiogroup\" aria-label=\"{}\" class=\"{}\">", tl_aria, tl_cls));
+    // 3. Generic ARIA Tablists (`role="tablist"`) -> Pure CSS radio tabs using EXACT captured states (zero invented captions!)
+    {
+        let mut tab_group_idx: usize = 0;
+        let mut search_from: usize = 0;
+        while let Some(tl_rel) = out[search_from..].find("role=\"tablist\"") {
+            let tl_attr = search_from + tl_rel;
+            let Some(tl_open_s) = out[..tl_attr].rfind('<') else { break; };
+            let Some(tl_gt) = out[tl_open_s..].find('>') else { break; };
+            let tl_body_s = tl_open_s + tl_gt + 1;
+            let Some(tl_end_rel) = out[tl_body_s..].find("</div>") else { break; };
+            let tl_end = tl_body_s + tl_end_rel + 6;
+            let tl_inner = &out[tl_body_s..tl_body_s + tl_end_rel];
 
-                            extra_css.push_str(".click-tab-lbl{cursor:pointer;display:inline-flex;align-items:center;justify-content:center;min-width:44px}\n");
-                            extra_css.push_str(".click-tab-radio ~ * [role=\"tabpanel\"]{opacity:0!important;visibility:hidden!important;pointer-events:none!important;transition:opacity 240ms ease}\n");
-                            extra_css.push_str(".click-tab-radio ~ figure [data-click-exhibit]{opacity:0!important;visibility:hidden!important;pointer-events:none!important;transition:opacity 280ms ease,transform 280ms ease}\n");
-                            extra_css.push_str(".click-cap-stack{display:grid}\n");
-                            extra_css.push_str(".click-cap-stack > [data-click-caption]{grid-area:1/1;opacity:0!important;visibility:hidden!important;pointer-events:none!important;transition:opacity 220ms ease}\n");
+            let mut tabs: Vec<(String, String, String)> = Vec::new();
+            let mut bpos = 0usize;
+            while let Some(br) = tl_inner[bpos..].find("<button") {
+                let bs = bpos + br;
+                let Some(bgt) = tl_inner[bs..].find('>') else { break; };
+                let bb = bs + bgt + 1;
+                let Some(be_rel) = tl_inner[bb..].find("</button>") else { break; };
+                let btag = &tl_inner[bs..bb];
+                let ctrl = extract_attr_value(btag, "aria-controls");
+                let bcls = sanitize_attr_token_list(extract_attr_value(btag, "class").as_str());
+                let blbl = sanitize_widget_fragment(tl_inner[bb..bb + be_rel].trim(), &["</label>"]);
+                if !ctrl.is_empty() {
+                    tabs.push((ctrl, bcls, blbl));
+                }
+                bpos = bb + be_rel + 9;
+            }
+            if tabs.len() < 2 {
+                search_from = tl_end;
+                continue;
+            }
 
-                            for (idx, (_tid, ctrl, cls, label_txt)) in tabs.iter().enumerate() {
-                                let rid = format!("click-tab-radio-{}", idx);
-                                let checked = if idx == 0 { " checked" } else { "" };
-                                let safe_lbl = escape_click_text(label_txt.as_str());
-                                radios.push_str(&format!(
-                                    "<input type=\"radio\" name=\"click-tabs-0\" id=\"{}\" class=\"sr-only click-tab-radio\"{} aria-label=\"{}\"/>",
-                                    rid, checked, safe_lbl
-                                ));
-                                labels_html.push_str(&format!(
-                                    "<label for=\"{}\" class=\"{} click-tab-lbl\" data-tab-idx=\"{}\">{}</label>",
-                                    rid, cls, idx, safe_lbl
-                                ));
-                                extra_css.push_str(&format!(
-                                    "#click-tab-radio-{}:checked ~ [role=\"radiogroup\"] label[for=\"click-tab-radio-{}\"]{{color:var(--text-primary,#f8fafc);border-bottom-color:var(--accent-primary,#0ea5e9);background:transparent}}\n",
-                                    idx, idx
-                                ));
-                                extra_css.push_str(&format!(
-                                    "#click-tab-radio-{}:checked ~ * #{}{{opacity:1!important;visibility:visible!important;pointer-events:auto!important;transform:none!important}}\n",
-                                    idx, ctrl
-                                ));
-                                extra_css.push_str(&format!(
-                                    "#click-tab-radio-{}:checked ~ figure [data-click-exhibit=\"{}\"]{{opacity:1!important;visibility:visible!important;pointer-events:auto!important;transform:none!important}}\n",
-                                    idx, idx
-                                ));
-                                extra_css.push_str(&format!(
-                                    "#click-tab-radio-{}:checked ~ figure [data-click-caption=\"{}\"]{{opacity:1!important;visibility:visible!important;pointer-events:auto!important}}\n",
-                                    idx, idx
-                                ));
-                            }
-                            labels_html.push_str("</div>");
+            let sec_start = out[..tl_open_s].rfind("<section").unwrap_or(tl_open_s);
+            let sec_end = out[tl_end..].find("</section>").map(|x| tl_end + x + 10).unwrap_or(out.len());
+            if sec_start >= tl_open_s || sec_end <= tl_end {
+                search_from = tl_end;
+                continue;
+            }
+            let sec_html = &out[sec_start..sec_end];
+            let Some(sec_gt) = sec_html.find('>') else {
+                search_from = tl_end;
+                continue;
+            };
+            let gid = format!("click-tg-{}", tab_group_idx);
+            let sec_open_new = add_class_to_open_tag(&sec_html[..sec_gt + 1], gid.as_str());
 
-                            let mut after_tl = out[tl_end..].to_string();
+            let mut radios_html = String::new();
+            let mut new_tl = String::new();
+            let tl_open_tag = out[tl_open_s..tl_body_s].replace("role=\"tablist\"", "role=\"group\"");
+            new_tl.push_str(tl_open_tag.as_str());
+            for (ti, (_, bcls, blbl)) in tabs.iter().enumerate() {
+                let rid = format!("{}-{}", gid, ti);
+                let chk = if ti == 0 { " checked" } else { "" };
+                radios_html.push_str(&format!(
+                    "<input type=\"radio\" name=\"{}\" id=\"{}\" class=\"sr-only\"{}/>",
+                    gid, rid, chk
+                ));
+                new_tl.push_str(&format!(
+                    "<label for=\"{}\" class=\"{} click-tab-lbl click-tab-lbl-{}\">{}</label>",
+                    rid, bcls, ti, blbl
+                ));
+            }
+            new_tl.push_str("</div>");
 
-                            let mut panel_info: Vec<(String, String, String)> = Vec::new();
-                            for (_tid, ctrl, _cls, label_txt) in &tabs {
-                                let id_needle = format!("id=\"{}\"", ctrl);
-                                let mut h3_txt = label_txt.clone();
-                                let mut href_val = String::new();
-                                let mut link_txt = String::new();
-                                if let Some(pp) = after_tl.find(id_needle.as_str()) {
-                                    let p_chunk_end = std::cmp::min(after_tl.len(), pp + 1600);
-                                    let mut pe = p_chunk_end;
-                                    while pe < after_tl.len() && !after_tl.is_char_boundary(pe) { pe += 1; }
-                                    let chunk = &after_tl[pp..pe];
-                                    if let Some(hs) = chunk.find("<h3") {
-                                        if let Some(hgt) = chunk[hs..].find('>') {
-                                            let hb = hs + hgt + 1;
-                                            if let Some(he_rel) = chunk[hb..].find("</h3>") {
-                                                let t = strip_tags_plain(&chunk[hb..hb + he_rel]);
-                                                if !t.is_empty() { h3_txt = t; }
-                                            }
-                                        }
-                                    }
-                                    if let Some(as_) = chunk.find("<a ") {
-                                        if let Some(agt) = chunk[as_..].find('>') {
-                                            let ab = as_ + agt + 1;
-                                            if let Some(ae_rel) = chunk[ab..].find("</a>") {
-                                                let atag = &chunk[as_..ab];
-                                                let h = extract_attr_value(atag, "href");
-                                                if is_safe_asset_path(h.as_str()) {
-                                                    href_val = h;
-                                                    link_txt = strip_tags_plain(&chunk[ab..ab + ae_rel]);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                panel_info.push((h3_txt, href_val, link_txt));
-                            }
+            let rel_tl_s = tl_open_s - sec_start;
+            let rel_tl_e = tl_end - sec_start;
+            let mut sec_body = format!(
+                "{}{}{}",
+                &sec_html[sec_gt + 1..rel_tl_s],
+                new_tl,
+                &sec_html[rel_tl_e..sec_html.len() - 10]
+            );
 
-                            if let Some(fig_s) = after_tl.find("<figure") {
-                                if let Some(fig_gt) = after_tl[fig_s..].find('>') {
-                                    let fig_b = fig_s + fig_gt + 1;
-                                    if let Some(fig_e_rel) = after_tl[fig_b..].find("</figure>") {
-                                        let fig_end = fig_b + fig_e_rel + 9;
-                                        let mut fig = after_tl[fig_s..fig_end].to_string();
-                                        let mut ex_idx: usize = 0;
-                                        let mut scan_pos: usize = 0;
-                                        let mut identity_tabs: Vec<usize> = Vec::new();
-                                        while ex_idx < tabs.len() {
-                                            if let Some(da_rel) = fig[scan_pos..].find("data-active=\"") {
-                                                let abs = scan_pos + da_rel;
-                                                let peek_end = std::cmp::min(fig.len(), abs + 450);
-                                                let mut pe = peek_end;
-                                                while pe < fig.len() && !fig.is_char_boundary(pe) { pe += 1; }
-                                                let peek = &fig[abs..pe];
-                                                if peek.contains("identity") && !peek.contains("browser") {
-                                                    identity_tabs.push(ex_idx);
-                                                }
-                                                let tag_ins = format!("data-click-exhibit=\"{}\" ", ex_idx);
-                                                fig = format!("{}{}{}", &fig[..abs], tag_ins, &fig[abs..]);
-                                                scan_pos = abs + tag_ins.len() + 13;
-                                                ex_idx += 1;
-                                            } else {
-                                                break;
-                                            }
-                                        }
-                                        for id_idx in identity_tabs {
-                                            extra_css.push_str(&format!(
-                                                "#click-tab-radio-{}:checked ~ figure [data-identity]{{border-color:color-mix(in srgb,var(--accent-verdant,#6ee87a) 30%,transparent)}}\n",
-                                                id_idx
-                                            ));
-                                        }
-
-                                        if let Some(fc_s) = fig.find("<figcaption") {
-                                            if let Some(fc_gt) = fig[fc_s..].find('>') {
-                                                let fc_b = fc_s + fc_gt + 1;
-                                                if let Some(fc_e_rel) = fig[fc_b..].find("</figcaption>") {
-                                                    let fc_open = &fig[fc_s..fc_b];
-                                                    let fc_cls = sanitize_attr_token_list(extract_attr_value(fc_open, "class").as_str());
-                                                    let fc_inner0 = sanitize_widget_fragment(&fig[fc_b..fc_b + fc_e_rel], &["</figcaption>"]);
-                                                    let mut meta_cls = String::new();
-                                                    if let Some(sp) = fc_inner0.find("<span") {
-                                                        if let Some(sgt) = fc_inner0[sp..].find('>') {
-                                                            meta_cls = sanitize_attr_token_list(extract_attr_value(&fc_inner0[sp..sp + sgt + 1], "class").as_str());
-                                                        }
-                                                    }
-                                                    let mut link_cls = String::new();
-                                                    if let Some(ap) = fc_inner0.find("<a ") {
-                                                        if let Some(agt) = fc_inner0[ap..].find('>') {
-                                                            link_cls = sanitize_attr_token_list(extract_attr_value(&fc_inner0[ap..ap + agt + 1], "class").as_str());
-                                                        }
-                                                    }
-                                                    let arrow_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\" width=\"16\" height=\"16\" class=\"h-4 w-4\" aria-hidden=\"true\"><line x1=\"5\" y1=\"12\" x2=\"19\" y2=\"12\"></line><polyline points=\"12 5 19 12 12 19\"></polyline></svg>";
-                                                    let mut stack = String::from("<div class=\"click-cap-stack\">");
-                                                    stack.push_str(&format!(
-                                                        "<figcaption class=\"{}\" data-click-caption=\"0\">{}</figcaption>",
-                                                        fc_cls, fc_inner0
-                                                    ));
-                                                    for idx in 1..tabs.len() {
-                                                        let (ref h3_txt, ref href_val, ref link_txt) = panel_info[idx];
-                                                        let link_html = if !href_val.is_empty() && !link_txt.is_empty() {
-                                                            format!(
-                                                                "<a class=\"{}\" href=\"{}\">{} {}</a>",
-                                                                link_cls,
-                                                                security::escape_html(href_val.as_str()).replace('{', "&#123;"),
-                                                                escape_click_text(link_txt.as_str()),
-                                                                arrow_svg
-                                                            )
-                                                        } else {
-                                                            String::new()
-                                                        };
-                                                        stack.push_str(&format!(
-                                                            "<figcaption class=\"{}\" data-click-caption=\"{}\"><span class=\"{}\">{}</span>{}</figcaption>",
-                                                            fc_cls,
-                                                            idx,
-                                                            meta_cls,
-                                                            escape_click_text(h3_txt.as_str()),
-                                                            link_html
-                                                        ));
-                                                    }
-                                                    stack.push_str("</div>");
-                                                    fig = format!("{}{}{}", &fig[..fc_s], stack, &fig[fc_b + fc_e_rel + 13..]);
-                                                }
-                                            }
-                                        }
-                                        after_tl = format!("{}{}{}", &after_tl[..fig_s], fig, &after_tl[fig_end..]);
-                                    }
-                                }
-                            }
-                            out = format!("{}{}{}{}", &out[..tl_open], radios, labels_html, after_tl);
-                            out = out.replace(" inert=\"\"", "").replace(" aria-hidden=\"true\" data-active=\"false\"", " data-active=\"false\"");
-                            count += 1;
+            // Unhide static tabpanels (display:none controlled by active radio so inactive tabs add 0px height)
+            for (ti, (ctrl_id, _, _)) in tabs.iter().enumerate() {
+                let id_pat = format!("id=\"{}\"", ctrl_id);
+                if let Some(ip) = sec_body.find(id_pat.as_str()) {
+                    if let Some(div_s) = sec_body[..ip].rfind('<') {
+                        if let Some(div_gt) = sec_body[div_s..].find('>') {
+                            let tag = &sec_body[div_s..div_s + div_gt + 1];
+                            let mut cleaned = tag
+                                .replace(" hidden=\"\"", "")
+                                .replace(" hidden=\"hidden\"", "")
+                                .replace(" hidden>", ">")
+                                .replace(" hidden ", " ");
+                            cleaned = add_class_to_open_tag(cleaned.as_str(), &format!("click-tp click-tp-{}", ti));
+                            sec_body = format!("{}{}{}", &sec_body[..div_s], cleaned, &sec_body[div_s + div_gt + 1..]);
                         }
                     }
                 }
             }
+
+            // Use EXACT captured tab figures & figcaptions when available (ZERO invented copy or site heuristics!)
+            let captured_tabs: Option<&Vec<port_render::CapturedTabState>> = cap_opt
+                .filter(|c| c.tab_states.len() >= tabs.len())
+                .map(|c| &c.tab_states);
+
+            let mut tab_transition = "280ms cubic-bezier(.22,1,.36,1)".to_string();
+            if let Some(ctabs) = captured_tabs {
+                if !ctabs[0].transition.is_empty() {
+                    tab_transition = ctabs[0].transition.clone();
+                }
+                // Replace the section's <figure> with N exact captured figures (only active one displayed)
+                if let Some(fs) = sec_body.find("<figure") {
+                    if let Some(fe_rel) = sec_body[fs..].find("</figure>") {
+                        let fe = fs + fe_rel + 9;
+                        let mut figs_html = String::new();
+                        for (ti, ct) in ctabs.iter().take(tabs.len()).enumerate() {
+                            if ct.figure_html.trim().is_empty() {
+                                continue;
+                            }
+                            let clean_fig_inner = sanitize_body_html(ct.figure_html.as_str()).0;
+                            let fig_cls = sanitize_attr_token_list(ct.figure_class.as_str());
+                            figs_html.push_str(&format!(
+                                "<figure class=\"{} click-fig click-fig-{}\">{}</figure>",
+                                fig_cls, ti, clean_fig_inner
+                            ));
+                        }
+                        if !figs_html.is_empty() {
+                            sec_body = format!("{}{}{}", &sec_body[..fs], figs_html, &sec_body[fe..]);
+                        }
+                    }
+                }
+            }
+
+            let new_sec = format!("{}{}{}</section>", sec_open_new, radios_html, sec_body);
+            out = format!("{}{}{}", &out[..sec_start], new_sec, &out[sec_end..]);
+
+            extra_css.push_str(&format!(
+                ".{g} .click-tab-lbl{{cursor:pointer;display:inline-flex;align-items:center;justify-content:center;min-width:44px;text-align:center}}.{g} .click-tp, .{g} .click-fig{{display:none}}@keyframes click-tab-in{{from{{opacity:0}}to{{opacity:1}}}}\n",
+                g = gid
+            ));
+            let (act_col, act_bg, act_ul) = if let Some(c) = cap_opt {
+                (
+                    if c.tab_active_color.is_empty() { "var(--text-primary)".to_string() } else { c.tab_active_color.replace(';', "").replace('}', "") },
+                    if c.tab_active_bg.is_empty() { "transparent".to_string() } else { c.tab_active_bg.replace(';', "").replace('}', "") },
+                    if c.tab_active_underline.is_empty() { "var(--accent-primary,currentColor)".to_string() } else { c.tab_active_underline.replace(';', "").replace('}', "") },
+                )
+            } else {
+                ("var(--text-primary)".to_string(), "transparent".to_string(), "var(--accent-primary,currentColor)".to_string())
+            };
+            for ti in 0..tabs.len() {
+                extra_css.push_str(&format!(
+                    ".{g}:has(#{g}-{i}:checked) .click-tab-lbl-{i}{{position:relative;color:{ac};background:{ab};box-shadow:inset 0 -2px 0 {au}}}\n\
+.{g}:has(#{g}-{i}:focus-visible) .click-tab-lbl-{i}{{outline:2px solid var(--accent-primary,#35d0ff);outline-offset:2px}}\n\
+.{g}:has(#{g}-{i}:checked) .click-tp-{i}{{display:block;animation:click-tab-in {tr}}}\n\
+.{g}:has(#{g}-{i}:checked) .click-fig-{i}{{display:block;animation:click-tab-in {tr}}}\n",
+                    g = gid,
+                    i = ti,
+                    ac = act_col,
+                    ab = act_bg,
+                    au = act_ul,
+                    tr = tab_transition
+                ));
+            }
+            tab_group_idx += 1;
+            count += 1;
+            search_from = sec_start + new_sec.len();
         }
     }
 
-    // 4. Generic mobile navigation toggle -> clean portal-like checkbox drawer at end of body (0 B JS, preserves exact <nav> link count)
+    // 4. Mobile Navigation Drawer -> Native `<button popovertarget>` + EXACT captured drawer HTML with `popover="auto"`!
     {
         let mut scan = 0usize;
         while let Some(b_rel) = out[scan..].find("<button") {
@@ -1211,79 +1873,75 @@ pub fn lower_interactive_widgets(html: &str) -> (String, String, usize) {
             let Some(btn_e_rel) = out[body_s..].find("</button>") else { break; };
             let btn_e = body_s + btn_e_rel + 9;
             let open_tag = &out[btn_s..body_s];
-            let ctrl = sanitize_attr_token_list(extract_attr_value(open_tag, "aria-controls").as_str());
-            let al = extract_attr_value(open_tag, "aria-label").to_ascii_lowercase();
-            let ctrl_l = ctrl.to_ascii_lowercase();
-            let is_mnav = !ctrl.is_empty()
-                && ctrl.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-                && (al.contains("menu") || al.contains("menú") || al.contains("菜单") || ctrl_l.contains("menu") || ctrl_l.contains("mobile-nav"));
-            if is_mnav {
+            let ctrl_raw = extract_attr_value(open_tag, "aria-controls");
+            let ctrl = sanitize_attr_token_list(ctrl_raw.as_str());
+            let al_orig = extract_attr_value(open_tag, "aria-label");
+            let al = al_orig.to_ascii_lowercase();
+            let is_mob_nav = (!ctrl.is_empty() && (ctrl.to_ascii_lowercase().contains("menu") || ctrl.to_ascii_lowercase().contains("nav")))
+                || (al.contains("navigation") && al.contains("menu"))
+                || al.contains("menú de navegación")
+                || al.contains("导航菜单");
+            if is_mob_nav {
+                let drawer_id = if !ctrl.is_empty() { ctrl.clone() } else { "click-mnav".to_string() };
                 let cls = sanitize_attr_token_list(extract_attr_value(open_tag, "class").as_str());
-                let inner = sanitize_widget_fragment(&out[body_s..body_s + btn_e_rel], &["</label>"]);
-                let mut links: Vec<(String, String)> = Vec::new();
-                let mut lang_links: Vec<(String, String)> = Vec::new();
-                if let Some(nav_s) = out[..btn_s].rfind("<nav") {
-                    let nav_chunk = &out[nav_s..btn_s];
-                    let mut lp = 0;
-                    while let Some(a_rel) = nav_chunk[lp..].find("<a ") {
-                        let as_ = lp + a_rel;
-                        let Some(agt) = nav_chunk[as_..].find('>') else { break; };
-                        let ab = as_ + agt + 1;
-                        let Some(ae_rel) = nav_chunk[ab..].find("</a>") else { break; };
-                        let atag = &nav_chunk[as_..ab];
-                        let href = extract_attr_value(atag, "href");
-                        let raw_txt = nav_chunk[ab..ab + ae_rel].trim();
-                        if href.starts_with('/') && !href.starts_with("//") && href != "/" && security::is_safe_url(href.as_str()) && !raw_txt.is_empty() && !raw_txt.contains('<') {
-                            let safe_txt = escape_click_text(raw_txt);
-                            let atag_l = atag.to_ascii_lowercase();
-                            if atag_l.contains("hreflang=") || atag_l.contains(" lang=") {
-                                lang_links.push((href, safe_txt));
-                            } else {
-                                links.push((href, safe_txt));
+                let inner = sanitize_widget_fragment(&out[body_s..body_s + btn_e_rel], &["</button>"]);
+                let safe_al = if !al_orig.is_empty() {
+                    escape_click_text(al_orig.as_str())
+                } else {
+                    "Open navigation menu".to_string()
+                };
+                // Keep REAL `<button type="button" popovertarget="...">` (Enter/Space/Escape native!)
+                let trigger_btn = format!(
+                    "<button type=\"button\" popovertarget=\"{}\" class=\"{}\" aria-label=\"{}\">{}</button>",
+                    drawer_id, cls, safe_al, inner
+                );
+                let captured_drawer = cap_opt
+                    .map(|c| c.mobile_drawer_html.as_str())
+                    .unwrap_or("");
+                if !captured_drawer.trim().is_empty() {
+                    let clean_d = sanitize_body_html(captured_drawer).0;
+                    let route_d = set_mobile_drawer_current(clean_d.as_str(), route);
+                    let pop_d = inject_popover_on_drawer(route_d.as_str(), drawer_id.as_str());
+                    out = format!("{}{}{}", &out[..btn_s], trigger_btn, &out[btn_e..]);
+                    out.push_str(pop_d.as_str());
+                    extra_css.push_str(MOBILE_NAV_POPOVER_CSS);
+                } else {
+                    // Clean fallback popover drawer when --no-render
+                    let mut links: Vec<(String, String)> = Vec::new();
+                    if let Some(nav_s) = out[..btn_s].rfind("<nav").or_else(|| out[..btn_s].rfind("<header")) {
+                        let nav_chunk = &out[nav_s..btn_s];
+                        let mut lp = 0;
+                        while let Some(a_rel) = nav_chunk[lp..].find("<a ") {
+                            let as_ = lp + a_rel;
+                            let Some(agt) = nav_chunk[as_..].find('>') else { break; };
+                            let ab = as_ + agt + 1;
+                            let Some(ae_rel) = nav_chunk[ab..].find("</a>") else { break; };
+                            let atag = &nav_chunk[as_..ab];
+                            let href = extract_attr_value(atag, "href");
+                            let raw_txt = nav_chunk[ab..ab + ae_rel].trim();
+                            if href.starts_with('/') && !href.starts_with("//") && security::is_safe_url(href.as_str()) && !raw_txt.is_empty() && !raw_txt.contains('<') {
+                                links.push((href, escape_click_text(raw_txt)));
                             }
+                            lp = ab + ae_rel + 4;
                         }
-                        lp = ab + ae_rel + 4;
                     }
-                }
-                let mut primary_links = String::new();
-                let mut cta_html = String::new();
-                let total_links = links.len();
-                for (li, (href, safe_txt)) in links.iter().enumerate() {
-                    let safe_href = security::escape_html(href.as_str()).replace('{', "&#123;");
-                    if total_links >= 2 && li + 1 == total_links && (href.contains("contact") || href.contains("book") || href.contains("start")) {
-                        cta_html = format!(
-                            "<div class=\"click-mnav-foot\"><a href=\"{}\" class=\"btn-gloss click-mnav-cta\">{}</a></div>",
-                            safe_href, safe_txt
-                        );
-                    } else {
-                        primary_links.push_str(&format!(
-                            "<a href=\"{}\" class=\"click-mnav-link\"><span class=\"click-mnav-dot\" aria-hidden=\"true\"></span><span>{}</span></a>",
-                            safe_href, safe_txt
-                        ));
-                    }
-                }
-                if !lang_links.is_empty() {
-                    primary_links.push_str("<div class=\"click-mnav-langs\">");
-                    for (href, safe_txt) in &lang_links {
-                        primary_links.push_str(&format!(
-                            "<a href=\"{}\" class=\"click-mnav-lang\">{}</a>",
+                    let mut list_html = String::new();
+                    for (href, txt) in &links {
+                        list_html.push_str(&format!(
+                            "<a href=\"{}\" class=\"click-mnav-link\">{}</a>",
                             security::escape_html(href.as_str()).replace('{', "&#123;"),
-                            safe_txt
+                            txt
                         ));
                     }
-                    primary_links.push_str("</div>");
+                    let pop_d = format!(
+                        "<div id=\"{}\" popover=\"auto\" class=\"click-mnav-pop click-mnav-fallback lg:hidden\" role=\"dialog\" aria-label=\"{}\"><div class=\"click-mnav-sheet\"><div class=\"click-mnav-top\"><a href=\"/\" class=\"click-mnav-home\">Home</a><button type=\"button\" popovertarget=\"{}\" popovertargetaction=\"hide\" class=\"click-mnav-x\" aria-label=\"Close\">&times;</button></div><div class=\"click-mnav-list\">{}</div></div></div>",
+                        drawer_id, safe_al, drawer_id, list_html
+                    );
+                    out = format!("{}{}{}", &out[..btn_s], trigger_btn, &out[btn_e..]);
+                    out.push_str(pop_d.as_str());
+                    extra_css.push_str(MOBILE_NAV_POPOVER_CSS);
+                    extra_css.push_str(MOBILE_NAV_FALLBACK_CSS);
                 }
-                let trigger_lbl = format!(
-                    "<label for=\"click-mobile-nav\" class=\"{} cursor-pointer\" role=\"button\" tabindex=\"0\"><span class=\"sr-only\">Open navigation menu</span>{}</label>",
-                    cls, inner
-                );
-                let drawer_portal = format!(
-                    "<input type=\"checkbox\" id=\"click-mobile-nav\" class=\"sr-only\" aria-label=\"Toggle navigation menu\"/><div id=\"{}\" class=\"click-mnav-drawer\" role=\"dialog\" aria-modal=\"true\" aria-label=\"Site navigation\"><div class=\"click-mnav-sheet\"><div class=\"click-mnav-top\"><a href=\"/\" class=\"click-mnav-home\">Home</a><label for=\"click-mobile-nav\" class=\"click-mnav-x\" role=\"button\" tabindex=\"0\"><span class=\"sr-only\">Close menu</span>&times;</label></div><div class=\"click-mnav-list\">{}</div>{}</div></div>",
-                    ctrl, primary_links, cta_html
-                );
-                out = format!("{}{}{}", &out[..btn_s], trigger_lbl, &out[btn_e..]);
-                out.push_str(drawer_portal.as_str());
-                extra_css.push_str(MOBILE_NAV_ZERO_JS_CSS);
                 count += 1;
                 break;
             }
@@ -1291,7 +1949,202 @@ pub fn lower_interactive_widgets(html: &str) -> (String, String, usize) {
         }
     }
 
-    // 5. Scroll progress bar (`.scroll-progress`) -> pure CSS Scroll-Driven Animation (0 B JS, 120fps compositor)
+    // 5. Accordions (`button[aria-expanded][aria-controls]`) -> native `<details>/<summary>` (H6)
+    {
+        let (acc_out, acc_css, acc_n) = lower_accordions_to_details(out.as_str(), cap_opt);
+        out = acc_out;
+        extra_css.push_str(acc_css.as_str());
+        count += acc_n;
+    }
+
+    // 6. Scroll-to-form buttons -> native `<a href="#...">` (H6)
+    if let Some(c) = cap_opt {
+        for (btn_txt, target_href) in &c.scroll_to_buttons {
+            let mut scan = 0usize;
+            while let Some(b_rel) = out[scan..].find("<button") {
+                let bs = scan + b_rel;
+                let Some(gt) = out[bs..].find('>') else { break; };
+                let body_s = bs + gt + 1;
+                let Some(be_rel) = out[body_s..].find("</button>") else { break; };
+                let be = body_s + be_rel + 9;
+                let open_tag = &out[bs..body_s];
+                let inner = &out[body_s..body_s + be_rel];
+                let plain = strip_tags_text(inner);
+                let is_submit = open_tag.to_ascii_lowercase().contains("type=\"submit\"");
+                if !is_submit && plain.trim() == btn_txt.as_str() {
+                    let cls = sanitize_attr_token_list(extract_attr_value(open_tag, "class").as_str());
+                    let safe_h = security::escape_html(target_href.as_str()).replace('{', "&#123;");
+                    let link = format!("<a href=\"{}\" class=\"{}\">{}</a>", safe_h, cls, inner);
+                    out = format!("{}{}{}", &out[..bs], link, &out[be..]);
+                    scan = bs + link.len();
+                    count += 1;
+                    continue;
+                }
+                scan = be;
+            }
+        }
+    }
+
+    // 7. Scrolled Header -> pure CSS Scroll-Driven Animation using dynamically captured selectors (H5, S5)
+    if let Some(c) = cap_opt {
+        if !c.scrolled_nav_added.is_empty() {
+            for cls_tok in &c.scrolled_nav_added {
+                css_keep.push(cls_tok.clone());
+            }
+            let nav_sel = if !c.scrolled_nav_selector.is_empty() {
+                c.scrolled_nav_selector.replace('}', "").replace(';', "")
+            } else {
+                "nav".to_string()
+            };
+            extra_css.push_str(&format!(
+                "@supports (animation-timeline:scroll()){{@keyframes click-nav-bg{{from{{opacity:0}}to{{opacity:1}}}}{}::before{{animation:click-nav-bg linear both;animation-timeline:scroll(root);animation-range:20px 21px}}}}\n",
+                nav_sel
+            ));
+            if !c.scrolled_cta_bg.is_empty() && !c.scrolled_cta_selector.is_empty() {
+                let cta_sel = c.scrolled_cta_selector.replace('}', "").replace(';', "");
+                let safe_bg = c.scrolled_cta_bg.replace('}', "").replace(';', "");
+                let safe_col = c.scrolled_cta_color.replace('}', "").replace(';', "");
+                let safe_sh = c.scrolled_cta_shadow.replace('}', "").replace(';', "");
+                let safe_bd = c.scrolled_cta_border.replace('}', "").replace(';', "");
+                extra_css.push_str(&format!(
+                    "@supports (animation-timeline:scroll()){{@keyframes click-nav-cta{{from{{}}to{{background:{};color:{};box-shadow:{};border-color:{}}}}}}{}{{animation:click-nav-cta linear both;animation-timeline:scroll(root);animation-range:20px 21px}}}}\n",
+                    safe_bg,
+                    if safe_col.is_empty() { "inherit" } else { safe_col.as_str() },
+                    if safe_sh.is_empty() { "none" } else { safe_sh.as_str() },
+                    if safe_bd.is_empty() { "transparent" } else { safe_bd.as_str() },
+                    cta_sel
+                ));
+            }
+            count += 1;
+        }
+    }
+
+    // 8. Calculator Preset Buttons -> pure CSS radio preset switcher (C4)
+    if let Some(c) = cap_opt {
+        if c.preset_states.len() >= 2 && !c.preset_output_selector.is_empty() {
+            let out_id = c.preset_output_selector.trim_start_matches('#');
+            let id_pat = format!("id=\"{}\"", out_id);
+            if let Some(out_pos) = out.find(id_pat.as_str()) {
+                if let Some(main_s) = out[..out_pos].rfind("<main") {
+                    if let Some(main_gt) = out[main_s..].find('>') {
+                        let mut radios = String::new();
+                        for (pi, _) in c.preset_states.iter().enumerate() {
+                            let chk = if pi == 0 { " checked" } else { "" };
+                            radios.push_str(&format!(
+                                "<input type=\"radio\" name=\"click-calc-p\" id=\"click-calc-p-{}\" class=\"sr-only\"{}/>",
+                                pi, chk
+                            ));
+                        }
+                        out = format!("{}{}{}", &out[..main_s + main_gt + 1], radios, &out[main_s + main_gt + 1..]);
+                    }
+                }
+                // Replace each matching preset button with its radio `<label>`
+                for (pi, ps) in c.preset_states.iter().enumerate() {
+                    let mut scan = 0usize;
+                    while let Some(br) = out[scan..].find("<button") {
+                        let bs = scan + br;
+                        let Some(gt) = out[bs..].find('>') else { break; };
+                        let bb = bs + gt + 1;
+                        let Some(be_rel) = out[bb..].find("</button>") else { break; };
+                        let be = bb + be_rel + 9;
+                        let inner = &out[bb..bb + be_rel];
+                        if strip_tags_text(inner).trim() == ps.label.as_str() {
+                            let cls = sanitize_attr_token_list(extract_attr_value(&out[bs..bb], "class").as_str());
+                            let lbl = format!(
+                                "<label for=\"click-calc-p-{}\" class=\"{} click-calc-lbl click-calc-lbl-{}\">{}</label>",
+                                pi, cls, pi, inner
+                            );
+                            out = format!("{}{}{}", &out[..bs], lbl, &out[be..]);
+                            break;
+                        }
+                        scan = be;
+                    }
+                }
+                // Replace output container inner content with N captured preset panels
+                if let Some(op2) = out.find(id_pat.as_str()) {
+                    if let Some(ds) = out[..op2].rfind('<') {
+                        if let Some(dgt) = out[ds..].find('>') {
+                            let dopen = &out[ds..ds + dgt + 1];
+                            let tname: String = dopen[1..].chars().take_while(|ch| ch.is_ascii_alphanumeric()).collect();
+                            let otok = format!("<{}", tname);
+                            let ctok = format!("</{}>", tname);
+                            let mut depth = 1i32;
+                            let mut cur = ds + dgt + 1;
+                            let mut dend = 0usize;
+                            while cur < out.len() && depth > 0 {
+                                let no = out[cur..].find(otok.as_str());
+                                let nc = out[cur..].find(ctok.as_str());
+                                match (no, nc) {
+                                    (Some(o), Some(cc)) if o < cc => {
+                                        let a = cur + o + otok.len();
+                                        if a < out.len() && matches!(out.as_bytes()[a], b' ' | b'>' | b'\t' | b'\n') { depth += 1; }
+                                        cur += o + otok.len();
+                                    }
+                                    (_, Some(cc)) => {
+                                        depth -= 1;
+                                        if depth == 0 { dend = cur + cc; break; }
+                                        cur += cc + ctok.len();
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            if dend > ds + dgt + 1 {
+                                let mut panels = String::new();
+                                for (pi, ps) in c.preset_states.iter().enumerate() {
+                                    let clean_o = sanitize_body_html(ps.output_html.as_str()).0;
+                                    panels.push_str(&format!("<div class=\"click-calc-out click-calc-out-{}\">{}</div>", pi, clean_o));
+                                }
+                                out = format!("{}{}{}", &out[..ds + dgt + 1], panels, &out[dend..]);
+                                extra_css.push_str(".click-calc-lbl{cursor:pointer}.click-calc-out{display:none}\n");
+                                // Hide dead JS-only clipboard/CSV export buttons inside lowered calculator section (R11)
+                                let mut dscan = 0usize;
+                                while let Some(br) = out[dscan..].find("<button") {
+                                    let bs = dscan + br;
+                                    let Some(gt) = out[bs..].find('>') else { break; };
+                                    let bb = bs + gt + 1;
+                                    let Some(be_r) = out[bb..].find("</button>") else { break; };
+                                    let be = bb + be_r + 9;
+                                    let btag = &out[bs..bb];
+                                    let btxt = strip_tags_text(&out[bb..bb + be_r]).to_ascii_lowercase();
+                                    if !btag.contains("popovertarget") && (btxt.contains("copy") || btxt.contains("download csv") || btxt.contains("export csv")) {
+                                        out = format!("{}{}", &out[..bs], &out[be..]);
+                                        dscan = bs;
+                                        continue;
+                                    }
+                                    dscan = be;
+                                }
+                                for pi in 0..c.preset_states.len() {
+                                    extra_css.push_str(&format!(
+                                        "main:has(#click-calc-p-{i}:checked) .click-calc-out-{i}{{display:block}}\nmain:has(#click-calc-p-{i}:checked) .click-calc-lbl-{i}{{border-color:var(--accent-primary);color:var(--text-primary)}}\n",
+                                        i = pi
+                                    ));
+                                }
+                                count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 9. Decorative WebGL/2D `<canvas>` stage video embed using dynamically captured stage class (H1, S5)
+    if !canvas_video_html.is_empty() {
+        let stage_cls = cap_opt.map(|c| c.canvas_stage_class.as_str()).unwrap_or("");
+        let pat = if !stage_cls.is_empty() { format!("class=\"{}\"", stage_cls) } else { String::new() };
+        if !pat.is_empty() {
+            if let Some(pos) = out.find(pat.as_str()) {
+                if let Some(gt) = out[pos..].find('>') {
+                    let insert_at = pos + gt + 1;
+                    out = format!("{}{}{}", &out[..insert_at], canvas_video_html, &out[insert_at..]);
+                    extra_css.push_str(".click-stage-video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;pointer-events:none;opacity:1}@media (prefers-reduced-motion:reduce){.click-stage-video{display:none}}\n");
+                    count += 1;
+                }
+            }
+        }
+    }
+
+    // 10. Scroll progress bar (`.scroll-progress`) -> CSS Scroll-Driven Animation (kept active under reduced motion per L3)
     if out.contains("class=\"scroll-progress\"") {
         out = out
             .replace("class=\"scroll-progress\" style=\"transform:scaleX(0)\"", "class=\"scroll-progress\"")
@@ -1300,37 +2153,62 @@ pub fn lower_interactive_widgets(html: &str) -> (String, String, usize) {
         count += 1;
     }
 
+    // 11. Scroll reveals (`data-reveal`) -> pure CSS `animation-timeline: view()` (M3)
+    if out.contains("data-reveal") {
+        extra_css.push_str("@media (prefers-reduced-motion:no-preference){@supports (animation-timeline:view()){@keyframes click-reveal-in{from{opacity:.6;transform:translateY(12px)}to{opacity:1;transform:translateY(0)}}[data-reveal]{animation:click-reveal-in linear both;animation-timeline:view();animation-range:entry 0% entry 24%}}}\n");
+    }
+
+    // 12. Mobile card fan -> set `data-open` so cards settle flat with visible labels & clickable links on mobile
+    // (zero impact on desktop where `[data-open]` rules are scoped to mobile media queries), and drive smooth
+    // scroll-linked fan opening via CSS `view()` timeline where supported (C1/B2).
+    if out.contains("data-armed") && out.contains("data-in") {
+        if let Some(da_pos) = out.find("data-armed=\"\"") {
+            out = format!("{}data-armed=\"\" data-open=\"\"{}", &out[..da_pos], &out[da_pos + 13..]);
+        } else if let Some(da_pos) = out.find("data-armed>") {
+            out = format!("{}data-armed data-open>{}", &out[..da_pos], &out[da_pos + 11..]);
+        }
+        extra_css.push_str("@media (max-width:767px) and (prefers-reduced-motion:no-preference){@supports (animation-timeline:view()){@keyframes click-card-unfan{from{translate:var(--hand,0 0);rotate:var(--fan,0deg);scale:.88}to{translate:none;rotate:none;scale:1}}@keyframes click-lbl-unfan{from{opacity:0;translate:0 .5rem}to{opacity:1;translate:0 0}}[data-armed][data-open] li[data-in] > a > span:first-child{animation:click-card-unfan linear both;animation-timeline:view();animation-range:entry 0% cover 32%}[data-armed][data-open] li[data-in] > a > span:last-child{animation:click-lbl-unfan linear both;animation-timeline:view();animation-range:entry 12% cover 38%}}}\n");
+    }
+
+    // 13. Dead copy buttons (`[data-copy]`) -> hidden per site's own scripting:none contract + user-select:all (M4)
+    if out.contains("data-copy") {
+        extra_css.push_str("[data-copy]{display:none!important}pre,pre code{user-select:all}\n");
+    }
+
+    // 14. Preserve Turnstile/verification placeholder height if captured (M5)
+    if let Some(c) = cap_opt {
+        if c.turnstile_min_h > 20 {
+            extra_css.push_str(&format!("[data-turnstile],.cf-turnstile{{min-height:{}px}}\n", c.turnstile_min_h));
+        }
+    }
+
     let out = hint_secondary_eager_images(out.as_str());
-    (out, extra_css, count)
+    (out, extra_css, count, css_keep)
 }
 
 const SCROLL_PROGRESS_ZERO_JS_CSS: &str = r##"
 .scroll-progress{transform-origin:left center;transform:scaleX(0)}
 @supports (animation-timeline:scroll()){@keyframes click-scroll-progress{from{transform:scaleX(0)}to{transform:scaleX(1)}}.scroll-progress{animation:click-scroll-progress linear both;animation-timeline:scroll(root)}}
-@media (prefers-reduced-motion:reduce){.scroll-progress{animation:none!important}}
 "##;
 
-const MOBILE_NAV_ZERO_JS_CSS: &str = r##"
-.click-mnav-drawer{position:fixed;inset:0;z-index:2147483646;display:none;flex-direction:column;background:var(--bg-deck,#020a12);pointer-events:auto}
-#click-mobile-nav:checked + .click-mnav-drawer{display:flex}
-body:has(#click-mobile-nav:checked){overflow:hidden}
+const MOBILE_NAV_POPOVER_CSS: &str = r##"
+.click-mnav-pop{border:0;margin:0;padding:0;width:100vw;height:100dvh;max-width:none;max-height:none;inset:0;background:var(--bg-deck,#020a12);color:var(--text-primary,#f8fafc)}
+.click-mnav-pop:not(:popover-open){display:none}
+.click-mnav-pop::backdrop{background:rgba(0,0,0,.55)}
+"##;
+
+const MOBILE_NAV_FALLBACK_CSS: &str = r##"
 .click-mnav-sheet{display:flex;flex-direction:column;height:100%;width:100%}
 .click-mnav-top{display:flex;align-items:center;justify-content:space-between;padding:max(1rem,env(safe-area-inset-top)) 1.25rem .75rem;border-bottom:1px solid var(--material-border-subtle,rgba(148,163,184,.16))}
 .click-mnav-home{font-size:.9375rem;font-weight:600;color:var(--text-primary,#f8fafc);text-decoration:none;min-height:44px;display:inline-flex;align-items:center}
 .click-mnav-x{display:inline-flex;align-items:center;justify-content:center;width:3rem;height:3rem;border-radius:999px;border:1px solid var(--material-border,rgba(148,163,184,.28));background:var(--material-panel,rgba(10,20,32,.9));color:var(--text-primary,#f8fafc);font-size:1.5rem;cursor:pointer}
-.click-mnav-list{flex:1;overflow-y:auto;padding:1rem 1.25rem;display:flex;flex-direction:column;gap:.5rem;max-width:28rem;width:100%;margin:0 auto}
-.click-mnav-link{display:flex;align-items:center;gap:1rem;min-height:3.25rem;padding:.65rem 1.25rem;border-radius:1rem;border:1px solid var(--material-border-subtle,rgba(148,163,184,.18));background:rgba(7,31,45,.42);color:var(--text-secondary,#e2e8f0);font-size:1.25rem;font-weight:600;letter-spacing:-.02em;text-decoration:none}
-.click-mnav-link:hover{border-color:var(--material-border,rgba(148,163,184,.36));color:var(--text-primary,#f8fafc)}
-.click-mnav-dot{width:.625rem;height:.625rem;border-radius:999px;background:var(--text-muted,#64748b);flex-shrink:0}.click-mnav-langs{display:flex;flex-wrap:wrap;gap:.75rem;padding:.75rem .25rem 0;margin-top:.25rem;border-top:1px solid var(--material-border-subtle,rgba(148,163,184,.16))}.click-mnav-lang{display:inline-flex;align-items:center;min-height:44px;padding:0 .75rem;border-radius:999px;border:1px solid var(--material-border-subtle,rgba(148,163,184,.2));color:var(--text-secondary,#cbd5e1);font-size:.875rem;text-decoration:none}
-.click-mnav-foot{padding:.875rem 1.25rem max(2rem,env(safe-area-inset-bottom));border-top:1px solid var(--material-border-subtle,rgba(148,163,184,.16));background:var(--material-panel,rgba(7,22,34,.92))}
-.click-mnav-cta{display:flex;align-items:center;justify-content:center;min-height:3rem;width:100%;max-width:28rem;margin:0 auto;padding:.75rem 1.25rem;border-radius:999px;font-size:1rem;font-weight:600;text-decoration:none}
+.click-mnav-list{flex:1;overflow-y:auto;padding:1rem 1.25rem;display:flex;flex-direction:column;gap:.25rem;max-width:28rem;width:100%;margin:0 auto}
+.click-mnav-link{display:flex;align-items:center;min-height:46px;padding:.5rem 1rem;border-radius:1rem;color:var(--text-secondary,#e2e8f0);font-size:1.125rem;font-weight:600;text-decoration:none}
 "##;
 
-const MARQUEE_ZERO_JS_CSS: &str = r##"
-@keyframes click-mq-scroll{0%{transform:translate3d(0,0,0)}100%{transform:translate3d(-50%,0,0)}}
-.click-mq-row > div > div:first-child,#click-marquee-pause ~ div > div:first-child{animation:click-mq-scroll 42s linear infinite;will-change:transform}
-.click-mq-row:hover > div > div:first-child,.click-mq-row:has(#click-marquee-pause:checked) > div > div:first-child,#click-marquee-pause:checked ~ div > div:first-child{animation-play-state:paused}
-.click-mq-row:has(#click-marquee-pause:checked) .click-mq-btn,#click-marquee-pause:checked ~ .click-mq-btn{color:var(--accent-primary,currentColor)}
+const MARQUEE_CONTROLS_ZERO_JS_CSS: &str = r##"
+.click-mq-row:has(#click-marquee-pause:focus-visible) .click-mq-btn{outline:2px solid var(--accent-primary,#35d0ff);outline-offset:2px}
+.click-mq-row > div:hover > div:first-child,.click-mq-row > div:focus-within > div:first-child,.click-mq-row:has(#click-marquee-pause:checked) > div > div:first-child,#click-marquee-pause:checked ~ div > div:first-child{animation-play-state:paused}
 .click-mq-btn .click-mq-ico-pause{display:inline-flex;align-items:center;justify-content:center}
 .click-mq-btn .click-mq-ico-play{display:none;align-items:center;justify-content:center}
 .click-mq-row:has(#click-marquee-pause:checked) .click-mq-ico-pause,#click-marquee-pause:checked ~ .click-mq-btn .click-mq-ico-pause{display:none}
@@ -1338,29 +2216,14 @@ const MARQUEE_ZERO_JS_CSS: &str = r##"
 @media (prefers-reduced-motion:reduce){.click-mq-row > div > div:first-child,#click-marquee-pause ~ div > div:first-child{animation:none!important}}
 "##;
 
-const A11Y_ZERO_JS_DIALOG_CSS: &str = r##"
-.click-a11y-modal{position:fixed;inset:0;z-index:2147483647;display:none;align-items:center;justify-content:center;padding:1rem}
-#click-a11y-open:checked + .click-a11y-modal{display:flex}
-.click-a11y-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.58);-webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px);cursor:pointer}
-.click-a11y-form{position:relative;z-index:1;display:block;width:100%;max-width:min(26rem,100vw - 2rem);max-height:calc(100dvh - 2rem);color:var(--text-primary,#f8fafc);border:1px solid var(--border-default,rgba(148,163,184,.32));border-radius:var(--radius-xl,1rem);background:#0a141e;margin:auto;padding:0;overflow-y:auto;box-shadow:0 24px 64px rgba(0,0,0,.72)}
-.click-a11y-form .a11y-panel{display:grid;gap:.75rem;padding:1.25rem}
-.click-a11y-form .a11y-panel h2{margin:0;font-size:1.125rem;font-weight:600}
-.click-a11y-form .a11y-row{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:.75rem}
-.click-a11y-form .a11y-sizes{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.5rem;margin-top:.5rem}
-.click-a11y-form .a11y-btn,.click-a11y-form .a11y-switch{display:inline-flex;align-items:center;justify-content:center;border:1px solid var(--border-default,rgba(148,163,184,.32));border-radius:var(--radius-lg,.75rem);cursor:pointer;min-height:44px;padding:.5rem .875rem;background:transparent;color:var(--text-primary,#f8fafc);font-size:.9375rem}
-.click-a11y-form .a11y-switch{justify-content:space-between;text-align:left;gap:1rem;width:100%}
-.click-a11y-form .a11y-knob{border:2px solid var(--text-secondary,#9bb8ca);border-radius:999px;flex-shrink:0;width:2.5rem;height:1.5rem;position:relative;transition:background-color .18s ease,border-color .18s ease}
-.click-a11y-form .a11y-knob:after{content:"";background:var(--text-secondary,#9bb8ca);border-radius:50%;width:.875rem;height:.875rem;position:absolute;top:3px;left:3px;transition:left .18s ease,background-color .18s ease}
-.click-a11y-form .a11y-link{display:inline-flex;align-items:center;min-height:44px;color:var(--accent-primary,#35d0ff);text-decoration:underline;font-size:.875rem}
-#a11y-size-normal:checked ~ .a11y-panel .click-a11y-sz-normal,#a11y-size-lg:checked ~ .a11y-panel .click-a11y-sz-lg,#a11y-size-xl:checked ~ .a11y-panel .click-a11y-sz-xl{background:var(--accent-primary,#35d0ff);border-color:var(--accent-primary,#35d0ff);color:#00131c;font-weight:600}
-#a11y-contrast:checked ~ .a11y-panel .click-a11y-sw-contrast .a11y-knob,#a11y-motion:checked ~ .a11y-panel .click-a11y-sw-motion .a11y-knob,#a11y-underline:checked ~ .a11y-panel .click-a11y-sw-underline .a11y-knob,#a11y-spacing:checked ~ .a11y-panel .click-a11y-sw-spacing .a11y-knob{background:var(--accent-primary,#35d0ff);border-color:var(--accent-primary,#35d0ff)}
-#a11y-contrast:checked ~ .a11y-panel .click-a11y-sw-contrast .a11y-knob:after,#a11y-motion:checked ~ .a11y-panel .click-a11y-sw-motion .a11y-knob:after,#a11y-underline:checked ~ .a11y-panel .click-a11y-sw-underline .a11y-knob:after,#a11y-spacing:checked ~ .a11y-panel .click-a11y-sw-spacing .a11y-knob:after{background:#00131c;left:1.15rem}
-html:has(#a11y-size-lg:checked){font-size:112.5%}
-html:has(#a11y-size-xl:checked){font-size:125%}
-html:has(#a11y-contrast:checked){--text-primary:#fff;--text-secondary:#eaf6ff;--text-muted:#d4e8f5;--border-default:rgba(255,255,255,.55);--border-subtle:rgba(255,255,255,.35)}html:has(#a11y-contrast:checked) main,html:has(#a11y-contrast:checked) footer,html:has(#a11y-contrast:checked) nav{filter:contrast(1.18)}
-html:has(#a11y-motion:checked) *,html:has(#a11y-motion:checked) *::before,html:has(#a11y-motion:checked) *::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}
-html:has(#a11y-underline:checked) a{text-decoration:underline!important;text-underline-offset:3px}
-html:has(#a11y-spacing:checked) body{letter-spacing:.035em;word-spacing:.08em;line-height:1.8}
+const A11Y_POPOVER_ZERO_JS_CSS: &str = r##"
+#click-a11y input:focus-visible + label,#a11y-size-normal:focus-visible ~ fieldset .click-a11y-sz-normal,#a11y-size-lg:focus-visible ~ fieldset .click-a11y-sz-lg,#a11y-size-xl:focus-visible ~ fieldset .click-a11y-sz-xl,#a11y-contrast:focus-visible ~ .click-a11y-sw-contrast,#a11y-motion:focus-visible ~ .click-a11y-sw-motion,#a11y-underline:focus-visible ~ .click-a11y-sw-underline,#a11y-spacing:focus-visible ~ .click-a11y-sw-spacing{outline:2px solid var(--accent-primary,#35d0ff);outline-offset:2px}
+#click-a11y:not(:popover-open):not([open]){display:none}
+#click-a11y:popover-open,#click-a11y[open]{display:block;position:fixed;inset:0;margin:auto}
+#click-a11y .a11y-btn,#click-a11y .a11y-switch{cursor:pointer}
+#a11y-size-normal:checked ~ fieldset .click-a11y-sz-normal,#a11y-size-lg:checked ~ fieldset .click-a11y-sz-lg,#a11y-size-xl:checked ~ fieldset .click-a11y-sz-xl{background:var(--accent-primary,#35d0ff);border-color:var(--accent-primary,#35d0ff);color:#00131c;font-weight:600}
+#a11y-contrast:checked ~ .click-a11y-sw-contrast .a11y-knob,#a11y-motion:checked ~ .click-a11y-sw-motion .a11y-knob,#a11y-underline:checked ~ .click-a11y-sw-underline .a11y-knob,#a11y-spacing:checked ~ .click-a11y-sw-spacing .a11y-knob{background:var(--accent-primary,#35d0ff);border-color:var(--accent-primary,#35d0ff)}
+#a11y-contrast:checked ~ .click-a11y-sw-contrast .a11y-knob:after,#a11y-motion:checked ~ .click-a11y-sw-motion .a11y-knob:after,#a11y-underline:checked ~ .click-a11y-sw-underline .a11y-knob:after,#a11y-spacing:checked ~ .click-a11y-sw-spacing .a11y-knob:after{background:#00131c;transform:translateX(1rem)}
 "##;
 
 fn discover_nav_routes(html: &str, max_pages: usize) -> Vec<String> {
@@ -1386,6 +2249,31 @@ fn discover_nav_routes(html: &str, max_pages: usize) -> Vec<String> {
     routes
 }
 
+
+pub fn parse_sitemap_lastmods(xml: &str, base_origin: &str) -> HashMap<String, String> {
+    let mut map: HashMap<String, String> = HashMap::new();
+    let lower = xml.to_ascii_lowercase();
+    let mut pos = 0usize;
+    while let Some(ur) = lower[pos..].find("<url>").or_else(|| lower[pos..].find("<url ")) {
+        let us = pos + ur;
+        let Some(ue_r) = lower[us..].find("</url>") else { break; };
+        let block = &xml[us..us + ue_r];
+        let blow = &lower[us..us + ue_r];
+        if let (Some(ls), Some(ms)) = (blow.find("<loc>"), blow.find("<lastmod>")) {
+            if let (Some(le), Some(me)) = (blow[ls + 5..].find("</loc>"), blow[ms + 9..].find("</lastmod>")) {
+                let loc = block[ls + 5..ls + 5 + le].trim();
+                let lm = sanitize_single_line(block[ms + 9..ms + 9 + me].trim());
+                if !lm.is_empty() && loc.starts_with(base_origin) {
+                    let rest = &loc[base_origin.len()..];
+                    let route = if rest.is_empty() || rest == "/" { "/".to_string() } else { rest.trim_end_matches('/').to_string() };
+                    map.insert(route, lm);
+                }
+            }
+        }
+        pos = us + ue_r + 6;
+    }
+    map
+}
 
 pub fn parse_sitemap_locs(xml: &str, base_origin: &str) -> (Vec<String>, Vec<String>) {
     let mut page_routes: Vec<String> = Vec::new();
@@ -1523,6 +2411,93 @@ pub fn port_from_url_opts(
     max_pages: usize,
     use_sitemap: bool,
 ) -> Result<PortReport, String> {
+    let mut opts = PortOptions::defaults();
+    opts.routes_csv = routes_csv.to_string();
+    opts.max_pages = max_pages;
+    opts.use_sitemap = use_sitemap;
+    opts.use_render = false;
+    port_from_url_with_options(url, out_dir, local_public_dir, &opts)
+}
+
+fn capture_webgl_canvas_loop(url: &str, out_dir: &str) -> Option<(String, String)> {
+    // Capture a lightweight, seamless 6s WebM/MP4 ambient loop + WebP poster of a decorative <canvas> stage
+    // using an installed Playwright + headless Chromium + ffmpeg toolchain (generic, zero visible windows).
+    let stage_dir = format!("{}/public/_click", out_dir);
+    let _ = std::fs::create_dir_all(stage_dir.as_str());
+    let mp4_path = format!("{}/stage-canvas.mp4", stage_dir);
+    let webp_path = format!("{}/stage-canvas.jpg", stage_dir);
+    let tmp_dir = format!("{}/.click-canvas-tmp", out_dir);
+    let _ = std::fs::remove_dir_all(tmp_dir.as_str());
+    let _ = std::fs::create_dir_all(tmp_dir.as_str());
+
+    let node_script = format!(
+        "const fs=require('fs'),path=require('path');\n\
+let pw;\n\
+for (const p of ['playwright', ...(process.env.NODE_PATH ? process.env.NODE_PATH.split(':').map(d => path.join(d, 'playwright')) : [])]) {{ try {{ pw=require(p); break; }} catch {{}} }}\n\
+if (!pw) process.exit(2);\n\
+const chromeBins = [process.env.CHROME_PATH, '/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/usr/bin/chromium', '/usr/bin/google-chrome'].filter(x => x && fs.existsSync(x));\n\
+const angleArg = process.platform === 'darwin' ? '--use-angle=metal' : '--use-angle=swiftshader';\n\
+(async()=>{{ const launchOpts = {{headless:true,args:['--use-gl=angle',angleArg,'--enable-webgl','--ignore-gpu-blocklist']}}; if (chromeBins[0]) launchOpts.executablePath = chromeBins[0];\n\
+const b=await pw.chromium.launch(launchOpts);\n\
+const ctx=await b.newContext({{viewport:{{width:1280,height:720}},deviceScaleFactor:1,userAgent:'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'}});\n\
+const page=await ctx.newPage();\n\
+await page.goto({:?},{{waitUntil:'networkidle',timeout:30000}});\n\
+await page.waitForTimeout(2000);\n\
+const stageInfo = await page.evaluate(() => {{ const cv = document.querySelector('body div canvas'); if (!cv) return null; cv.parentElement.setAttribute('data-click-cap-stage','1'); return true; }});\n\
+if (!stageInfo) {{ await b.close(); process.exit(3); }}\n\
+await page.addStyleTag({{content:'body > *:not(:has([data-click-cap-stage])):not([data-click-cap-stage]){{visibility:hidden!important}} [data-click-cap-stage]{{visibility:visible!important;z-index:99999!important}}'}});\n\
+await page.waitForTimeout(400);\n\
+const total=60;\n\
+for (let i=0;i<total;i++) {{\n\
+  await page.screenshot({{path:path.join({:?},`f_${{String(i).padStart(4,'0')}}.png`),type:'png'}});\n\
+  await page.waitForTimeout(66);\n\
+}}\n\
+await b.close(); }})().catch(e=>{{console.error(e);process.exit(1);}});\n",
+        url, tmp_dir
+    );
+    let js_path = format!("{}/cap.js", tmp_dir);
+    if std::fs::write(js_path.as_str(), node_script.as_bytes()).is_err() {
+        let _ = std::fs::remove_dir_all(tmp_dir.as_str());
+        return None;
+    }
+    let mut ncmd = Command::new("node");
+    ncmd.arg(js_path.as_str());
+    let ok = port_render::run_cmd_timeout(ncmd, 60).map(|o| o.status.success()).unwrap_or(false);
+    if !ok {
+        let _ = std::fs::remove_dir_all(tmp_dir.as_str());
+        return None;
+    }
+    let pat = format!("{}/f_%04d.png", tmp_dir);
+    let first_frame = format!("{}/f_0000.png", tmp_dir);
+    // Ping-pong crossfade seamlessly (forward + reverse) at 15fps -> silky smooth loop ~200-350 KiB
+    let mut fcmd1 = Command::new("ffmpeg");
+    fcmd1.args([
+        "-y", "-framerate", "15", "-i", pat.as_str(),
+        "-filter_complex", "[0:v]scale=960:540:flags=lanczos,split[f][r];[r]reverse[rv];[f][rv]concat=n=2:v=1:a=0,format=yuv420p[v]",
+        "-map", "[v]", "-c:v", "libx264", "-crf", "26", "-preset", "slow", "-movflags", "+faststart", "-an",
+        mp4_path.as_str()
+    ]);
+    let ff_mp4 = port_render::run_cmd_timeout(fcmd1, 45).map(|o| o.status.success()).unwrap_or(false);
+    let mut fcmd2 = Command::new("ffmpeg");
+    fcmd2.args(["-y", "-i", first_frame.as_str(), "-frames:v", "1", "-q:v", "4", webp_path.as_str()]);
+    let ff_webp = port_render::run_cmd_timeout(fcmd2, 20).map(|o| o.status.success()).unwrap_or(false);
+    let _ = std::fs::remove_dir_all(tmp_dir.as_str());
+    if ff_mp4 && ff_webp {
+        Some(("/_click/stage-canvas.mp4".to_string(), "/_click/stage-canvas.jpg".to_string()))
+    } else {
+        None
+    }
+}
+
+pub fn port_from_url_with_options(
+    url: &str,
+    out_dir: &str,
+    local_public_dir: Option<&str>,
+    opts: &PortOptions,
+) -> Result<PortReport, String> {
+    let routes_csv = opts.routes_csv.as_str();
+    let max_pages = opts.max_pages;
+    let use_sitemap = opts.use_sitemap;
     check_out_dir_safe(out_dir)?;
     if let Some(lp) = local_public_dir {
         check_no_symlink(lp)?;
@@ -1534,6 +2509,17 @@ pub fn port_from_url_opts(
     let home_html = fetch_text_checked(url, base_origin.as_str())?;
     let framework = detect_framework_from_html(home_html.as_str());
 
+    let mut sitemap_lastmods: HashMap<String, String> = HashMap::new();
+    if use_sitemap {
+        for sm_p in ["/sitemap.xml", "/sitemap-index.xml", "/sitemap-0.xml"] {
+            let sm_u = format!("{}{}", base_origin.trim_end_matches('/'), sm_p);
+            if let Ok(xml) = fetch_text_checked(sm_u.as_str(), base_origin.as_str()) {
+                for (k, v) in parse_sitemap_lastmods(xml.as_str(), base_origin.as_str()) {
+                    sitemap_lastmods.insert(k, v);
+                }
+            }
+        }
+    }
     let routes: Vec<String> = if !routes_csv.trim().is_empty() {
         routes_csv
             .split(',')
@@ -1554,7 +2540,9 @@ pub fn port_from_url_opts(
     std::fs::create_dir_all(&format!("{}/src/pages", out_dir)).map_err(|e| format!("mkdir: {}", e))?;
     std::fs::create_dir_all(&format!("{}/src/layouts", out_dir)).map_err(|e| format!("mkdir: {}", e))?;
     std::fs::create_dir_all(&format!("{}/src/styles", out_dir)).map_err(|e| format!("mkdir: {}", e))?;
+    std::fs::create_dir_all(&format!("{}/src/head", out_dir)).map_err(|e| format!("mkdir: {}", e))?;
     std::fs::create_dir_all(&format!("{}/public", out_dir)).map_err(|e| format!("mkdir: {}", e))?;
+    let mut trailing_slash = detect_trailing_slash(base_origin.as_str(), &routes);
 
     // Parallel fetch all routes using a bounded 8-worker pool (8x faster on 100+ page sites)
     let mut fetched_pages: Vec<(String, Result<String, String>)> = Vec::with_capacity(routes.len());
@@ -1611,13 +2599,187 @@ pub fn port_from_url_opts(
     let mut total_widgets: usize = 0;
     let mut pages_ported: usize = 0;
 
+    // Authoritative trailing_slash detection from fetched non-root pages' <link rel="canonical">
+    for (rt, hres) in &fetched_pages {
+        if rt.as_str() == "/" || rt.contains('.') { continue; }
+        if let Ok(h) = hres {
+            let low = h.to_ascii_lowercase();
+            if let Some(p) = low.find("rel=\"canonical\"").or_else(|| low.find("rel='canonical'")) {
+                let ls = h[..p].rfind('<').unwrap_or(p);
+                if let Some(gt) = h[ls..].find('>') {
+                    let chref = extract_attr_value(&h[ls..ls + gt + 1], "href");
+                    if !chref.is_empty() && chref.contains(rt.trim_matches('/')) {
+                        trailing_slash = if chref.ends_with('/') { "always".to_string() } else { "never".to_string() };
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Port the source site's real 404 page (C5)
+    let probe_404_url = format!("{}/__click_404_probe_9f3a", base_origin.trim_end_matches('/'));
+    if let Some(html_404) = fetch_text_allow_404(probe_404_url.as_str(), base_origin.as_str()) {
+        fetched_pages.push(("/404.html".to_string(), Ok(html_404)));
+    }
+
+    // Fetch robots.txt, llms.txt, site.webmanifest when present on origin (H7)
+    for aux in ["/robots.txt", "/llms.txt", "/site.webmanifest"] {
+        let aux_url = format!("{}{}", base_origin.trim_end_matches('/'), aux);
+        if let Ok(bytes) = fetch_bytes_checked(aux_url.as_str(), base_origin.as_str()) {
+            let dest = format!("{}/public{}", out_dir, aux);
+            let _ = std::fs::write(dest.as_str(), &bytes);
+        }
+    }
+
+    // Rendered-DOM & interactive state capture pass via `clackium` (C1, C3, C4, H2, H3, H4, H5, H6, H9, M3, M6)
+    let render_active = opts.use_render && port_render::has_clackium();
+    let mut rendered_map: HashMap<String, RenderedCapture> = HashMap::new();
+    let mut failed_captures: Vec<String> = Vec::new();
+    let mut locale_drawer_cache: HashMap<String, RenderedCapture> = HashMap::new();
+    if render_active {
+        let mut render_jobs: Vec<(String, String, bool)> = Vec::new();
+        let mut seen_lang_mobile: HashSet<String> = HashSet::new();
+        let mut seen_lang_inner_mobile: HashSet<String> = HashSet::new();
+        for (route, html_res) in &fetched_pages {
+            let Ok(raw_h) = html_res else { continue; };
+            if route == "/404.html" { continue; }
+            let mut rlang = "en".to_string();
+            if let Some(hs) = raw_h.to_ascii_lowercase().find("<html") {
+                if let Some(gt) = raw_h[hs..].find('>') {
+                    let rl = extract_attr_value(&raw_h[hs..hs + gt + 1], "lang");
+                    if !rl.trim().is_empty() { rlang = sanitize_lang(rl.as_str()); }
+                }
+            }
+            let is_first_for_lang = seen_lang_mobile.insert(rlang.clone());
+            // Generic locale-root detection (e.g. /, /es, /zh, /fr, /de) + structural widget markers (S5)
+            let is_locale_root = route == "/" || (route.starts_with('/') && route.len() == 3 && route[1..].bytes().all(|b| b.is_ascii_lowercase()));
+            let is_first_inner_for_lang = !is_locale_root && route.matches('/').count() <= 2 && seen_lang_inner_mobile.insert(rlang.clone());
+            let is_home_like = is_locale_root || raw_h.contains("role=\"tablist\"") || raw_h.contains("role=\"status\"");
+            let main_slice = raw_h.find("<main").map(|m| { let tail = &raw_h[m..]; let end = tail.find("</main>").unwrap_or(tail.len()); &tail[..end] }).unwrap_or("");
+            let is_interactive = is_first_for_lang
+                || is_first_inner_for_lang
+                || is_home_like
+                || main_slice.contains("<form")
+                || (main_slice.contains("<astro-island") && (main_slice.contains("<button") || main_slice.contains("<input")))
+                || (main_slice.contains("type=\"number\"") || main_slice.contains("type=number") || main_slice.contains("type=\"range\""))
+                || main_slice.contains("aria-expanded=\"false\"");
+            if is_interactive {
+                let need_mobile = is_first_for_lang || is_first_inner_for_lang || is_home_like;
+                render_jobs.push((route.clone(), raw_h.clone(), need_mobile));
+            }
+        }
+        let mut failed_jobs: Vec<(String, String, bool)> = Vec::new();
+        if !render_jobs.is_empty() {
+            let workers = std::cmp::min(6usize, render_jobs.len());
+            let mut buckets: Vec<Vec<(String, String, bool)>> = vec![Vec::new(); workers];
+            for (k, job) in render_jobs.into_iter().enumerate() {
+                buckets[k % workers].push(job);
+            }
+            let mut handles = Vec::new();
+            for bucket in buckets {
+                let origin_c = base_origin.clone();
+                handles.push(std::thread::spawn(move || {
+                    let mut ok_v: Vec<(String, RenderedCapture)> = Vec::new();
+                    let mut fail_v: Vec<(String, String, bool)> = Vec::new();
+                    for (rt, raw_h, need_mob) in bucket {
+                        let full_u = if rt == "/" {
+                            format!("{}/", origin_c.trim_end_matches('/'))
+                        } else {
+                            format!("{}{}", origin_c.trim_end_matches('/'), rt)
+                        };
+                        let cap = port_render::capture_rendered_page(full_u.as_str(), origin_c.as_str(), raw_h.as_str(), need_mob);
+                        if cap.ok && (!need_mob || !cap.mobile_drawer_html.is_empty()) {
+                            ok_v.push((rt, cap));
+                        } else {
+                            fail_v.push((rt, raw_h, need_mob));
+                        }
+                    }
+                    (ok_v, fail_v)
+                }));
+            }
+            for h in handles {
+                match h.join() {
+                    Ok((ok_v, mut fail_v)) => {
+                        for (rt, cap) in ok_v { rendered_map.insert(rt, cap); }
+                        failed_jobs.append(&mut fail_v);
+                    }
+                    Err(_) => return Err("rendered capture worker thread panicked".to_string()),
+                }
+            }
+            // Retry any failed capture sequentially once (eliminates transient rate-limit/timeout drops like /es, R2)
+            let mut still_failed: Vec<String> = Vec::new();
+            for (rt, raw_h, need_mob) in failed_jobs {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                let full_u = if rt == "/" {
+                    format!("{}/", base_origin.trim_end_matches('/'))
+                } else {
+                    format!("{}{}", base_origin.trim_end_matches('/'), rt)
+                };
+                let cap = port_render::capture_rendered_page(full_u.as_str(), base_origin.as_str(), raw_h.as_str(), need_mob);
+                if cap.ok && (!need_mob || !cap.mobile_drawer_html.is_empty()) {
+                    rendered_map.insert(rt, cap);
+                } else {
+                    if cap.ok { rendered_map.insert(rt.clone(), cap); }
+                    still_failed.push(rt);
+                }
+            }
+            for fr in &still_failed {
+                warnings.push(format!("rendered capture failed for route '{}'", fr));
+                failed_captures.push(fr.clone());
+            }
+            // Populate per-locale mobile drawer + scrolled header cache for sibling static pages
+            for (route, html_res) in &fetched_pages {
+                let Ok(raw_h) = html_res else { continue; };
+                if let Some(cap) = rendered_map.get(route) {
+                    if !cap.mobile_drawer_html.is_empty() {
+                        let mut rlang = "en".to_string();
+                        if let Some(hs) = raw_h.to_ascii_lowercase().find("<html") {
+                            if let Some(gt) = raw_h[hs..].find('>') {
+                                let rl = extract_attr_value(&raw_h[hs..hs + gt + 1], "lang");
+                                if !rl.trim().is_empty() { rlang = sanitize_lang(rl.as_str()); }
+                            }
+                        }
+                        let has_row_badge = cap.mobile_drawer_html.contains("aria-current=\"page\"") && (cap.mobile_drawer_html.contains("ml-auto") || cap.mobile_drawer_html.to_ascii_lowercase().contains("uppercase"));
+                        let replace_it = match locale_drawer_cache.get(&rlang) {
+                            None => true,
+                            Some(prev) => has_row_badge && !(prev.mobile_drawer_html.contains("aria-current=\"page\"") && prev.mobile_drawer_html.contains("ml-auto")),
+                        };
+                        if replace_it {
+                            locale_drawer_cache.insert(rlang, cap.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Optional WebGL/decorative <canvas> stage capture (H1)
+    let mut canvas_video_html = String::new();
+    let mut has_stage_video = false;
+    let any_canvas_stage = rendered_map.values().any(|c| c.has_canvas_stage);
+    if opts.capture_canvas && any_canvas_stage {
+        if let Some((mp4_rel, webp_rel)) = capture_webgl_canvas_loop(url, out_dir) {
+            canvas_video_html = format!(
+                "<video class=\"click-stage-video\" autoplay muted loop playsinline preload=\"none\" poster=\"{}\" aria-hidden=\"true\"><source src=\"{}\" type=\"video/mp4\"></video>",
+                webp_rel, mp4_rel
+            );
+            has_stage_video = true;
+        }
+    }
+
     let mut site_lang = "en".to_string();
     let mut site_html_class = String::new();
     let mut site_html_theme = String::new();
+    let mut site_viewport = "width=device-width, initial-scale=1".to_string();
     let mut site_body_id = String::new();
     let mut site_body_class = String::new();
     let mut site_head_icons: Vec<String> = Vec::new();
     let mut site_name = "Ported Site".to_string();
+    let mut total_unmapped_forms: usize = 0;
+    let mut total_copy_buttons: usize = 0;
+    let mut total_controlled_inputs: usize = 0;
+    let mut head_chunks_written: HashSet<String> = HashSet::new();
 
     for (route, html_res) in fetched_pages {
         let html = match html_res {
@@ -1670,10 +2832,14 @@ pub fn port_from_url_opts(
             let h = std::crypto::sha256::str(st.as_str());
             let fname = format!("c_{}.css", &h[..12]);
             if !css_chunks_written.contains_key(&fname) {
+                let mut st_fixed = rewrite_a11y_css_for_zero_js(st.as_str());
+                if !render_active {
+                    st_fixed = resolve_scripting_media_for_zero_js(st_fixed.as_str());
+                }
                 let cpath = format!("{}/src/styles/{}", out_dir, fname);
-                std::fs::write(cpath.as_str(), st.as_str()).map_err(|e| format!("write {}: {}", cpath, e))?;
-                css_chunks_written.insert(fname.clone(), st.len());
-                total_css_bytes += st.len();
+                std::fs::write(cpath.as_str(), st_fixed.as_str()).map_err(|e| format!("write {}: {}", cpath, e))?;
+                css_chunks_written.insert(fname.clone(), st_fixed.len());
+                total_css_bytes += st_fixed.len();
             }
             if !page_style_chunks.contains(&fname) {
                 page_style_chunks.push(fname);
@@ -1697,10 +2863,14 @@ pub fn port_from_url_opts(
                 let h = std::crypto::sha256::str(css_text.as_str());
                 let fname = format!("c_{}.css", &h[..12]);
                 if !css_chunks_written.contains_key(&fname) {
+                    let mut css_fixed = rewrite_a11y_css_for_zero_js(css_text.as_str());
+                    if !render_active {
+                        css_fixed = resolve_scripting_media_for_zero_js(css_fixed.as_str());
+                    }
                     let cpath = format!("{}/src/styles/{}", out_dir, fname);
-                    std::fs::write(cpath.as_str(), css_text.as_str()).map_err(|e| format!("write {}: {}", cpath, e))?;
-                    css_chunks_written.insert(fname.clone(), css_text.len());
-                    total_css_bytes += css_text.len();
+                    std::fs::write(cpath.as_str(), css_fixed.as_str()).map_err(|e| format!("write {}: {}", cpath, e))?;
+                    css_chunks_written.insert(fname.clone(), css_fixed.len());
+                    total_css_bytes += css_fixed.len();
                 }
                 if !page_style_chunks.contains(&fname) {
                     page_style_chunks.push(fname);
@@ -1708,14 +2878,96 @@ pub fn port_from_url_opts(
             }
         }
 
+        let (page_meta_tags, page_alternates, vp) = extract_page_head_meta(html.as_str(), base_origin.as_str(), &mut all_assets);
+        if pages_ported == 0 && !vp.is_empty() {
+            site_viewport = vp;
+        }
         collect_asset_paths(html.as_str(), page_css_joined.as_str(), &mut all_assets);
 
-        let body_inner = extract_tag_inner(html.as_str(), "<body", "</body>");
+        // Prefer rendered settled DOM when captured, AND ALWAYS fill missing mobile drawer / scrolled nav / canvas class from locale cache (R5)!
+        let mut merged_cap_holder: Option<RenderedCapture> = None;
+        let locale_fb = locale_drawer_cache.get(&page_lang).or_else(|| locale_drawer_cache.get("en"));
+        let page_cap_opt: Option<&RenderedCapture> = if let Some(c) = rendered_map.get(&route) {
+            if pages_ported == 0 && !c.html_class.is_empty() {
+                site_html_class = sanitize_attr_token_list(c.html_class.as_str());
+            }
+            total_unmapped_forms += c.unmapped_forms;
+            total_copy_buttons += c.copy_buttons;
+            total_controlled_inputs += c.controlled_inputs;
+            let mut merged = c.clone();
+            if let Some(lc) = locale_fb {
+                if merged.mobile_drawer_html.is_empty() {
+                    merged.mobile_drawer_html = lc.mobile_drawer_html.clone();
+                    merged.mobile_drawer_id = lc.mobile_drawer_id.clone();
+                }
+                if merged.scrolled_nav_added.is_empty() {
+                    merged.scrolled_nav_selector = lc.scrolled_nav_selector.clone();
+                    merged.scrolled_nav_added = lc.scrolled_nav_added.clone();
+                    merged.scrolled_cta_selector = lc.scrolled_cta_selector.clone();
+                    merged.scrolled_cta_bg = lc.scrolled_cta_bg.clone();
+                    merged.scrolled_cta_border = lc.scrolled_cta_border.clone();
+                    merged.scrolled_cta_shadow = lc.scrolled_cta_shadow.clone();
+                    merged.scrolled_cta_color = lc.scrolled_cta_color.clone();
+                }
+                if merged.canvas_stage_class.is_empty() {
+                    merged.canvas_stage_class = lc.canvas_stage_class.clone();
+                }
+            }
+            // Localize assets referenced inside captured mobile drawer, tab figures, and calculator presets!
+            collect_asset_paths(merged.mobile_drawer_html.as_str(), "", &mut all_assets);
+            for ts in &merged.tab_states {
+                collect_asset_paths(ts.figure_html.as_str(), "", &mut all_assets);
+            }
+            for ps in &merged.preset_states {
+                collect_asset_paths(ps.output_html.as_str(), "", &mut all_assets);
+            }
+            merged_cap_holder = Some(merged);
+            merged_cap_holder.as_ref()
+        } else if let Some(lc) = locale_fb {
+            let mut slim = RenderedCapture::default();
+            slim.mobile_drawer_html = lc.mobile_drawer_html.clone();
+            slim.mobile_drawer_id = lc.mobile_drawer_id.clone();
+            slim.scrolled_nav_selector = lc.scrolled_nav_selector.clone();
+            slim.scrolled_nav_added = lc.scrolled_nav_added.clone();
+            slim.scrolled_cta_selector = lc.scrolled_cta_selector.clone();
+            slim.scrolled_cta_bg = lc.scrolled_cta_bg.clone();
+            slim.scrolled_cta_border = lc.scrolled_cta_border.clone();
+            slim.scrolled_cta_shadow = lc.scrolled_cta_shadow.clone();
+            slim.scrolled_cta_color = lc.scrolled_cta_color.clone();
+            slim.canvas_stage_class = lc.canvas_stage_class.clone();
+            collect_asset_paths(slim.mobile_drawer_html.as_str(), "", &mut all_assets);
+            merged_cap_holder = Some(slim);
+            merged_cap_holder.as_ref()
+        } else {
+            None
+        };
+
+        let body_inner = if let Some(c) = rendered_map.get(&route) {
+            if !c.body_html.is_empty() {
+                collect_asset_paths(c.body_html.as_str(), "", &mut all_assets);
+                c.body_html.clone()
+            } else {
+                extract_tag_inner(html.as_str(), "<body", "</body>")
+            }
+        } else {
+            extract_tag_inner(html.as_str(), "<body", "</body>")
+        };
         let (clean_body, sc, isl) = sanitize_body_html(body_inner.as_str());
         total_scripts += sc;
         total_islands += isl;
 
-        let (lowered_body, widget_css, wcount) = lower_interactive_widgets(clean_body.as_str());
+        let stage_cls_chk = page_cap_opt.map(|c| c.canvas_stage_class.as_str()).unwrap_or("");
+        let page_canvas_video = if has_stage_video && !stage_cls_chk.is_empty() && clean_body.contains(stage_cls_chk) {
+            canvas_video_html.as_str()
+        } else {
+            ""
+        };
+        let (lowered_body, widget_css, wcount, css_keep) = lower_interactive_widgets_ex(
+            clean_body.as_str(),
+            page_cap_opt,
+            route.as_str(),
+            page_canvas_video,
+        );
         total_widgets += wcount;
         if !widget_css.is_empty() {
             let wh = std::crypto::sha256::str(widget_css.as_str());
@@ -1741,7 +2993,25 @@ pub fn port_from_url_opts(
             }
         }
 
-        let page_file = format!("{}/src/pages/{}", out_dir, route_to_page_file(route.as_str()));
+        let mut head_file_name = String::new();
+        if !page_meta_tags.is_empty() {
+            let h_joined = page_meta_tags.join("\n  ");
+            let hh = std::crypto::sha256::str(h_joined.as_str());
+            let hname = format!("h_{}.html", &hh[..12]);
+            if head_chunks_written.insert(hname.clone()) {
+                let hpath = format!("{}/src/head/{}", out_dir, hname);
+                std::fs::write(hpath.as_str(), format!("  {}\n", h_joined).as_bytes())
+                    .map_err(|e| format!("write {}: {}", hpath, e))?;
+            }
+            head_file_name = hname;
+        }
+
+        let page_rel_file = if route == "/404.html" {
+            "404.click".to_string()
+        } else {
+            route_to_page_file(route.as_str())
+        };
+        let page_file = format!("{}/src/pages/{}", out_dir, page_rel_file);
         ensure_parent(page_file.as_str())?;
         let mut page_src = String::new();
         page_src.push_str("---\n");
@@ -1749,8 +3019,26 @@ pub fn port_from_url_opts(
         page_src.push_str(&format!("lang = \"{}\"\n", page_lang));
         page_src.push_str(&format!("title = \"{}\"\n", title));
         page_src.push_str(&format!("description = \"{}\"\n", desc));
+        if lowered_body.contains("click-marquee-pause") && page_cap_opt.map(|c| c.mq_stride_desktop <= 40.0).unwrap_or(true) {
+            warnings.push(format!("route '{}': marquee fell back to unmeasured loop estimate (run with --render for exact px/s)", route));
+        }
         if !page_style_chunks.is_empty() {
             page_src.push_str(&format!("styles = \"{}\"\n", page_style_chunks.join(",")));
+        }
+        if !head_file_name.is_empty() {
+            page_src.push_str(&format!("head_file = \"{}\"\n", head_file_name));
+        }
+        if !css_keep.is_empty() {
+            page_src.push_str(&format!("css_keep = \"{}\"\n", css_keep.join(",")));
+        }
+        if let Some(lm) = sitemap_lastmods.get(&route) {
+            if !lm.is_empty() {
+                page_src.push_str(&format!("lastmod = \"{}\"\n", lm));
+            }
+        }
+        if !page_alternates.is_empty() {
+            let alt_str: Vec<String> = page_alternates.iter().map(|(l, h)| format!("{}={}", l, h)).collect();
+            page_src.push_str(&format!("alternates = \"{}\"\n", alt_str.join("|")));
         }
         page_src.push_str("---\n");
         if !page_json_ld.is_empty() {
@@ -1824,11 +3112,20 @@ pub fn port_from_url_opts(
         }
     }
 
+    // Ensure no-js is removed and motion-ok is present when rendered snapshot was captured
+    if render_active {
+        let mut cls_parts: Vec<&str> = site_html_class.split_whitespace().filter(|c| *c != "no-js").collect();
+        if !cls_parts.contains(&"motion-ok") {
+            cls_parts.push("motion-ok");
+        }
+        site_html_class = cls_parts.join(" ");
+    }
     let icons_block = site_head_icons.join("\n  ");
     let layout_src = format!(
-        "<!doctype html>\n<html lang=\"{{lang}}\"{}{}>\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <title>{{title}}</title>\n  <meta name=\"description\" content=\"{{description}}\">\n  <link rel=\"canonical\" href=\"{{canonical}}\">\n  {}\n</head>\n<body{}{}>\n  <slot />\n</body>\n</html>\n",
+        "<!doctype html>\n<html lang=\"{{lang}}\"{}{}>\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"{}\">\n  <title>{{title}}</title>\n  <meta name=\"description\" content=\"{{description}}\">\n  <link rel=\"canonical\" href=\"{{canonical}}\">\n  {}\n</head>\n<body{}{}>\n  <slot />\n</body>\n</html>\n",
         if site_html_class.is_empty() { String::new() } else { format!(" class=\"{}\"", site_html_class) },
         if site_html_theme.is_empty() { String::new() } else { format!(" data-theme=\"{}\"", site_html_theme) },
+        security::escape_html(site_viewport.as_str()),
         icons_block,
         if site_body_id.is_empty() { String::new() } else { format!(" id=\"{}\"", site_body_id) },
         if site_body_class.is_empty() { String::new() } else { format!(" class=\"{}\"", site_body_class) }
@@ -1836,14 +3133,62 @@ pub fn port_from_url_opts(
     std::fs::write(&format!("{}/src/layouts/BaseLayout.click", out_dir), layout_src.as_str())
         .map_err(|e| format!("write BaseLayout.click: {}", e))?;
 
-    let cfg_src = format!(
-        "name = \"{}\"\nsite_url = \"{}\"\ndefault_lang = \"{}\"\n\n[build]\ninline_css = true\npurge_css = true\npreload_fonts = true\nminify = true\nprecompress = true\n\n[security]\nzero_js = true\nhsts = true\nhsts_preload = true\n",
+    let mut cfg_src = format!(
+        "name = \"{}\"\nsite_url = \"{}\"\ndefault_lang = \"{}\"\n\n[build]\ninline_css = true\npurge_css = true\npreload_fonts = true\nminify = true\nprecompress = true\ntrailing_slash = \"{}\"\n\n[security]\nzero_js = true\nhsts = true\nhsts_preload = true\n",
         sanitize_single_line(site_name.as_str()),
         sanitize_single_line(base_origin.as_str()),
-        site_lang
+        site_lang,
+        trailing_slash
     );
+    if has_stage_video {
+        cfg_src.push_str("csp_extra_media = \"'self'\"\n");
+    }
+    if !opts.form_action.trim().is_empty() {
+        let fa = sanitize_single_line(opts.form_action.as_str());
+        let fa_origin = origin_of(fa.as_str());
+        if !fa_origin.is_empty() && fa_origin != base_origin {
+            cfg_src.push_str(&format!("csp_extra_form_action = \"{}\"\n", fa_origin));
+        }
+        cfg_src.push_str(&format!("\n[forms]\ndefault = \"{}\"\n", fa));
+    }
     std::fs::write(&format!("{}/click.toml", out_dir), cfg_src.as_str())
         .map_err(|e| format!("write click.toml: {}", e))?;
+
+    if total_unmapped_forms > 0 && opts.form_action.trim().is_empty() {
+        warnings.push(format!("{} form(s) have no action endpoint; pass --form-action URL or configure [forms] in click.toml", total_unmapped_forms));
+    }
+    if any_canvas_stage && !has_stage_video {
+        warnings.push("decorative <canvas> stage detected (WebGL requires JS); pass --capture-canvas to embed a zero-JS video loop".to_string());
+    }
+    if total_controlled_inputs > 0 {
+        warnings.push(format!("{} free-input calculator field(s) detected (preset states lowered to zero-JS CSS radios; live free-input requires a server route)", total_controlled_inputs));
+    }
+    if total_copy_buttons > 0 {
+        warnings.push(format!("{} clipboard copy button(s) hidden in zero-JS mode (snippets enabled with user-select:all)", total_copy_buttons));
+    }
+    let reported_unmapped = if !opts.form_action.trim().is_empty() { 0 } else { total_unmapped_forms };
+    let report_json = serde_json::json!({
+        "framework": framework,
+        "rendered_capture": render_active,
+        "rendered_pages": rendered_map.len(),
+        "failed_captures": failed_captures,
+        "pages_ported": pages_ported,
+        "trailing_slash": trailing_slash,
+        "has_stage_video": has_stage_video,
+        "unmapped_forms": reported_unmapped,
+        "controlled_inputs": total_controlled_inputs,
+        "copy_buttons": total_copy_buttons,
+        "warnings": warnings,
+    });
+    if let Ok(pretty) = serde_json::to_string_pretty(&report_json) {
+        let _ = std::fs::write(&format!("{}/click-port-report.json", out_dir), pretty.as_bytes());
+    }
+    if opts.strict && !failed_captures.is_empty() {
+        return Err(format!("strict port failed: rendered capture failed for {:?}", failed_captures));
+    }
+    if opts.strict && reported_unmapped > 0 {
+        return Err(format!("strict port failed: {} unmapped form(s) require --form-action or [forms] in click.toml", reported_unmapped));
+    }
 
     Ok(PortReport {
         framework,
@@ -2303,17 +3648,27 @@ pub fn run_port(source: &str, out_dir: &str, from_url: &str, routes_csv: &str, m
 }
 
 pub fn run_port_opts(source: &str, out_dir: &str, from_url: &str, routes_csv: &str, max_pages: usize, use_sitemap: bool) -> Result<PortReport, String> {
+    let mut opts = PortOptions::defaults();
+    opts.from_url = from_url.to_string();
+    opts.routes_csv = routes_csv.to_string();
+    opts.max_pages = max_pages;
+    opts.use_sitemap = use_sitemap;
+    opts.use_render = false;
+    run_port_with_options(source, out_dir, &opts)
+}
+
+pub fn run_port_with_options(source: &str, out_dir: &str, opts: &PortOptions) -> Result<PortReport, String> {
     if is_http_url(source) {
-        port_from_url_opts(source, out_dir, None, routes_csv, max_pages, use_sitemap)
-    } else if !from_url.trim().is_empty() && use_sitemap {
+        port_from_url_with_options(source, out_dir, None, opts)
+    } else if !opts.from_url.trim().is_empty() && opts.use_sitemap {
         let src_clean = source.trim_end_matches('/');
         check_no_symlink(src_clean)?;
         let local_pub = format!("{}/public", src_clean);
         check_no_symlink(local_pub.as_str())?;
         let pub_opt = if std::path::Path::new(local_pub.as_str()).is_dir() { Some(local_pub.as_str()) } else { None };
-        port_from_url_opts(from_url, out_dir, pub_opt, routes_csv, max_pages, true)
+        port_from_url_with_options(opts.from_url.as_str(), out_dir, pub_opt, opts)
     } else {
-        port_local_project(source, out_dir, from_url, routes_csv, max_pages)
+        port_local_project(source, out_dir, opts.from_url.as_str(), opts.routes_csv.as_str(), opts.max_pages)
     }
 }
 
