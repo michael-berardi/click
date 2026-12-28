@@ -926,4 +926,16 @@ fn test_v021_adversarial_security_and_utf8_bounds() {
     std::fs::write(&format!("{}/src/pages/index.click", base), "---\nstyles = \"../secret.css\"\n---\n<!doctype html><html lang=\"en\"><head><title>T</title></head><body><main>hi</main></body></html>").unwrap();
     assert!(builder::build_site(base, true).is_err(), "traversal style name must fail build");
     let _ = std::fs::remove_dir_all(base);
+
+    // 6. Trailing-slash symlinked source root must be rejected in run_port_opts
+    let sym_base = "/tmp/click-test-sym-slash";
+    let _ = std::fs::remove_dir_all(sym_base);
+    std::fs::create_dir_all(&format!("{}/real/public", sym_base)).unwrap();
+    let sym_link = format!("{}/link", sym_base);
+    let _ = std::process::Command::new("ln").args(["-s", &format!("{}/real", sym_base), &sym_link]).status();
+    let sym_with_slash = format!("{}/", sym_link);
+    let out_tmp = format!("{}/out", sym_base);
+    let res = port::run_port_opts(sym_with_slash.as_str(), out_tmp.as_str(), "https://example.com", "", 1, true);
+    assert!(res.is_err(), "trailing-slash symlinked source must be rejected");
+    let _ = std::fs::remove_dir_all(sym_base);
 }

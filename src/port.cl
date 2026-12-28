@@ -45,7 +45,9 @@ fn ensure_parent(path: &str) -> Result<(), String> {
 }
 
 fn check_no_symlink(path: &str) -> Result<(), String> {
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
+    let norm = path.trim_end_matches('/');
+    let check_p = if norm.is_empty() { path } else { norm };
+    if let Ok(meta) = std::fs::symlink_metadata(check_p) {
         if meta.file_type().is_symlink() {
             return Err(format!("refused symlink: {}", path));
         }
@@ -2304,8 +2306,10 @@ pub fn run_port_opts(source: &str, out_dir: &str, from_url: &str, routes_csv: &s
     if is_http_url(source) {
         port_from_url_opts(source, out_dir, None, routes_csv, max_pages, use_sitemap)
     } else if !from_url.trim().is_empty() && use_sitemap {
-        check_no_symlink(source)?;
-        let local_pub = format!("{}/public", source.trim_end_matches('/'));
+        let src_clean = source.trim_end_matches('/');
+        check_no_symlink(src_clean)?;
+        let local_pub = format!("{}/public", src_clean);
+        check_no_symlink(local_pub.as_str())?;
         let pub_opt = if std::path::Path::new(local_pub.as_str()).is_dir() { Some(local_pub.as_str()) } else { None };
         port_from_url_opts(from_url, out_dir, pub_opt, routes_csv, max_pages, true)
     } else {
