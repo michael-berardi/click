@@ -586,7 +586,7 @@ pub fn analyze_rgb24_frame(rgb: &[u8], w: usize, h: usize) -> FrameMetrics {
 /// Extract a crisp alpha-masked spatial residual overlay (preserving localized glows, seabed ridges,
 /// floor silhouettes, and small resting shapes like a 5-arm starfish along the bottom!) relative to
 /// the band's smooth vertical gradient + radial vignette model.
-fn build_spatial_residual_rgba(rgb: &[u8], w: usize, h: usize, m: &FrameMetrics) -> Vec<u8> {
+pub fn build_spatial_residual_rgba(rgb: &[u8], w: usize, h: usize, m: &FrameMetrics) -> Vec<u8> {
     // 1. Mild 3x3 denoise (radius=1) preserves crisp floor silhouettes & small resting shapes without smearing
     let mut smooth = vec![0u8; w * h * 3];
     for y in 0..h {
@@ -641,14 +641,13 @@ fn build_spatial_residual_rgba(rgb: &[u8], w: usize, h: usize, m: &FrameMetrics)
             let mag = dr.max(dg).max(db);
 
             // Preserve floor zone (bottom 22%) and localized blooms cleanly while zeroing flat areas
-            let is_floor = yn >= 0.76;
-            let thresh = if is_floor { 0.7 } else { 1.3 };
-            let denom = if is_floor { 3.8 } else { 5.8 };
-            let edge_x = if is_floor {
-                clamp_f64(((xn.min(1.0 - xn)) - 0.005) / 0.03, 0.0, 1.0)
-            } else {
-                clamp_f64(((xn.min(1.0 - xn)) - 0.03) / 0.07, 0.0, 1.0)
-            };
+            let ft_raw = clamp_f64((yn - 0.68) / 0.16, 0.0, 1.0);
+            let ft = ft_raw * ft_raw * (3.0 - 2.0 * ft_raw);
+            let thresh = 1.3 + (0.7 - 1.3) * ft;
+            let denom = 5.8 + (3.8 - 5.8) * ft;
+            let ex_margin = 0.03 + (0.005 - 0.03) * ft;
+            let ex_span = 0.07 + (0.03 - 0.07) * ft;
+            let edge_x = clamp_f64(((xn.min(1.0 - xn)) - ex_margin) / ex_span, 0.0, 1.0);
             let alpha = clamp_f64((mag - thresh) / denom, 0.0, 0.98) * edge_x * edge_top;
             let q = (y * w + x) * 4;
             rgba[q] = smooth[p];
@@ -715,8 +714,9 @@ pub fn detect_organic_caustics(metrics: &[FrameMetrics], temporal_delta: f64) ->
 
 /// Verify that measured color change across scroll depths is genuinely scroll-driven
 /// (returns close to initial state when scrolled back to y=0), never pure time-based motion.
-pub fn is_true_scroll_reactive(scroll_delta: f64, return_delta: f64) -> bool {
-    scroll_delta >= 2.2 && return_delta < scroll_delta * 0.55 && scroll_delta > return_delta * 1.8 + 1.2
+pub fn is_true_scroll_reactive(scroll_delta: f64, time_baseline: f64, return_delta: f64) -> bool {
+    let max_time = time_baseline.max(return_delta);
+    scroll_delta >= 2.2 && max_time < scroll_delta * 0.55 && scroll_delta > max_time * 1.8 + 1.4
 }
 
 /// Pure, browser-free generator that compiles probed `ShaderBand` measurements into
@@ -833,8 +833,8 @@ pub fn build_scroll_shader_stage(
             ".click-sh-caustics{position:absolute;inset:0;overflow:hidden;mix-blend-mode:screen;opacity:var(--cs-ca);-webkit-mask-image:linear-gradient(180deg,rgba(0,0,0,0.16) 0%,rgba(0,0,0,0.68) 28%,#000 60%,rgba(0,0,0,0.45) 100%);mask-image:linear-gradient(180deg,rgba(0,0,0,0.16) 0%,rgba(0,0,0,0.68) 28%,#000 60%,rgba(0,0,0,0.45) 100%)}\n\
              .click-sh-caustic-tint{position:absolute;inset:0;background:var(--cs-ac);mix-blend-mode:multiply;opacity:0.88}\n\
              .click-sh-caustic{position:absolute;top:calc(-50vmax - 1024px);left:calc(-50vmax - 1024px);width:calc(200vmax + 2048px);height:calc(200vmax + 2048px);background-repeat:repeat;mix-blend-mode:screen;will-change:transform}\n\
-             .click-sh-caustic--a{background-image:url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='1024' height='1024'%3E%3Cfilter id='f' x='0' y='0' width='100%25' height='100%25'%3E%3CfeTurbulence type='turbulence' baseFrequency='0.0052' numOctaves='2' seed='7' stitchTiles='stitch'/%3E%3CfeColorMatrix values='-2.2 0 0 0 .84 -2.2 0 0 0 .84 -2.2 0 0 0 .84 0 0 0 0 1'/%3E%3CfeComponentTransfer%3E%3CfeFuncR type='gamma' exponent='2.4'/%3E%3CfeFuncG type='gamma' exponent='2.4'/%3E%3CfeFuncB type='gamma' exponent='2.4'/%3E%3C/feComponentTransfer%3E%3CfeGaussianBlur stdDeviation='1.8'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23f)'/%3E%3C/svg%3E\");background-size:1024px 1024px;animation:click-sh-ca-a 115s linear infinite}\n\
-             .click-sh-caustic--b{background-image:url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='896' height='896'%3E%3Cfilter id='f' x='0' y='0' width='100%25' height='100%25'%3E%3CfeTurbulence type='turbulence' baseFrequency='0.0068' numOctaves='2' seed='19' stitchTiles='stitch'/%3E%3CfeColorMatrix values='-2.2 0 0 0 .84 -2.2 0 0 0 .84 -2.2 0 0 0 .84 0 0 0 0 1'/%3E%3CfeComponentTransfer%3E%3CfeFuncR type='gamma' exponent='2.4'/%3E%3CfeFuncG type='gamma' exponent='2.4'/%3E%3CfeFuncB type='gamma' exponent='2.4'/%3E%3C/feComponentTransfer%3E%3CfeGaussianBlur stdDeviation='1.5'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23f)'/%3E%3C/svg%3E\");background-size:896px 896px;opacity:0.54;animation:click-sh-ca-b 86s linear infinite}\n\
+             .click-sh-caustic--a{background-image:url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='1024' height='1024'%3E%3Cfilter id='f' x='0' y='0' width='100%25' height='100%25'%3E%3CfeTurbulence type='turbulence' baseFrequency='0.0052' numOctaves='2' seed='7' stitchTiles='stitch'/%3E%3CfeColorMatrix values='-2.2 0 0 0 .84 -2.2 0 0 0 .84 -2.2 0 0 0 .84 0 0 0 0 1'/%3E%3CfeComponentTransfer%3E%3CfeFuncR type='gamma' exponent='2.4'/%3E%3CfeFuncG type='gamma' exponent='2.4'/%3E%3CfeFuncB type='gamma' exponent='2.4'/%3E%3C/feComponentTransfer%3E%3CfeGaussianBlur stdDeviation='0.6'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23f)'/%3E%3C/svg%3E\");background-size:1024px 1024px;animation:click-sh-ca-a 115s linear infinite}\n\
+             .click-sh-caustic--b{background-image:url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='896' height='896'%3E%3Cfilter id='f' x='0' y='0' width='100%25' height='100%25'%3E%3CfeTurbulence type='turbulence' baseFrequency='0.0068' numOctaves='2' seed='19' stitchTiles='stitch'/%3E%3CfeColorMatrix values='-2.2 0 0 0 .84 -2.2 0 0 0 .84 -2.2 0 0 0 .84 0 0 0 0 1'/%3E%3CfeComponentTransfer%3E%3CfeFuncR type='gamma' exponent='2.4'/%3E%3CfeFuncG type='gamma' exponent='2.4'/%3E%3CfeFuncB type='gamma' exponent='2.4'/%3E%3C/feComponentTransfer%3E%3CfeGaussianBlur stdDeviation='0.5'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23f)'/%3E%3C/svg%3E\");background-size:896px 896px;opacity:0.54;animation:click-sh-ca-b 86s linear infinite}\n\
              @keyframes click-sh-ca-a{from{transform:rotate(-14deg) translate3d(0,0,0)}to{transform:rotate(-14deg) translate3d(1024px,0,0)}}\n\
              @keyframes click-sh-ca-b{from{transform:rotate(22deg) translate3d(0,0,0)}to{transform:rotate(22deg) translate3d(-896px,0,0)}}\n"
         );
@@ -1044,6 +1044,12 @@ const stageInfo = await page.evaluate((cls) => {{\n\
 if (!stageInfo) {{ await b.close(); process.exit(3); }}\n\
 await page.addStyleTag({{content:'body > *:not(:has([data-click-cap-stage])):not([data-click-cap-stage]){{visibility:hidden!important;pointer-events:none!important}} [data-click-cap-stage]{{visibility:visible!important;z-index:99999!important}}'}});\n\
 await page.waitForTimeout(350);\n\
+// Stationary y=0 time-drift baseline (4 samples across 2.85s) so periodic loops never look scroll-reactive\n\
+await page.evaluate(() => window.scrollTo(0, 0));\n\
+for (let s=0;s<4;s++) {{\n\
+  await page.screenshot({{path:path.join({:?},`s_${{s}}.png`),type:'png'}});\n\
+  if (s < 3) await page.waitForTimeout(950);\n\
+}}\n\
 const pcts = [0, 17, 33, 50, 67, 83, 100];\n\
 for (let i=0;i<pcts.length;i++) {{\n\
   const y = Math.round((stageInfo.maxScroll * pcts[i]) / 100);\n\
@@ -1067,7 +1073,7 @@ for (let f=0;f<30;f++) {{\n\
   await page.waitForTimeout(66);\n\
 }}\n\
 await b.close(); }})().catch(e=>{{console.error(e);process.exit(1);}});\n",
-        stage_cls, url, tmp_dir, tmp_dir, tmp_dir, tmp_dir
+        stage_cls, url, tmp_dir, tmp_dir, tmp_dir, tmp_dir, tmp_dir
     );
 
     let js_path = format!("{}/probe.js", tmp_dir);
@@ -1162,23 +1168,47 @@ await b.close(); }})().catch(e=>{{console.error(e);process.exit(1);}});\n",
     } else {
         scroll_delta
     };
-    // Emit Scroll-Driven Zero-JS GPU Shader Stage ONLY when genuinely scroll-reactive (verified by y=0 return check!)
-    if is_true_scroll_reactive(scroll_delta, return_delta) {
+    // Compute maximum stationary time-drift across y=0 baseline samples (`s_0..s_3`) and 40% samples (`t_0..t_3`)
+    let mut stat_metrics: Vec<FrameMetrics> = Vec::new();
+    for si in 0..4usize {
+        if let Some(srgb) = decode_png_rgb24(&format!("{}/s_{}.png", tmp_dir, si), w, h) {
+            stat_metrics.push(analyze_rgb24_frame(&srgb, w, h));
+        }
+    }
+    let mut t_metrics: Vec<FrameMetrics> = Vec::new();
+    for tf in &t_frames {
+        t_metrics.push(analyze_rgb24_frame(tf, w, h));
+    }
+    let mut time_baseline = 0.0f64;
+    for group in [&stat_metrics, &t_metrics] {
+        for a_i in 0..group.len() {
+            for b_i in (a_i + 1)..group.len() {
+                for s_idx in 0..5 {
+                    let a = group[a_i].stops[s_idx];
+                    let b = group[b_i].stops[s_idx];
+                    let d = ((a.0 as f64 - b.0 as f64).abs() + (a.1 as f64 - b.1 as f64).abs() + (a.2 as f64 - b.2 as f64).abs()) / 3.0;
+                    if d > time_baseline { time_baseline = d; }
+                }
+            }
+        }
+    }
+    // Emit Scroll-Driven Zero-JS GPU Shader Stage ONLY when genuinely scroll-reactive (exceeds stationary time-drift & returns at y=0!)
+    if is_true_scroll_reactive(scroll_delta, time_baseline, return_delta) {
         let mut bands: Vec<ShaderBand> = Vec::new();
         for i in 0..7usize {
             let m = &metrics[i];
             let mut residual_rel = String::new();
             let mut residual_strength = 0.0f64;
 
-            if m.grid_residual_rms >= 1.25 && m.grid_max_delta >= 3.8 {
+            if m.grid_residual_rms >= 2.05 && m.grid_max_delta >= 5.5 {
                 let rel_file = format!("public/_click/stage-band-{}.webp", pcts[i]);
                 if check_no_symlink_ancestors(out_dir, rel_file.as_str()).is_ok() {
                     let rgba = build_spatial_residual_rgba(&band_rgbs[i], w, h, m);
                     let out_webp = format!("{}/{}", out_dir, rel_file);
                     let tmp_raw = format!("{}/res_{}.rgba", tmp_dir, i);
-                    if encode_rgba_to_webp(&rgba, w, h, tmp_raw.as_str(), out_webp.as_str(), 86) {
+                    if encode_rgba_to_webp(&rgba, w, h, tmp_raw.as_str(), out_webp.as_str(), 72) {
                         residual_rel = format!("/_click/stage-band-{}.webp", pcts[i]);
-                        residual_strength = clamp_f64(0.92 + (m.grid_residual_rms - 1.25) * 0.04, 0.92, 1.00);
+                        residual_strength = clamp_f64(0.92 + (m.grid_residual_rms - 2.05) * 0.04, 0.92, 1.00);
                     }
                 }
             }

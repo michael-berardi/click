@@ -28,13 +28,13 @@ Porting a live 13-page production Astro agency site with `click port` — preser
 | Lighthouse Audit (Mobile / Desktop) | Live Astro Site | Click v0.4.0 Port | Delta |
 | --- | ---: | ---: | ---: |
 | Mobile Performance / A11y / BP / SEO | 42 / 100 / 100 / 100 | **99 / 100 / 100 / 100** | **+57 Performance** |
-| Mobile Largest Contentful Paint (LCP) | 7.9 s | **2.1 s** | **3.8× faster** |
-| Mobile Total Blocking Time (TBT) | 5,840 ms | **70 ms** | **83.4× lower** |
-| Mobile Speed Index (SI) | 5.0 s | **1.0 s** | **5.0× faster** |
+| Mobile Largest Contentful Paint (LCP) | 7.9 s | **2.3 s** | **3.4× faster** |
+| Mobile Total Blocking Time (TBT) | 5,840 ms | **0 ms** | **Eliminated** |
+| Mobile Speed Index (SI) | 5.0 s | **0.9 s** | **5.6× faster** |
 | Mobile JavaScript transferred | 496.5 KiB (38 scripts) | **0 B (0 scripts)** | **Eliminated** |
-| Mobile Total page weight | 857.7 KiB | **330.5 KiB** | **2.6× lighter** |
+| Mobile Total page weight | 857.7 KiB | **428.5 KiB** | **2.0× lighter** |
 | Desktop Performance / A11y / BP / SEO | 85 / 100 / 100 / 100 | **100 / 100 / 100 / 100** | **+15 Performance** |
-| Desktop LCP / TBT / Speed Index | 1.0 s / 240 ms / 2.3 s | **0.4 s / 0 ms / 0.3 s** | **2.5×–7.7× faster** |
+| Desktop LCP / TBT / Speed Index | 1.0 s / 240 ms / 2.3 s | **0.5 s / 0 ms / 0.3 s** | **2.0×–7.7× faster** |
 | Desktop JavaScript transferred | 538.4 KiB (45 scripts) | **0 B (0 scripts)** | **Eliminated** |
 
 ## Port Astro or Next.js sites in one command

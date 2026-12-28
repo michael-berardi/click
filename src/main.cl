@@ -1256,9 +1256,37 @@ fn test_zero_js_shader_stage_adapter() {
     assert_eq!(res.mode, "scroll-shader");
     assert!(!res.needs_media_csp);
     // Blocker 2: round-trip scroll reactivity rejects time-animated non-scroll canvases
-    assert!(port_shader::is_true_scroll_reactive(14.0, 0.8), "true scroll dive returning cleanly to y=0 must pass");
-    assert!(!port_shader::is_true_scroll_reactive(8.0, 7.5), "time-animated canvas that does not return at y=0 must route to forward-loop");
-    assert!(!port_shader::is_true_scroll_reactive(1.5, 0.1), "static canvas must not route to scroll-shader");
+    assert!(port_shader::is_true_scroll_reactive(14.0, 0.9, 0.8), "true scroll dive returning cleanly to y=0 must pass");
+    assert!(!port_shader::is_true_scroll_reactive(8.0, 1.0, 7.5), "time-animated canvas that does not return at y=0 must route to forward-loop");
+    assert!(!port_shader::is_true_scroll_reactive(27.0, 26.0, 1.0), "periodic 5s loop that happens to return to start at check0 must still route to forward-loop via stationary time_baseline");
+    assert!(!port_shader::is_true_scroll_reactive(1.5, 0.1, 0.1), "static canvas must not route to scroll-shader");
+    // Blocker 2 (R3): spatial residual alpha must transition smoothly across yn=0.68..0.84 with ZERO hard horizontal seam!
+    let sw: usize = 64;
+    let sh: usize = 100;
+    let mut seam_rgb = vec![0u8; sw * sh * 3];
+    for y in 0..sh {
+        for x in 0..sw {
+            let idx = (y * sw + x) * 3;
+            seam_rgb[idx] = 10;
+            seam_rgb[idx + 1] = if x > 20 && x < 44 { 34 } else { 28 };
+            seam_rgb[idx + 2] = 40;
+        }
+    }
+    let sm = port_shader::analyze_rgb24_frame(&seam_rgb, sw, sh);
+    let srgba = port_shader::build_spatial_residual_rgba(&seam_rgb, sw, sh, &sm);
+    let mut max_row_jump: f64 = 0.0;
+    let mut prev_mean: f64 = 0.0;
+    for y in 65..88 {
+        let mut rsum: f64 = 0.0;
+        for x in 0..sw { rsum += srgba[(y * sw + x) * 4 + 3] as f64; }
+        let cur_mean = rsum / (sw as f64);
+        if y > 65 {
+            let jump = (cur_mean - prev_mean).abs();
+            if jump > max_row_jump { max_row_jump = jump; }
+        }
+        prev_mean = cur_mean;
+    }
+    assert!(max_row_jump < 12.0, "horizontal seam detected across floor blend zone: max_row_jump={}", max_row_jump);
 
     // Blocker 4: caustic plane sizing covers any viewport (incl. 375px mobile) + 1024px travel without seam
     assert!(res.css.contains("width:calc(200vmax + 2048px)"), "caustic plane must be sized for seamless mobile + desktop loop");
