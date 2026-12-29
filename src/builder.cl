@@ -617,6 +617,28 @@ struct PageCss {
     auto_font: Option<String>,
 }
 
+/// Goes right before the link of an external stylesheet. A script that reads layout while that file loads makes
+/// WebKit style the page with browser defaults, and every transition then runs from them. Elements inside a
+/// `display: none` body have no style to start from. If the file never arrives, the animation shows the page
+/// after three seconds. Where the animation does not run, the property is unset and the body is visible.
+const STYLE_GATE: &str = "<style>@layer click-gate{html{animation:click-gate 1ms 3s both}body{display:var(--click-gate)}}@keyframes click-gate{0%{--click-gate:none}to{--click-gate:block}}</style>";
+/// Undoes the gate from inside the stylesheet. `revert-layer` gives way to any `display` the site sets, layered or not.
+const STYLE_GATE_RELEASE: &str = "@layer click-gate{html{animation:revert-layer}body{display:revert-layer}}";
+
+/// First in the file, so an unclosed block in the site's CSS cannot swallow it; last when the file has
+/// `@import` or `@namespace`, which browsers ignore after other rules.
+fn release_style_gate(css: &str) -> String {
+    let lower = css.to_ascii_lowercase();
+    if lower.contains("@import") || lower.contains("@namespace") {
+        format!("{}\n{}", css, STYLE_GATE_RELEASE)
+    } else if lower.starts_with("@charset") {
+        let end = css.find(';').map(|i| i + 1).unwrap_or(0);
+        format!("{}{}{}", &css[..end], STYLE_GATE_RELEASE, &css[end..])
+    } else {
+        format!("{}{}", STYLE_GATE_RELEASE, css)
+    }
+}
+
 fn finish_css(css: String, cfg: &SiteConfig) -> PageCss {
     let css = if cfg.minify { minify::minify_css(css.as_str()) } else { css };
     let auto_font = if cfg.preload_fonts && cfg.preload_font_list.is_empty() {
@@ -628,8 +650,10 @@ fn finish_css(css: String, cfg: &SiteConfig) -> PageCss {
     } else if cfg.inline_css {
         PageCss { file_text: String::new(), file_hash: String::new(), bytes, tag: format!("<style>{}</style>", escape_style_close(css.as_str())), auto_font }
     } else {
+        let css = release_style_gate(css.as_str());
+        let bytes = css.len();
         let file_hash = std::crypto::sha256::str(css.as_str())[..12].to_string();
-        let tag = format!("<link rel=\"stylesheet\" href=\"{}/_click/style.{}.css\">", cfg.base_path, file_hash);
+        let tag = format!("{}<link rel=\"stylesheet\" href=\"{}/_click/style.{}.css\">", STYLE_GATE, cfg.base_path, file_hash);
         PageCss { file_text: css, file_hash, bytes, tag, auto_font }
     }
 }

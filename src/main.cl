@@ -3618,6 +3618,40 @@ fn test_stylesheet_goes_before_the_first_head_script() {
     assert_eq!(builder::stylesheet_position("<p>no head</p>"), 0);
 }
 
+#[test]
+fn test_external_stylesheet_is_gated_until_it_arrives() {
+    let release = "@layer click-gate{html{animation:revert-layer}body{display:revert-layer}}";
+    let script = "<script type=\"module\" src=\"/app.mjs\"></script>";
+    for (minify, css) in [(true, "a { color: red; transition: color 1s; }\n"), (false, "a { color: red; transition: color 1s; }\n"), (true, "@charset \"utf-8\";\na { color: red; }\n"), (true, "@import \"/more.css\";\na { color: red; }\n")] {
+        for inline in [false, true] {
+            let dir = fresh_dir("click-style-gate");
+            put(&format!("{}/click.toml", dir), &format!("site_url = \"https://site.test\"\n[build]\nprecompress = false\nminify = {}\ninline_css = {}\n[security]\nzero_js = false\nallow_unsafe_scripts = true\n", minify, inline));
+            put(&format!("{}/public/app.mjs", dir), "document.body.offsetWidth;");
+            put(&format!("{}/public/more.css", dir), "b { color: red; }");
+            put(&format!("{}/src/styles/a.css", dir), css);
+            put(&format!("{}/src/pages/index.click", dir), &page_with(script, "<a href=\"/\">Home</a>"));
+            build_for(&dir, "cloudflare");
+            let html = std::fs::read_to_string(format!("{}/dist/index.html", dir)).unwrap();
+            if inline {
+                assert!(!html.contains("click-gate"), "{}", html);
+            } else {
+                // The gate, then the link, then the script that may read layout
+                let gate = html.find("<style>@layer click-gate{").expect("gate");
+                let link = html.find("</style><link rel=\"stylesheet\" href=\"/_click/style.").expect("link right after the gate");
+                assert!(gate < link && link < html.find("<script").unwrap(), "{}", html);
+                assert!(html.contains("0%{--click-gate:none}to{--click-gate:block}"), "{}", html);
+                let name = html.split_once("/_click/").unwrap().1.split_once('"').unwrap().0.to_string();
+                let text = std::fs::read_to_string(format!("{}/dist/_click/{}", dir, name)).unwrap();
+                assert_eq!(text.matches(release).count(), 1, "{}", text);
+                if css.starts_with("@import") { assert!(text.starts_with("@import") && text.ends_with(release), "{}", text); }
+                else if css.starts_with("@charset") { assert!(text.starts_with(&format!("@charset \"utf-8\";{}", release)), "{}", text); }
+                else { assert!(text.starts_with(release), "{}", text); }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
 /// Site with one page: `body` inside `<main>`, `toml` after the site address.
 fn primitive_site(name: &str, toml: &str, body: &str) -> String {
     let dir = fresh_dir(name);

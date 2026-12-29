@@ -11,6 +11,17 @@
 5. **Parallel multi-codec precompression** (`src/compress.cl`): Generates `.br` (Brotli-11), `.zst` (Zstd-19), and `.gz` (Gzip-9) sidecars cached by content SHA-256 in `.click-cache/`.
 6. **Atomic audit & publish** (`src/security.cl`, `src/builder.cl`): Tokenizes and audits every compiled HTML page and public `.html`/`.svg` asset. Builds into a staging directory and swaps into `dist/` only after all security and WCAG checks pass. Emits `sitemap.xml`, `robots.txt`, and Cloudflare Pages/Workers `_headers`.
 
+### External stylesheet gate
+
+With `inline_css = false`, WebKit runs `async`, `defer` and module scripts without waiting for the stylesheet. When one of them reads layout (`offsetWidth`, `getBoundingClientRect()`), WebKit styles the page with browser defaults, and when the stylesheet arrives every CSS transition runs from those colors. `blocking="render"` on the link does not prevent it. Neither does link order when the script is `async`, `defer` or a module. Without a layout read nothing flashes.
+
+Click writes a small `<style>` before the link that sets `display: none` on the body, and the first rule of the stylesheet undoes it. Elements in a hidden body have no earlier style, so no transition starts. Both rules are in the cascade layer `click-gate` and the second uses `revert-layer`, so any `display` that your stylesheet sets on the body applies.
+
+- Until the stylesheet arrives, layout reads return 0. Measure on `load` or with a `ResizeObserver`.
+- If the stylesheet fails, an animation shows the page after three seconds. A stylesheet slower than that can flash as before.
+- A CSP without `'unsafe-inline'` for styles blocks the gate, and the page loads as it did without it.
+- Transitions on the `<html>` element itself are not covered, nor are pages whose own inline styles set `display` on the body.
+
 ### Release guards (`src/guards.cl`)
 
 Every build and check inspects the staged output and Worker source. `--strict` turns these warnings into failures.
