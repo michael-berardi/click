@@ -1,28 +1,28 @@
 # Click
 
-Click is a zero-JavaScript web framework. On an Apple M5 Max, Click rebuilt five pages in **30 ms**. Stock Astro v7.5.4 took **523 ms** for the same pages.
+Click is a zero-JavaScript web framework. On an Apple M5 Max, Click rebuilt five pages in **33 ms**. Stock Astro v7.5.4 took **656 ms** for the same pages.
 
 What still works with JavaScript off? On a production agency site we ported from Astro, visitors could switch tabs, open the mobile menu and change accessibility settings. Mobile Lighthouse measured **0 B of JavaScript** and **2.3 s** to paint the largest element, down from 496.5 KiB and 7.9 s.
 
 [Try it on a copy of your site](#quick-start). Click writes the port to a new directory. Keep your current build and deployment in place while you compare them.
 
-## Click v0.7.3 vs stock Astro v7.5.4
+## Click v0.8.0 vs stock Astro v7.5.4
 
 Both frameworks built the same five pages with the same layout, stylesheet and card grid. We ran the benchmark three times on one 18-core Apple M5 Max running macOS and report medians. Each run alternated five cold and five warm builds. For serving, we compared `click serve` with `astro preview` over local HTTP/1.1 keep-alive: 5,000 requests with 16 clients and 1,000 with one.
 
-| Metric | Click v0.7.3 | Stock Astro v7.5.4 | Difference |
+| Metric | Click v0.8.0 | Stock Astro v7.5.4 | Difference |
 | --- | ---: | ---: | ---: |
-| Warm rebuild (median) | **30 ms** | 523 ms | 17.4× faster |
-| Cold build (median) | **58 ms** | 526 ms | 9.1× faster |
-| Throughput (16 clients) | **47,536 req/sec** | 8,465 req/sec | 5.6× higher |
-| p99 latency (16 clients) | **661 µs** | 4,205 µs | 6.4× lower |
-| Server memory (RSS) | **5.5 MiB** | 240.9 MiB | 43.8× less RAM |
-| Install footprint | **1.80 MiB** | 176 MiB | 98× smaller |
-| Throughput (1 client) | **21,138 req/sec** | 4,491 req/sec | 4.7× higher |
-| p50 latency (1 client) | **45 µs** | 206 µs | 4.6× lower |
-| p99 latency (1 client) | **88 µs** | 446 µs | 5.1× lower |
+| Warm rebuild (median) | **33 ms** | 656 ms | 19.9× faster |
+| Cold build (median) | **72 ms** | 636 ms | 8.8× faster |
+| Throughput (16 clients) | **45,229 req/sec** | 6,911 req/sec | 6.5× higher |
+| p99 latency (16 clients) | **756 µs** | 6,919 µs | 9.2× lower |
+| Server memory (RSS) | **5.5 MiB** | 242.5 MiB | 44.1× less RAM |
+| Install footprint | **2.06 MiB** | 176 MiB | 85× smaller |
+| Throughput (1 client) | **19,509 req/sec** | 2,696 req/sec | 7.2× higher |
+| p50 latency (1 client) | **45 µs** | 320 µs | 7.1× lower |
+| p99 latency (1 client) | **126 µs** | 1,140 µs | 9.0× lower |
 
-RSS measures the serving process after requests. Install size compares the stripped Click binary with Astro’s `node_modules` directory. Ratios use unrounded measurements. [Inspect the raw runs](docs/BENCHMARKS.md) or run [the benchmark](bench/astro-vs-click.sh) from this repository:
+Other work was running on the machine during all three runs. RSS measures the serving process after requests. Install size compares the stripped Click binary with Astro’s `node_modules` directory. Ratios use unrounded measurements. [Inspect the raw runs](docs/BENCHMARKS.md) or run [the benchmark](bench/astro-vs-click.sh) from this repository:
 
 ```sh
 bash bench/astro-vs-click.sh
@@ -45,6 +45,19 @@ This separate Lighthouse audit compares the live agency site with its Click port
 | Desktop performance | **100/100** | 85/100 |
 
 Both sites scored 100 in accessibility, best practices and SEO on mobile and desktop.
+
+## Interactive components, no JavaScript
+
+Tabs, accordions, dialogs, menus, filters, carousels and tables of contents are built in. They compile to HTML and CSS, support the keyboard and reduced motion, and send **0 B of JavaScript** by default:
+
+```html
+<ClickTabs label="Plans">
+  <ClickTab label="Monthly">...</ClickTab>
+  <ClickTab label="Yearly" open>...</ClickTab>
+</ClickTabs>
+```
+
+Need live calculation? Add a Clack file to the `[wasm]` table. `click build` compiles it to WebAssembly and checks every call against its exports. `<ClickWasm>` connects it to form inputs with small scripts that Click writes. [See every component](docs/PRIMITIVES.md) or [build a WebAssembly calculator](docs/PRIMITIVES.md#webassembly-from-clack).
 
 ## Which sites fit
 
