@@ -430,6 +430,10 @@ pub struct RenderContext {
     pub collected_styles: Vec<String>,
     /// Digests of `collected_styles`, in the same order.
     pub style_hashes: Vec<String>,
+    /// Names in `{name}` that the page itself uses but nothing defines: they render as empty text.
+    pub undefined: Vec<String>,
+    /// Layouts and components leave optional values out on purpose, so only the page's own text is watched.
+    pub watch_undefined: bool,
 }
 
 impl RenderContext {
@@ -550,7 +554,12 @@ pub fn render_template(
     }
     let after_flow = expand_control_flow(ctx, template, scope, slot_html, depth)?;
     let after_components = expand_components(ctx, after_flow.as_str(), scope, slot_html, depth)?;
-    interpolate_expressions(after_components.as_str(), scope)
+    let mut missing: Vec<String> = Vec::new();
+    let out = interpolate_expressions(after_components.as_str(), scope, &mut missing)?;
+    if ctx.watch_undefined {
+        for name in missing { if !ctx.undefined.contains(&name) { ctx.undefined.push(name); } }
+    }
+    Ok(out)
 }
 
 fn expand_control_flow(
@@ -958,7 +967,10 @@ fn expand_components(
                                 obj.insert(k.clone(), v.clone());
                             }
                         }
-                        let rendered = render_template(ctx, comp.body.as_str(), &comp_scope, rendered_children.as_str(), depth + 1)?;
+                        let watching = std::mem::replace(&mut ctx.watch_undefined, false);
+                        let rendered = render_template(ctx, comp.body.as_str(), &comp_scope, rendered_children.as_str(), depth + 1);
+                        ctx.watch_undefined = watching;
+                        let rendered = rendered?;
                         if let Some(attr) = scope_attr {
                             out.push_str(&format!("<div {} style=\"display:contents\">{}</div>", attr, rendered));
                         } else {
@@ -1115,7 +1127,7 @@ fn interpolate_string_simple(s: &str, scope: &serde_json::Value) -> String {
 }
 
 /// Interpolate `{expr}` (HTML-escaped) and `{@raw expr}` (validated raw HTML).
-fn interpolate_expressions(input: &str, scope: &serde_json::Value) -> Result<String, String> {
+fn interpolate_expressions(input: &str, scope: &serde_json::Value, missing: &mut Vec<String>) -> Result<String, String> {
     let bytes = input.as_bytes();
     let n = bytes.len();
     let mut out = String::with_capacity(n);
@@ -1174,6 +1186,8 @@ fn interpolate_expressions(input: &str, scope: &serde_json::Value) -> Result<Str
                     let s = value_to_string(&v);
                     check_attr_context(&out, inner, s.as_str())?;
                     out.push_str(seal(security::escape_html(s.as_str()).as_str()).as_str());
+                } else if scope.get(inner.split('.').next().unwrap_or(inner)).is_none() {
+                    missing.push(inner.to_string());
                 }
                 i = j + 1;
                 continue;

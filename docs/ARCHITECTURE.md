@@ -17,6 +17,7 @@ Every build and check inspects the staged output and Worker source. `--strict` t
 | :--- | :--- |
 | `wasm-csp` | The output has `.wasm` files or `security.wasm_scripts` is set, and the effective CSP lacks `'wasm-unsafe-eval'` |
 | `duplicate-id` | One page uses an `id` more than once, outside `<template>` and SVG `<defs>` |
+| `undefined-value` | A page uses `{name}` and nothing defines it, so it renders as nothing. Write `{{name}}` for literal braces. Layouts and components may leave values out |
 | `not-found-canonical` | A `404.html` page declares a canonical URL, `hreflang` alternates or `og:url` |
 | `turnstile-ready` | A script calls `turnstile.ready(`, which fails when `api.js` loads with `async` or `defer` |
 | `worker-redirect-error` | `src/worker.*`, `src/worker/`, `src/edge/`, `worker/`, `functions/`, or `_worker.js` sets `redirect: "error"` |

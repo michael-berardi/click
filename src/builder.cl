@@ -686,6 +686,8 @@ fn compile_single_page(
         layouts: layouts.clone(),
         collected_styles: Vec::new(),
         style_hashes: Vec::new(),
+        undefined: Vec::new(),
+        watch_undefined: true,
     };
 
     if let Some(style_list) = doc.frontmatter.get("styles") {
@@ -770,6 +772,7 @@ fn compile_single_page(
         ctx.add_style(st.as_str());
     }
 
+    ctx.watch_undefined = false;
     let mut final_html = if let Some(layout_doc) = layout_opt {
         render_template(&mut ctx, layout_doc.body.as_str(), &scope, page_html.as_str(), 0)?
     } else {
@@ -890,7 +893,14 @@ fn compile_single_page(
     } else {
         compress::measure_transfer(out_path.as_str(), final_html.as_bytes(), cfg.iw10_budget_bytes, use_br, use_gz, cache_dir, fast_compress)
     };
-    let findings = security::audit_html(route, final_html.as_str(), transfer.as_ref().map(|t| t.bytes).unwrap_or(0), cfg);
+    let mut findings = security::audit_html(route, final_html.as_str(), transfer.as_ref().map(|t| t.bytes).unwrap_or(0), cfg);
+    if !ctx.undefined.is_empty() {
+        let names: Vec<String> = ctx.undefined.iter().take(8).map(|n| format!("{{{}}}", n)).collect();
+        findings.push(security::AuditFinding {
+            severity: "warn".to_string(), rule: "undefined-value".to_string(),
+            message: format!("{}: {} is not defined and renders as nothing. Define it in the frontmatter or data, or write {{{{name}}}} for literal braces.", route, names.join(", ")),
+        });
+    }
     let share_refs = security::share_image_refs(final_html.as_str());
     let noindex = security::is_noindex(final_html.as_str());
     let mut alternates: Vec<(String, String)> = Vec::new();

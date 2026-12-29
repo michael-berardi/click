@@ -491,6 +491,8 @@ fn test_template_injection_sealed_and_utf8_safe() {
         layouts: std::collections::HashMap::new(),
         collected_styles: Vec::new(),
         style_hashes: Vec::new(),
+        undefined: Vec::new(),
+        watch_undefined: true,
     };
     let scope = serde_json::json!({
         "evil": "{@raw raw_xss}",
@@ -535,6 +537,8 @@ fn test_opus_signoff_blockers_fixed() {
         layouts: std::collections::HashMap::new(),
         collected_styles: Vec::new(),
         style_hashes: Vec::new(),
+        undefined: Vec::new(),
+        watch_undefined: true,
     };
     let scope = serde_json::json!({ "show": true });
     let r = template::render_template(&mut ctx, "Élan {#if show}ok{/if}é — end", &scope, "", 0).unwrap();
@@ -2378,6 +2382,25 @@ fn test_payment_advisory_host_boundaries_and_settings() {
     let mut events = security::PaymentHints::default();
     events.note("case 'checkout.session.completed': case 'checkout.session.expired': case \"billing.meter.created\":");
     assert!(events.origins.is_empty(), "{:?}", events.origins);
+}
+
+#[test]
+fn test_undefined_value_in_a_page_is_reported() {
+    let dir = guard_site("click-undefined-value", "", "");
+    let mut opts = builder::BuildOptions::defaults();
+    put(&format!("{}/src/layouts/base.click", dir), "<!doctype html><html lang=en><head><title>{title}</title><meta name=description content=\"{optional}\"></head><body><main id=main-content><slot /></main></body></html>");
+    put(&format!("{}/src/components/Note.click", dir), "<p>{unset_prop}</p>");
+    let page = |body: &str| format!("---\ntitle = \"T\"\nlayout = \"base\"\nempty = \"\"\n---\n<h1>{{title}}{{empty}}</h1><Note />{}", body);
+    put(&format!("{}/src/pages/index.click", dir), &page("<p data-many=\"{{n}} results\">{{{{literal}}}}</p>"));
+    let ok = builder::build_site_ex(&dir, &opts).unwrap();
+    assert!(!has_rule(&ok.findings, "undefined-value"), "{:?}", ok.findings.iter().map(|f| f.message.clone()).collect::<Vec<_>>());
+    put(&format!("{}/src/pages/index.click", dir), &page("<p data-many=\"{n} results\">{typo.name}{n}</p>"));
+    let rep = builder::build_site_ex(&dir, &opts).unwrap();
+    let hit = rep.findings.iter().find(|f| f.rule == "undefined-value").unwrap();
+    assert!(hit.message.contains("{n}, {typo.name} is not defined"), "{}", hit.message);
+    opts.fail_on_warning = true;
+    assert!(builder::build_site_ex(&dir, &opts).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
