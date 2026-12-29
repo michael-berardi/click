@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.3 — 2026-12-28
 
 - **HTML budget on Cloudflare**: `perf-iw10` now also checks builds without sidecars (`--target cloudflare`, `precompress = false`), which used to pass unmeasured. `click build` prints the measured size and codec, and the manifest has them as `transfer_bytes` and `transfer_codec`. Brotli is measured whenever Gzip is above the budget, so the result matches a build with sidecars. `--strict` builds can fail on pages that were over the budget all along.
 - **Manifest change**: `br_bytes`, `zst_bytes` and `gz_bytes` in `click-manifest.json` and `.click-cache/last-manifest.json` are now nullable. They are `null` when that sidecar was not written, always so with `--target cloudflare`; before, they held the uncompressed size. Scripts that read them as numbers must handle `null` or use `transfer_bytes`.
@@ -9,6 +9,7 @@
 - **New warning `headers-shadow-immutable`**: a wildcard `/_click/*` rule in `public/_headers` replaces the one-year cache of content-hashed files.
 - **New check `asset-size`**: a note from 10 MiB, a warning from 15 MiB, and an error above Cloudflare's 25 MiB per-file limit with `--target cloudflare`. Files excluded by `.assetsignore` do not count on Workers. Cloudflare Pages does not read that file, so there they do.
 - Cache rules for sites with many hashed files are built without rescanning the file list for each one.
+- The benchmarks against stock Astro are re-measured with this release and Astro 7.5.4, as medians of three runs.
 
 ## 0.7.2 (2026-12-28)
 
