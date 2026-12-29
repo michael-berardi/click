@@ -3766,6 +3766,13 @@ fn test_v080_toc_reads_the_finished_page() {
     let m = markup(&strict_html(&dir));
     assert!(m.contains("<ol><li><a href=\"#a-b\">A &amp; B</a><ol><li><a href=\"#own\">Sub</a></li></ol></li><li><a href=\"#a-b-2\">A &amp; B</a></li></ol>"), "{}", m);
     assert!(m.contains("<h2 id=\"a-b\">A &amp; <em>B</em></h2>") && m.contains("<h2>Hidden</h2>") && m.contains("<h4>Deep</h4>"), "{}", m);
+    // Only a list in a column of its own may follow the reader; elsewhere it would cover the text
+    assert!(m.contains("class=\"click-toc\""), "{}", m);
+    put(&format!("{}/src/pages/two.click", dir), &page_with("", "<ClickToc label=\"C\" sticky /><h2>One</h2>"));
+    strict_html(&dir);
+    let two = std::fs::read_to_string(format!("{}/dist/two/index.html", dir)).unwrap();
+    assert!(two.contains("class=\"click-toc click-toc-s\"") && two.contains(".click-toc-s{position:sticky"), "{}", two);
+    std::fs::remove_file(format!("{}/src/pages/two.click", dir).as_str()).unwrap();
     // A layout may offer a table of contents to pages without headings
     put(&format!("{}/src/pages/index.click", dir), "---\nlayout = \"L\"\n---\n<h1>T</h1>");
     assert!(!markup(&strict_html(&dir)).contains("Contents"));
@@ -3773,8 +3780,48 @@ fn test_v080_toc_reads_the_finished_page() {
 }
 
 #[test]
+fn test_v080_values_from_data_never_become_attributes() {
+    let dir = primitive_site("click-v080-attrs", "", "");
+    put(&format!("{}/src/data.json", dir), "{\"v\":\"x id=no class=foo aria-describedby=bar title=hit y\"}");
+    let page = page_with("", "<ClickToc id=\"contents\" label=\"Contents\" /><h2 title=\"{v}\">Contents</h2><h2 id=\"\">Next</h2><ClickField label=\"L\" hint=\"H\"><input-mask></input-mask><input\n\tclass='own \"q\"' placeholder=\"{v}\"></ClickField>");
+    put(&format!("{}/src/pages/index.click", dir), &format!("---\ntitle = \"A\"\ndata = \"src/data.json\"\n---\n{}", page));
+    let m = markup(&strict_html(&dir));
+    let input = m.split("<input").nth(2).unwrap().split('>').next().unwrap().to_string();
+    assert!(input.contains("placeholder=\"x id=no class=foo aria-describedby=bar title=hit y\"") && input.contains("class=\"click-field-c own &quot;q&quot;\"") && input.contains("id=\"click-field-"), "{}", m);
+    assert!(m.contains("<h2 id=\"contents-2\" title=\"x id=no") && m.contains("<a href=\"#contents-2\">") && m.contains("<h2 id=\"next\">Next</h2>") && !m.contains("for=\"no\""), "{}", m);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v080_persist_keeps_choices_without_storage() {
+    let js = primitives::PERSIST_JS;
+    // Reading failed: leave the inputs alone. Saving failed: do not restore over the new choice.
+    assert!(js.contains("if(s===undefined)continue;") && js.contains(".join(\" \"));R()})})"), "{}", js);
+    for js in [js, wasm::BINDER_JS] { for bad in ["innerHTML", "eval(", "Function(", "document.write"] { assert!(!js.contains(bad), "{}", bad); } }
+}
+
+#[test]
+fn test_v080_wasm_refuses_symlinked_sources() {
+    let dir = primitive_site("click-v080-wasm-links", "[wasm]\ncalc = \"src/client/calc.cl\"", "<p>x</p>");
+    let outside = fresh_dir("click-v080-wasm-outside");
+    put(&format!("{}/calc.cl", outside), CALC_CL);
+    put(&format!("{}/util/mod.cl", outside), "pub fn one() -> i64 { 1 }\n");
+    std::fs::create_dir_all(format!("{}/src/client", dir)).unwrap();
+    for (target, link) in [("calc.cl", "calc.cl"), ("calc.cl", "extra.cl"), ("util", "util")] {
+        let at = format!("{}/src/client/{}", dir, link);
+        if link != "calc.cl" { put(&format!("{}/src/client/calc.cl", dir), CALC_CL); }
+        std::os::unix::fs::symlink(&format!("{}/{}", outside, target), &at).unwrap();
+        let error = builder::build_site(&dir, true).err().unwrap_or_default();
+        assert!(error.contains("refused symlink path") && error.contains(link), "{} gave: {}", link, error);
+        std::fs::remove_file(at.as_str()).unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[test]
 fn test_v080_hashes_of_digits_are_hashes_and_dates_are_not() {
-    for (path, hashed) in [("_click/a.123456789012.mjs", true), ("_click/a.98765432.wasm", true), ("_click/a.abcdefabcdef.mjs", true), ("_click/a.20261228.mjs", false), ("_click/a-202612281530.mjs", false), ("_click/a.facadeed.mjs", false), ("_click/calc.mjs", false)] {
+    for (path, hashed) in [("_click/a.123456789012.mjs", true), ("_click/a.98765432.wasm", true), ("_click/a.abcdefabcdef.mjs", true), ("_click/a.20261228.mjs", false), ("_click/a-202612281530.mjs", false), ("_click/a-28122026.mjs", false), ("_click/a-12282026.mjs", false), ("_click/a.facadeed.mjs", false), ("_click/calc.mjs", false)] {
         assert_eq!(security::is_content_hashed(path), hashed, "{}", path);
     }
 }
@@ -3932,12 +3979,19 @@ fn test_v080_guards_js_budget_replaceable_and_duplicates() {
     assert!(guards::replaceable_parts("form.addEventListener('submit',send)").is_empty());
 
     put(&format!("{}/public/a.js", dir), "class E extends Error{constructor(){this.name='ZodError'}}");
-    assert!(strict_error(&dir, "").contains("[js-duplicate-lib] /a.js: contains zod"));
+    // Notes only: a site that ships these libraries on purpose still passes `--strict`
+    let duplicate = || -> String {
+        assert_eq!(strict_error(&dir, ""), "");
+        let found = builder::build_site(&dir, true).unwrap().findings;
+        let Some(f) = found.iter().find(|f| f.rule == "js-duplicate-lib") else { return String::new(); };
+        format!("{} {}", f.severity, f.message)
+    };
+    assert!(duplicate().starts_with("info /a.js: contains zod"), "{}", duplicate());
     let mut shared = String::new();
     for i in 0..60 { shared.push_str(&format!("const v{}=[{}];", i, format!("{},", i).repeat(100))); }
     put(&format!("{}/public/a.js", dir), &format!("one();{}", shared));
-    assert_eq!(strict_error(&dir, ""), "");
+    assert_eq!(duplicate(), "");
     put(&format!("{}/public/b.js", dir), &format!("two();{}", shared));
-    assert!(strict_error(&dir, "").contains("/a.js and /b.js contain the same"), "{}", strict_error(&dir, ""));
+    assert!(duplicate().starts_with("info /a.js and /b.js contain the same"), "{}", duplicate());
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -6,15 +6,16 @@
 
 use std::collections::{HashMap, HashSet};
 use crate::security;
-use crate::template::{extract_tag_attr, find_balanced_html_close, find_gt_quoted, seal, RenderContext};
+use crate::template::{find_balanced_html_close, find_gt_quoted, seal, RenderContext};
 use crate::wasm;
 
 const OPEN: char = '\u{3}';
 const SEP: char = '\u{4}';
 const CLOSE: char = '\u{5}';
 
-/// Restores and saves the choices in every `[data-click-persist]` group. Failing storage changes nothing.
-pub const PERSIST_JS: &str = r#"const G=[...document.querySelectorAll("[data-click-persist]")],S=(g,f)=>{try{return f(localStorage,g.dataset.clickPersist)}catch{}},R=()=>{for(const g of G){const s=S(g,(l,k)=>l.getItem(k)),v=s?.split(" ");for(const i of g.querySelectorAll("input"))i.checked=v?v.includes(i.value):i.defaultChecked}};R();addEventListener("pageshow",R);addEventListener("storage",R);for(const g of G){g.addEventListener("change",()=>{S(g,(l,k)=>l.setItem(k,[...g.querySelectorAll("input:checked")].map(i=>i.value).join(" ")));R()});g.addEventListener("reset",()=>{S(g,(l,k)=>l.removeItem(k));setTimeout(R)})}
+/// Restores and saves the choices in every `[data-click-persist]` group. When storage fails, the choices stay as
+/// the visitor set them and last for the page: `S` is then undefined, while a missing entry is null.
+pub const PERSIST_JS: &str = r#"const G=[...document.querySelectorAll("[data-click-persist]")],S=(g,f)=>{try{return f(localStorage,g.dataset.clickPersist)}catch{}},R=()=>{for(const g of G){const s=S(g,(l,k)=>l.getItem(k));if(s===undefined)continue;const v=s?.split(" ");for(const i of g.querySelectorAll("input"))i.checked=v?v.includes(i.value):i.defaultChecked}};R();addEventListener("pageshow",R);addEventListener("storage",R);for(const g of G){g.addEventListener("change",()=>{S(g,(l,k)=>{l.setItem(k,[...g.querySelectorAll("input:checked")].map(i=>i.value).join(" "));R()})});g.addEventListener("reset",()=>{S(g,(l,k)=>l.removeItem(k));setTimeout(R)})}
 "#;
 
 pub fn persist_path() -> String { wasm::hashed_script("click-persist", PERSIST_JS) }
@@ -151,7 +152,7 @@ const TOC_CSS: &str = "
 .click-toc ol ol{padding-left:1rem}
 .click-toc a{display:flex;align-items:center;min-height:44px;color:inherit}
 .click-toc a:focus-visible{outline:2px solid;outline-offset:-2px}
-@media (min-width:64rem){.click-toc{position:sticky;top:1rem;max-height:calc(100vh - 2rem);overflow:auto}}
+@media (min-width:64rem){.click-toc-s{position:sticky;top:1rem;max-height:calc(100vh - 2rem);overflow:auto}}
 ";
 
 const FIELD_CSS: &str = "
@@ -340,7 +341,8 @@ pub fn render(ctx: &mut RenderContext, tag: &str, map: &HashMap<String, serde_js
             let levels = p.raw("levels").unwrap_or_else(|| "2,3".to_string());
             if !levels.split(',').all(|l| matches!(l.trim(), "1" | "2" | "3" | "4" | "5" | "6")) { ctx.problem(format!("<ClickToc> levels=\"{}\" must list heading levels such as 2,3", levels)); }
             let id = p.id(ctx, "toc");
-            marker('O', &[label, levels, id, p.class("click-toc")], "")
+            // In the same column as the text, a sticky list would slide over it
+            marker('O', &[label, levels, id, p.class(if p.flag("sticky") { "click-toc click-toc-s" } else { "click-toc" })], "")
         }
         "ClickField" => form_field(ctx, &p, children),
         "ClickWasm" => wasm_form(ctx, &p, children),
@@ -543,16 +545,50 @@ fn theme(ctx: &mut RenderContext, p: &Props) -> String {
     out
 }
 
+/// Where the attribute `name` of an opening tag starts and ends, and its value as written. Unlike a text search
+/// this never takes words inside another attribute's value, which may come from data, for an attribute.
+fn attr_span(tag: &str, name: &str) -> Option<(usize, usize, String)> {
+    let b = tag.as_bytes();
+    let space = |i: usize| i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b'/');
+    let mut i = 1usize;
+    while i < b.len() && !space(i) && b[i] != b'>' { i += 1; }
+    loop {
+        while space(i) { i += 1; }
+        if i >= b.len() || b[i] == b'>' { return None; }
+        let at = i;
+        i += 1;
+        while i < b.len() && !space(i) && !matches!(b[i], b'=' | b'>') { i += 1; }
+        let name_end = i;
+        let mut j = i;
+        while j < b.len() && b[j].is_ascii_whitespace() { j += 1; }
+        let mut value = String::new();
+        if j < b.len() && b[j] == b'=' {
+            j += 1;
+            while j < b.len() && b[j].is_ascii_whitespace() { j += 1; }
+            let quote = if j < b.len() && matches!(b[j], b'"' | b'\'') { b[j] } else { 0 };
+            if quote != 0 { j += 1; }
+            let from = j;
+            while j < b.len() && (if quote != 0 { b[j] != quote } else { !b[j].is_ascii_whitespace() && b[j] != b'>' }) { j += 1; }
+            value = tag[from..j].to_string();
+            i = if quote != 0 { std::cmp::min(j + 1, b.len()) } else { j };
+        }
+        if tag[at..name_end].eq_ignore_ascii_case(name) { return Some((at, i, value)); }
+    }
+}
+
+/// Value of an attribute, safe to repeat between double quotes.
+fn attr_value(tag: &str, name: &str) -> Option<String> { attr_span(tag, name).map(|(_, _, v)| v.replace('"', "&quot;")) }
+
 /// Start of the first form control in `html`, hidden inputs aside, and the length of its tag.
 fn first_control(html: &str) -> Option<(usize, usize)> {
     let lower = html.to_ascii_lowercase();
     let mut pos = 0usize;
     while let Some(rel) = lower[pos..].find('<') {
         let at = pos + rel;
-        let hit = ["<input", "<select", "<textarea"].iter().any(|t| lower[at..].starts_with(*t));
+        let hit = ["<input", "<select", "<textarea"].iter().any(|t| lower[at..].strip_prefix(*t).map(|r| r.starts_with(|c: char| c.is_whitespace() || c == '>' || c == '/')).unwrap_or(false));
         if hit {
             let len = find_gt_quoted(&html[at..])? + 1;
-            let hidden = extract_tag_attr(&html[at..at + len], "type").map(|t| t.eq_ignore_ascii_case("hidden")).unwrap_or(false);
+            let hidden = attr_value(&html[at..at + len], "type").map(|t| t.eq_ignore_ascii_case("hidden")).unwrap_or(false);
             if !hidden { return Some((at, len)); }
         }
         pos = at + 1;
@@ -562,12 +598,9 @@ fn first_control(html: &str) -> Option<(usize, usize)> {
 
 /// `tag` with `value` added to the front of the space-separated attribute `name`.
 fn add_token(tag: &str, name: &str, value: &str) -> String {
-    let head = format!(" {}=", name);
-    if let (Some(old), Some(at)) = (extract_tag_attr(tag, name), tag.to_ascii_lowercase().find(head.as_str())) {
-        let start = at + head.len();
-        let quoted = tag[start..].starts_with('"') || tag[start..].starts_with('\'');
-        let end = start + old.len() + if quoted { 2 } else { 0 };
-        return format!("{}\"{} {}\"{}", &tag[..start], value, old, &tag[end..]);
+    if let Some((at, end, old)) = attr_span(tag, name) {
+        let joined = format!("{} {}", value, old.replace('"', "&quot;"));
+        return format!("{}{}=\"{}\"{}", &tag[..at], name, joined.trim_end(), &tag[end..]);
     }
     let name_end = tag.find(|c: char| c.is_whitespace() || c == '>' || c == '/').unwrap_or(tag.len());
     format!("{} {}=\"{}\"{}", &tag[..name_end], name, value, &tag[name_end..])
@@ -581,9 +614,9 @@ fn form_field(ctx: &mut RenderContext, p: &Props, children: &str) -> String {
         return children.to_string();
     };
     let mut tag = children[at..at + len].to_string();
-    let id = match extract_tag_attr(&tag, "id") {
-        Some(id) => id,
-        None => { let id = ctx.next_id("field"); tag = add_token(&tag, "id", &id); id }
+    let id = match attr_value(&tag, "id") {
+        Some(id) if !id.is_empty() => id,
+        _ => { let id = ctx.next_id("field"); tag = add_token(&tag, "id", &id); id }
     };
     let (hint, error) = (p.raw("hint").unwrap_or_default(), p.raw("error").unwrap_or_default());
     tag = add_token(&tag, "class", "click-field-c");
@@ -656,7 +689,7 @@ fn headings(html: &str, levels: &[u8]) -> Vec<Heading> {
         let open = &html[at..at + gt + 1];
         let body = (at + gt + 1).min(end);
         pos = body;
-        let popover = open[1..].split_whitespace().any(|t| t.trim_end_matches('>').split('=').next() == Some("popover"));
+        let popover = attr_span(open, "popover").is_some();
         if popover || matches!(name.as_str(), "nav" | "dialog" | "template" | "script" | "style" | "svg" | "textarea") {
             if !open.ends_with("/>") { if let Some(close) = find_balanced_html_close(&html[body..], &name) { pos = (body + close).min(end); } }
             continue;
@@ -666,7 +699,7 @@ fn headings(html: &str, levels: &[u8]) -> Vec<Heading> {
         let Some(close) = lower[body..].find(&format!("</{}", name)) else { continue; };
         let text = plain_text(&html[body..body + close]);
         pos = (body + close).min(end);
-        if !text.is_empty() { found.push(Heading { level, at, open_len: gt + 1, id: extract_tag_attr(open, "id").filter(|i| !i.is_empty()), text }); }
+        if !text.is_empty() { found.push(Heading { level, at, open_len: gt + 1, id: attr_value(open, "id").filter(|i| !i.is_empty()), text }); }
     }
     found
 }
@@ -703,7 +736,7 @@ fn element_content<'a>(html: &'a str, id: &str) -> Option<&'a str> {
         let name: String = html[at + 1..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
         let Some(gt) = (if name.is_empty() { None } else { find_gt_quoted(&html[at..]) }) else { pos = at + 1; continue; };
         let body = at + gt + 1;
-        if extract_tag_attr(&html[at..body], "id").as_deref() == Some(id) {
+        if attr_value(&html[at..body], "id").as_deref() == Some(id) {
             return Some(&html[body..body + find_balanced_html_close(&html[body..], &name)?]);
         }
         pos = body;
@@ -733,6 +766,8 @@ pub fn finish(ctx: &mut RenderContext, mut html: String) -> String {
     let wanted: Vec<String> = pieces_deep(&html).into_iter().filter(|(k, _)| *k == 'O').map(|(_, f)| field(&f, 1).to_string()).collect();
     if !wanted.is_empty() {
         let mut ids = crate::css_purge::extract_dom_tokens(&html).ids;
+        // The table of contents itself is not in the page yet, so its id is only known here
+        ids.extend(ctx.ids.iter().cloned());
         let numbers = |list: &str| -> Vec<u8> { list.split(',').filter_map(|l| l.trim().parse::<u8>().ok()).collect() };
         let all: Vec<u8> = wanted.iter().flat_map(|w| numbers(w)).collect();
         let mut entries: Vec<(u8, String, String)> = Vec::new();
@@ -748,9 +783,7 @@ pub fn finish(ctx: &mut RenderContext, mut html: String) -> String {
                     while !ids.insert(id.clone()) { id = format!("{}-{}", base, n); n += 1; }
                     let id = security::escape_html(&id);
                     out.push_str(&html[from..h.at]);
-                    // A present but empty id must go, or the heading would have two
-                    let open = html[h.at..h.at + h.open_len].replace(" id=\"\"", "");
-                    out.push_str(&add_token(&open, "id", &id));
+                    out.push_str(&add_token(&html[h.at..h.at + h.open_len], "id", &id));
                     from = h.at + h.open_len;
                     id
                 }

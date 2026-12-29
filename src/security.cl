@@ -457,10 +457,14 @@ pub fn is_content_hashed(path: &str) -> bool {
     if digits == 0 { hash.len() >= 12 } else { digits < hash.len() || !is_date_stamp(hash) }
 }
 
-/// `20261228`, also with a time after it: `202612281530`, `20261228153000`.
+/// `20261228`, also with a time after it: `202612281530`, `20261228153000`. `28122026` and `12282026` too.
 fn is_date_stamp(digits: &str) -> bool {
     let part = |from: usize, to: usize| digits[from..to].parse::<u32>().unwrap_or(0);
     if !matches!(digits.len(), 8 | 12 | 14) { return false; }
+    if digits.len() == 8 && (1970..2100).contains(&part(4, 8)) {
+        let (a, b) = (part(0, 2), part(2, 4));
+        if a >= 1 && b >= 1 && a.min(b) <= 12 && a.max(b) <= 31 { return true; }
+    }
     let clock = digits.len() == 8 || (part(8, 10) < 24 && part(10, 12) < 60);
     (1970..2100).contains(&part(0, 4)) && (1..=12).contains(&part(4, 6)) && (1..=31).contains(&part(6, 8)) && clock
 }

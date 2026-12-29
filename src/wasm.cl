@@ -56,15 +56,21 @@ fn is_clack_source(name: &str) -> bool {
     [".cl", ".clack", ".rt"].iter().any(|ext| name.ends_with(*ext))
 }
 
-fn collect_sources(dir: &str, deep: bool, out: &mut Vec<String>) {
+/// Clack files go to `out`. Links to Clack files or to folders that could hold modules go to `links`.
+fn collect_sources(dir: &str, deep: bool, out: &mut Vec<String>, links: &mut Vec<String>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return; };
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         if name.starts_with('.') { continue; }
         let path = format!("{}/{}", dir, name);
         let Ok(meta) = std::fs::symlink_metadata(path.as_str()) else { continue; };
-        if meta.is_dir() {
-            if deep && name != "node_modules" { collect_sources(path.as_str(), deep, out); }
+        if name == "node_modules" { continue; }
+        if meta.file_type().is_symlink() {
+            let folder = std::fs::metadata(path.as_str()).map(|m| m.is_dir()).unwrap_or(false);
+            let module = folder && (deep || ["mod.cl", "mod.clack", "mod.rt"].iter().any(|f| std::fs::metadata(format!("{}/{}", path, f)).is_ok()));
+            if module || is_clack_source(&name) || name == "clack.toml" || name == "clack.lock" { links.push(path); }
+        } else if meta.is_dir() {
+            if deep { collect_sources(path.as_str(), deep, out, links); }
         } else if is_clack_source(&name) || name == "clack.toml" || name == "clack.lock" {
             out.push(path);
         }
@@ -73,15 +79,18 @@ fn collect_sources(dir: &str, deep: bool, out: &mut Vec<String>) {
 
 /// The module source and the Clack files beside and below it, sorted. In the project root only its own folder
 /// counts, so the output folder never does.
-pub fn source_files(project_dir: &str, src: &str) -> Vec<String> {
+pub fn source_files(project_dir: &str, src: &str) -> Vec<String> { sources_and_links(project_dir, src).0 }
+
+fn sources_and_links(project_dir: &str, src: &str) -> (Vec<String>, Vec<String>) {
     let (dir, deep) = match src.rsplit_once('/') {
         Some((d, _)) => (format!("{}/{}", project_dir, d), true),
         None => (project_dir.to_string(), false),
     };
-    let mut files: Vec<String> = Vec::new();
-    collect_sources(dir.as_str(), deep, &mut files);
+    let (mut files, mut links): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    collect_sources(dir.as_str(), deep, &mut files, &mut links);
     files.sort();
-    files
+    links.sort();
+    (files, links)
 }
 
 fn describe(m: &WasmModule) -> String { format!("[wasm] {} ({})", m.name, m.src) }
@@ -217,6 +226,8 @@ pub fn build_modules(tool: &str, project_dir: &str, cache_dir: &str, staging: &s
     for m in &cfg.wasm_modules {
         crate::builder::check_rel_ancestors_no_symlink(project_dir, &m.src)?;
         if !std::path::Path::new(&format!("{}/{}", project_dir, m.src)).is_file() { return Err(format!("{}: the source file does not exist", describe(m))); }
+        // The compiler would follow a link out of the project through `mod name;`
+        if let Some(link) = sources_and_links(project_dir, &m.src).1.first() { return Err(format!("{}: refused symlink path: {}", describe(m), link)); }
     }
     let version = tool_version(tool, &cfg.wasm_modules)?;
     let cache = format!("{}/wasm", cache_dir);

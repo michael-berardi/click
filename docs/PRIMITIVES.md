@@ -1,6 +1,6 @@
 # Built-in components
 
-These components work in every `.click` page, layout and component. They are HTML and CSS and load no JavaScript. Two options add a small script that Click writes itself: `persist` (591 B, 340 B gzipped) and `<ClickWasm>` (779 B, 500 B gzipped).
+These components work in every `.click` page, layout and component. They are HTML and CSS and load no JavaScript. Two options add a small script that Click writes itself: `persist` (625 B, 362 B gzipped) and `<ClickWasm>` (779 B, 500 B gzipped).
 
 All text comes from attributes, so every label can be translated. Values are escaped. Controls are at least 44 px high (a tip's icon is smaller, its touch area is not), show keyboard focus, and support forced colors and reduced motion. A page gets only the CSS of the components it uses.
 
@@ -15,7 +15,7 @@ All text comes from attributes, so every label can be translated. Values are esc
 | `<ClickTip>` | `label`, `icon` (`?`), `id` |
 | `<ClickTheme>` | `label` (`Theme`), `system`, `light`, `dark` (labels), `default` (`system`), `persist`, `storage-key` (`click-theme`) |
 | `<ClickCarousel>` | `label`, `previous`, `next` |
-| `<ClickToc>` | `label`, `levels` (`2,3`), `id` |
+| `<ClickToc>` | `label`, `levels` (`2,3`), `id`, `sticky` |
 | `<ClickField>` | `label`, `hint`, `error` |
 | `<ClickScrollProgress>` | `scope` (`page` or `article`), `target` (`article`), `reduce-motion` (`hide` or `keep`) |
 | `<ClickA11yDialog>` | `title`, `close`, `text`, `text-lg`, `contrast`, `motion`, `links`, `spacing`, `reset`, `statement-label`, `statement-href`, `persist`, `storage-key` (`click-a11y`) |
@@ -56,12 +56,12 @@ A component of your own in `src/components/` wins over a built-in one of the sam
 - **Filter** hides elements inside `target` whose `data-filter` lacks the chosen value; `all` shows everything. `counts` alone counts them at build time, and `counts="12,8,4"` sets the numbers. The filter stays hidden in browsers without `:has()`, which show all items.
 - **Theme** sets `color-scheme`. Write your colors with `light-dark()` so they follow it.
 - **Carousel** scrolls by touch, wheel and arrow keys. Browsers with `::scroll-button()` also show previous and next buttons.
-- **Table of contents** lists the headings in `<main>` and gives an id to those without one. It is sticky from 64rem up, and left out when there are no headings.
+- **Table of contents** lists the headings in `<main>` and gives an id to those without one. It is left out when there are no headings. `sticky` keeps it in view from 64rem up; use it only when the list has a column of its own, or it covers the text.
 - **Accessibility options** open from any button with `popovertarget="click-a11y-dialog"`. The statement link follows `base_path` and `trailing_slash`.
 
 ## `persist`
 
-Choices last for the current page unless `persist` is set. With it, Click writes `/_click/click-persist.<hash>.mjs`, adds `script-src 'self'` to the policy, and keeps the choices in the visitor's `localStorage` under `storage-key`. Reset removes them. Other scripts are still refused by the build.
+Choices last for the current page unless `persist` is set. With it, Click writes `/_click/click-persist.<hash>.mjs`, adds `script-src 'self'` to the policy, and keeps the choices in the visitor's `localStorage` under `storage-key`. Reset removes them. If the browser blocks storage, choices last for the current page. Other scripts are still refused by the build.
 
 ## WebAssembly from Clack
 
@@ -90,4 +90,4 @@ pub extern "C" fn area(width: f64, height: f64) -> f64 { width * height }
 - `mode = "numeric"` uses a 183 B loader for functions that take and return only `f64`, `f32` or `i32`. It does not check ranges: a fraction passed to an `i32` is cut off. Other types fail the build.
 - `alias = true` (default) also writes `/_click/<name>.mjs` for your own scripts: `import { load } from "/_click/calc.mjs"`. Those scripts still need a script setting in `[security]`.
 
-Modules are cached in `.click-cache/wasm/` by compiler version, options, and every Clack file in the source's folder and below. In the project root only files next to it count. A file outside that folder that a module includes is not seen.
+Modules are cached in `.click-cache/wasm/` by compiler version, options, and every Clack file in the source's folder and below. In the project root only files next to it count. A file outside that folder that a module includes is not seen. Symbolic links to Clack files or folders there are refused.

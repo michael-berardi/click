@@ -26,7 +26,7 @@ Every build and check inspects the staged output and Worker source. `--strict` t
 | `forbid-ga` | `security.forbid_ga = true` and the output mentions Google Analytics or Tag Manager |
 | `primitive-structure` | Error. A built-in component lacks its label, repeats an id, stands outside its parent, or names something that is not there |
 | `js-budget` | A page loads more uncompressed JavaScript than `build.js_budget_bytes` (no limit by default) |
-| `js-duplicate-lib` | A client script contains `zod`, `tailwind-merge` or `framer-motion`, or two scripts contain the same library or 10 KiB of the same code |
+| `js-duplicate-lib` | Note. A client script contains `zod`, `tailwind-merge` or `framer-motion`, or two scripts contain the same library or 10 KiB of the same code |
 | `js-replaceable` | Note. A client script seems to build an accordion, tabs, a mobile menu or accessibility options that Click has without JavaScript |
 | `wasm-unused` | A module of the `[wasm]` table that no page or script loads |
 | `perf-iw10` | A page's compressed HTML is larger than `build.iw10_budget_bytes` (14,600 by default) |

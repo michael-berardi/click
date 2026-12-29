@@ -888,7 +888,7 @@ fn client_script_findings(rels: &[String], prefix: &str, cfg: &SiteConfig, pages
         if hits.is_empty() || (!heavy && hits.len() < 2) { continue; }
         for h in &hits { if hits.len() > 1 { named.push(h.clone()); } }
         let place = format!("{}{}", hits.iter().take(4).cloned().collect::<Vec<String>>().join(", "), if hits.len() > 4 { format!(" and {} more", hits.len() - 4) } else { String::new() });
-        findings.push(warn("js-duplicate-lib", if hits.len() > 1 { format!("{} is in {} client scripts: {}. Load one shared copy", name, hits.len(), place) }
+        findings.push(info("js-duplicate-lib", if hits.len() > 1 { format!("{} is in {} client scripts: {}. Load one shared copy", name, hits.len(), place) }
             else { format!("{}: contains {}, a large library for browsers; do this work at build time or with a small function", place, name) }));
     }
     let statements: Vec<HashMap<String, usize>> = files.iter().map(|(_, js)| long_statements(js)).collect();
@@ -897,7 +897,7 @@ fn client_script_findings(rels: &[String], prefix: &str, cfg: &SiteConfig, pages
             if statements[i].is_empty() || statements[j].is_empty() { continue; }
             if named.contains(&files[i].0) && named.contains(&files[j].0) { continue; }
             let shared: usize = statements[i].iter().filter(|(k, _)| statements[j].contains_key(*k)).map(|(_, n)| *n).sum();
-            if shared >= 10 * 1024 { findings.push(warn("js-duplicate-lib", format!("{} and {} contain the same {} B of code; move it into one shared file", files[i].0, files[j].0, shared))); }
+            if shared >= 10 * 1024 { findings.push(info("js-duplicate-lib", format!("{} and {} contain the same {} B of code; move it into one shared file", files[i].0, files[j].0, shared))); }
         }
     }
 
