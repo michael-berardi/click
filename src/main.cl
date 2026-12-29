@@ -2374,6 +2374,28 @@ fn test_payment_advisory_host_boundaries_and_settings() {
     assert!(note.contains("csp_extra_form_action") && !note.contains("allow_payment") && !note.contains("csp_extra_script") && !note.contains("csp_extra_frame"));
     cfg.csp_extra_form_action = "https://checkout.pay.test".to_string();
     assert!(hints.advisory(&cfg).is_none());
+    // Webhook event names look like hosts but are not
+    let mut events = security::PaymentHints::default();
+    events.note("case 'checkout.session.completed': case 'checkout.session.expired': case \"billing.meter.created\":");
+    assert!(events.origins.is_empty(), "{:?}", events.origins);
+}
+
+#[test]
+fn test_not_found_page_must_not_claim_another_address() {
+    let dir = guard_site("click-404-canonical", "", "");
+    let mut opts = builder::BuildOptions::defaults();
+    let tags = "<link rel='canonical' href='https://a.test/'><link rel='alternate' hreflang='es' href='https://a.test/es/'><meta property='og:url' content='https://a.test/'>";
+    assert!(!has_rule(&builder::build_site_ex(&dir, &opts).unwrap().findings, "not-found-canonical"));
+    put(&format!("{}/src/pages/404.click", dir), &page_with(tags, ""));
+    let rep = builder::build_site_ex(&dir, &opts).unwrap();
+    let hit = rep.findings.iter().find(|f| f.rule == "not-found-canonical").unwrap();
+    assert!(hit.severity == "warn" && hit.message.contains("canonical, hreflang, og:url"), "{}", hit.message);
+    opts.fail_on_warning = true;
+    assert!(builder::build_site_ex(&dir, &opts).is_err());
+    // An RSS alternate and the other tags are fine, and other pages keep theirs
+    put(&format!("{}/src/pages/404.click", dir), &page_with("<link rel='alternate' type='application/rss+xml' href='/rss.xml'><meta property='og:title' content='Not found'>", ""));
+    assert!(!has_rule(&builder::build_site_ex(&dir, &opts).unwrap().findings, "not-found-canonical"));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

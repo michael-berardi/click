@@ -362,6 +362,24 @@ pub fn duplicate_ids(html: &str) -> Vec<(String, usize)> {
     order.into_iter().map(|id| { let c = counts.get(&id).copied().unwrap_or(0); (id, c) }).collect()
 }
 
+/// Tags on a not-found page that point search engines at another address, usually the home page's own.
+pub fn not_found_signals(html: &str) -> Vec<&'static str> {
+    let (tags, inert) = security::tokenize_with_inert(html, false);
+    let mut found: Vec<&'static str> = Vec::new();
+    for (i, (tag, attrs, _)) in tags.iter().enumerate() {
+        if inert[i] { continue; }
+        let get = |name: &str| attrs.iter().find(|(k, _)| k == name).map(|(_, v)| v.trim().to_ascii_lowercase()).unwrap_or_default();
+        let signal = match tag.as_str() {
+            "link" if get("rel") == "canonical" => "canonical",
+            "link" if get("rel") == "alternate" && !get("hreflang").is_empty() => "hreflang",
+            "meta" if get("property") == "og:url" => "og:url",
+            _ => continue,
+        };
+        if !found.contains(&signal) { found.push(signal); }
+    }
+    found
+}
+
 fn csp_allows_wasm(policy: &str) -> bool {
     let directive = |name: &str| -> Option<Vec<String>> {
         policy.split(';').map(|d| d.split_whitespace().map(|t| t.to_ascii_lowercase()).collect::<Vec<String>>())
@@ -470,6 +488,12 @@ pub fn run(project_dir: &str, staging: &str, cfg: &SiteConfig, manifest_csp: Opt
         if has_ext(rel, &["html", "htm"]) {
             let html = read_lossy(&path)?;
             payments.note(&html);
+            if rel == "404.html" || rel.ends_with("/404.html") || rel == "404/index.html" || rel.ends_with("/404/index.html") {
+                let signals = not_found_signals(&html);
+                if !signals.is_empty() {
+                    findings.push(warn("not-found-canonical", format!("/{}: the not-found page declares {}. Remove it: a missing page has no address of its own, and these tags tell search engines it is another page.", rel, signals.join(", "))));
+                }
+            }
             let dups = duplicate_ids(&html);
             if !dups.is_empty() {
                 let list: Vec<String> = dups.iter().take(8).map(|(id, c)| format!("id=\"{}\" x{}", id, c)).collect();

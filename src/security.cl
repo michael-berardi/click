@@ -1372,6 +1372,9 @@ fn csp_permits_src(raw: &str, frame: bool, cfg: &SiteConfig) -> bool {
     false
 }
 
+/// Last words of webhook event names such as `checkout.session.completed`. None is a top-level domain.
+const PAYMENT_EVENT_WORDS: [&str; 11] = ["completed", "expired", "created", "updated", "deleted", "succeeded", "failed", "canceled", "cancelled", "refunded", "closed"];
+
 /// Advisory only: a service subdomain is a clue, never grounds to grant permissions.
 /// Keep just the origins, not checkout paths, query strings or session identifiers.
 #[derive(Default)]
@@ -1389,6 +1392,7 @@ impl PaymentHints {
             let Some((domain, suffix)) = rest.split_once('.') else { continue; };
             if domain.is_empty() || domain.len() > 63 || domain.starts_with('-') || domain.ends_with('-')
                 || !domain.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                || PAYMENT_EVENT_WORDS.contains(&suffix)
                 || !(2..=63).contains(&suffix.len()) || !suffix.bytes().all(|b| b.is_ascii_alphabetic()) { continue; }
             self.origins.insert(format!("https://{}", host));
         }
