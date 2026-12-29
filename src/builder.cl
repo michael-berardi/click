@@ -1482,7 +1482,7 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
             .map_err(|e| format!("write .assetsignore: {}", e))?;
     }
 
-    all_findings.append(&mut crate::guards::asset_sizes(staging_dir.as_str(), deploy_target.as_str())?);
+    all_findings.append(&mut crate::guards::asset_sizes(project_dir, staging_dir.as_str(), deploy_target.as_str())?);
 
     // Evaluate BOTH audit errors AND strict warnings BEFORE publishing output (P0.3)
     let error_count = all_findings.iter().filter(|f| f.severity == "error").count();

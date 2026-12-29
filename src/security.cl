@@ -2,7 +2,7 @@
 // HTML/SVG tag-tokenizer static auditor (entity-decoded URLs, every on* handler, srcdoc, strict JSON-LD),
 // URL/path guards, fail-closed CSRF verification, and strict HTTP headers.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use crate::config::{self, SiteConfig};
 
 const TURNSTILE_ORIGIN: &str = "https://challenges.cloudflare.com";
@@ -464,9 +464,11 @@ pub fn framework_cache_control(url: &str) -> Option<&'static str> {
 }
 
 /// Sorted URLs of the output files `assets` (paths such as `_click/style.<hash>.css`), without sidecars.
+/// A compressed file is a sidecar only next to the file it was made from; an archive of its own stays in.
 fn asset_urls(assets: &[String]) -> Vec<String> {
-    let mut urls: Vec<String> = assets.iter().map(|a| format!("/{}", a.trim_start_matches('/')))
-        .filter(|u| !(u.ends_with(".br") || u.ends_with(".zst") || u.ends_with(".gz"))).collect();
+    let files: HashSet<&str> = assets.iter().map(|a| a.trim_start_matches('/')).collect();
+    let sidecar = |f: &str| -> bool { [".br", ".zst", ".gz"].iter().any(|ext| f.strip_suffix(*ext).map(|own| files.contains(own)).unwrap_or(false)) };
+    let mut urls: Vec<String> = assets.iter().map(|a| a.trim_start_matches('/')).filter(|f| !sidecar(f)).map(|f| format!("/{}", f)).collect();
     urls.sort();
     urls
 }
@@ -558,6 +560,13 @@ pub fn share_image_rules(assets: &[String], refs: &[String], cfg: &SiteConfig) -
     let named: HashSet<String> = refs.iter().filter_map(|r| share_image_file(r, cfg)).collect();
     let shared = |url: &str| -> bool { is_image(url) && (conventional(url) || named.contains(url)) };
     let index = UrlIndex::new(asset_urls(assets), &shared);
+    // What `/og*<ext>` covers, by extension: how many root files, and whether all files are share images
+    let mut families: HashMap<&str, (usize, bool)> = HashMap::new();
+    for url in index.urls.iter().filter(|u| u.starts_with("/og")) {
+        let family = families.entry(&url[url.rfind('.').unwrap_or(url.len())..]).or_insert((0, true));
+        if url.rfind('/') == Some(0) { family.0 += 1; }
+        if !shared(url.as_str()) { family.1 = false; }
+    }
     let mut images: Vec<&String> = index.urls.iter().filter(|u| shared(u.as_str())).collect();
     // When rules run out, the ones that cover most go first
     images.sort_by_key(|u| !conventional(u.as_str()));
@@ -569,10 +578,11 @@ pub fn share_image_rules(assets: &[String], refs: &[String], cfg: &SiteConfig) -
         let rule = if top != "/" && index.under(top).1 && (top != dir || conventional(url) || index.under(top).0 > 1) {
             format!("{}*", top)
         } else if dir == "/" && conventional(url) {
-            let family = format!("/og*{}", &url[url.rfind('.').unwrap_or(0)..]);
-            let covered: Vec<&String> = index.urls.iter().filter(|u| header_path_matches(&family, "", u.as_str())).collect();
-            let at_root = covered.iter().filter(|u| u.rfind('/') == Some(0)).count();
-            if at_root > 1 && covered.iter().all(|u| shared(u.as_str())) { family } else { url.clone() }
+            let ext = &url[url.rfind('.').unwrap_or(url.len())..];
+            match families.get(ext) {
+                Some((at_root, true)) if *at_root > 1 => format!("/og*{}", ext),
+                _ => url.clone(),
+            }
         } else {
             url.clone()
         };

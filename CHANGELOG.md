@@ -2,11 +2,12 @@
 
 ## Unreleased
 
-- **HTML budget on Cloudflare**: `perf-iw10` now also checks builds without sidecars (`--target cloudflare`, `precompress = false`), which used to pass unmeasured. `click build` prints the measured size and codec, and the manifest has them as `transfer_bytes` and `transfer_codec`. `br_bytes`, `zst_bytes` and `gz_bytes` are now `null` without a sidecar instead of the uncompressed size. `--strict` builds can fail on pages that were over the budget all along.
+- **HTML budget on Cloudflare**: `perf-iw10` now also checks builds without sidecars (`--target cloudflare`, `precompress = false`), which used to pass unmeasured. `click build` prints the measured size and codec, and the manifest has them as `transfer_bytes` and `transfer_codec`. Brotli is measured whenever Gzip is above the budget, so the result matches a build with sidecars. `--strict` builds can fail on pages that were over the budget all along.
+- **Manifest change**: `br_bytes`, `zst_bytes` and `gz_bytes` in `click-manifest.json` and `.click-cache/last-manifest.json` are now nullable. They are `null` when that sidecar was not written, always so with `--target cloudflare`; before, they held the uncompressed size. Scripts that read them as numbers must handle `null` or use `transfer_bytes`.
 - **Shared stylesheets**: with `purge_css = false`, a stylesheet that several pages share is joined, minified and hashed once per build instead of once per page. The output is the same.
 - **Share images**: Cloudflare `_headers` allows other sites to load images in `/og/` and `/images/og/`, `og*` images in the root, and local `og:image` files. They were blocked by `Cross-Origin-Resource-Policy: same-origin`. Your own rules win.
 - **New warning `headers-shadow-immutable`**: a wildcard `/_click/*` rule in `public/_headers` replaces the one-year cache of content-hashed files.
-- **New check `asset-size`**: a note from 10 MiB, a warning from 15 MiB, and an error above Cloudflare's 25 MiB per-file limit with `--target cloudflare`.
+- **New check `asset-size`**: a note from 10 MiB, a warning from 15 MiB, and an error above Cloudflare's 25 MiB per-file limit with `--target cloudflare`. Files excluded by `.assetsignore` do not count on Workers. Cloudflare Pages does not read that file, so there they do.
 - Cache rules for sites with many hashed files are built without rescanning the file list for each one.
 
 ## 0.7.2 (2026-12-28)

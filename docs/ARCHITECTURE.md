@@ -22,9 +22,11 @@ Every build and check inspects the staged output and Worker source. `--strict` t
 | `forbid-ga` | `security.forbid_ga = true` and the output mentions Google Analytics or Tag Manager |
 | `perf-iw10` | A page's compressed HTML is larger than `build.iw10_budget_bytes` (14,600 by default) |
 | `headers-shadow-immutable` | A wildcard `/_click/*` rule in `public/_headers` takes the one-year cache away from content-hashed files |
-| `asset-size` | An output file is 15 MiB or larger. Above 25 MiB (26,214,400 bytes), the most Cloudflare accepts per file, `--target cloudflare` fails even without `--strict`. From 10 MiB it is a note. Files in `.assetsignore` do not count, and `--target aws` and `local` skip the check |
+| `asset-size` | An output file is 15 MiB or larger. Above 25 MiB (26,214,400 bytes), the most Cloudflare accepts per file, `--target cloudflare` fails even without `--strict`. From 10 MiB it is a note. On Workers, files excluded by `.assetsignore` do not count (see below). `--target aws` and `local` skip the check |
 
-The budget is checked on every target. Without sidecars (`--target cloudflare`, `precompress = false`) Click measures in memory: built-in Gzip first, then `gzip` and Brotli from `PATH` for pages above the budget. `click build` and `click-manifest.json` report the size and codec as `transfer`. A page that cannot be measured gets a `perf-iw10-skipped` note.
+The budget is checked on every target. Without sidecars (`--target cloudflare`, `precompress = false`) Click measures in memory: built-in Gzip first, then `gzip` and Brotli from `PATH` for pages above the budget. Brotli is measured whenever Gzip is above the budget, so the result matches a build with sidecars. `click build` prints the size and codec, and the manifest has them for each page as `transfer_bytes` and `transfer_codec`. `br_bytes`, `zst_bytes` and `gz_bytes` are `null` for a sidecar that was not written. The manifest is `click-manifest.json` in the output folder. With `--target cloudflare` it is left out of the upload; read `.click-cache/last-manifest.json` in the project, which every build writes. A page that cannot be measured gets a `perf-iw10-skipped` note.
+
+Cloudflare Workers reads `.assetsignore`; Cloudflare Pages does not. `asset-size` follows it only when `wrangler.json`, `wrangler.jsonc` or `wrangler.toml` in the project root has `assets` or `main` and no `pages_build_output_dir`. Patterns with `[...]`, `\` or `**` inside a name exclude nothing in this check, and a `!` line cancels the exclusions before it, so a file that may be uploaded is always reported. To exclude a file for certain, put its path on the last line.
 
 ### Payment policy
 

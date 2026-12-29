@@ -539,8 +539,8 @@ fn codec_size(tool: &str, args: &[&str], path: &str, codec: &str, cache_dir: &st
 
 /// Measure `raw` (the bytes of `path`) without writing sidecars. The built-in Gzip settles most pages within
 /// `budget`. It compresses less than the codecs that write sidecars, so a page above the budget is measured
-/// again with `gzip`, then with Brotli: builds with and without sidecars judge a page alike. Brotli makes
-/// pages about a fifth smaller than `gzip`, so it is skipped for its cost at more than 1.5 times the budget.
+/// again with `gzip`, then with Brotli: builds with and without sidecars judge a page alike. How far Gzip is
+/// above the budget says nothing about Brotli, whose window also covers repeats more than 32 KiB apart.
 /// None when no codec produced a valid result.
 pub fn measure_transfer(path: &str, raw: &[u8], budget: usize, use_br: bool, use_gz: bool, cache_dir: &str, fast: bool) -> Option<TransferSize> {
     let plain = TransferSize { bytes: raw.len(), codec: "identity" };
@@ -557,7 +557,7 @@ pub fn measure_transfer(path: &str, raw: &[u8], budget: usize, use_br: bool, use
                 best = Some(TransferSize { bytes: n, codec: "gzip" });
             }
         }
-        if use_br && above(&best, budget) && (best.is_none() || !above(&best, budget.saturating_add(budget / 2))) {
+        if use_br && above(&best, budget) {
             let key = format!("{}{}.br", hash, if fast { ".q4" } else { "" });
             if let Some(n) = codec_size("brotli", &["-q", if fast { "4" } else { "11" }, "-c"], path, "br", cache_dir, key.as_str()) {
                 best = Some(TransferSize { bytes: n, codec: "br" });

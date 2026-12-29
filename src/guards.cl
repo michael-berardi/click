@@ -553,13 +553,84 @@ fn glob_matches(p: &[u8], s: &[u8]) -> bool {
     }
 }
 
-/// Whether `.assetsignore` (gitignore syntax) keeps the output file `rel` out of the upload.
+/// JSON with comments and trailing commas, as wrangler reads it, turned into plain JSON.
+fn plain_json(src: &str) -> String {
+    let b = src.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'"' {
+            let start = i;
+            i += 1;
+            while i < b.len() && b[i] != b'"' { i += if b[i] == b'\\' { 2 } else { 1 }; }
+            i = (i + 1).min(b.len());
+            out.extend_from_slice(&b[start..i]);
+        } else if b[i..].starts_with(b"//") {
+            while i < b.len() && b[i] != b'\n' { i += 1; }
+        } else if b[i..].starts_with(b"/*") {
+            i += 2;
+            while i < b.len() && !b[i..].starts_with(b"*/") { i += 1; }
+            i = (i + 2).min(b.len());
+        } else {
+            if b[i] == b'}' || b[i] == b']' {
+                let end = out.iter().rposition(|c| !c.is_ascii_whitespace()).unwrap_or(0);
+                if end > 0 && out[end] == b',' { out.truncate(end); }
+            }
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// Whether the wrangler config deploys to Workers, which reads `.assetsignore`. Cloudflare Pages does not.
+/// False without a config, or with one that cannot be read: then no file counts as excluded.
+pub fn is_workers_project(project_dir: &str) -> bool {
+    // The order in which wrangler looks for its config
+    for name in ["wrangler.json", "wrangler.jsonc", "wrangler.toml"] {
+        let path = format!("{}/{}", project_dir, name);
+        if !std::path::Path::new(&path).is_file() { continue; }
+        let Ok(text) = std::fs::read_to_string(&path) else { return false; };
+        let text = crate::config::strip_bom(&text);
+        if name != "wrangler.toml" {
+            let Ok(config) = serde_json::from_str::<serde_json::Value>(&plain_json(text)) else { return false; };
+            return config["pages_build_output_dir"].is_null() && (config["assets"].is_object() || config["main"].is_string());
+        }
+        let (mut workers, mut top) = (false, true);
+        for line in text.lines() {
+            let line = line.trim();
+            if line.starts_with('[') {
+                top = false;
+                let table = line.trim_start_matches('[').split(']').next().unwrap_or("").trim();
+                if table == "assets" { workers = true; }
+            } else if top {
+                let Some((key, _)) = line.split_once('=') else { continue; };
+                match key.split('.').next().unwrap_or("").trim().trim_matches('"') {
+                    "pages_build_output_dir" => return false,
+                    "assets" | "main" => workers = true,
+                    _ => {}
+                }
+            }
+        }
+        return workers;
+    }
+    false
+}
+
+/// An `.assetsignore` pattern that `assets_ignored` does not evaluate: `[...]`, escapes, and `**` inside a name.
+fn is_unsure_pattern(pattern: &str) -> bool {
+    pattern.contains(|c| c == '[' || c == '\\') || pattern.split('/').any(|seg| seg.contains("**") && seg != "**")
+}
+
+/// Whether `.assetsignore` (gitignore syntax) surely keeps the output file `rel` out of the upload. A line that
+/// `is_unsure_pattern` excludes nothing, and a `!` line may bring back every file excluded before it.
 pub fn assets_ignored(ignore: &str, rel: &str) -> bool {
     let mut ignored = false;
     for raw in ignore.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') { continue; }
-        let (keep, pattern) = match line.strip_prefix('!') { Some(p) => (true, p), None => (false, line) };
+        let pattern = raw.trim_end();
+        if pattern.is_empty() || pattern.starts_with('#') { continue; }
+        if pattern.starts_with('!') { ignored = false; continue; }
+        if ignored || is_unsure_pattern(pattern) { continue; }
         let dir_only = pattern.ends_with('/');
         let pattern = pattern.trim_end_matches('/');
         let rooted = pattern.contains('/');
@@ -567,28 +638,35 @@ pub fn assets_ignored(ignore: &str, rel: &str) -> bool {
         // The file itself and each folder above it
         let mut ends: Vec<usize> = rel.match_indices('/').map(|(at, _)| at).collect();
         if !dir_only { ends.push(rel.len()); }
-        let hit = ends.iter().any(|end| {
+        ignored = ends.iter().any(|end| {
             let path = &rel[..*end];
             let name = if rooted { path } else { path.rsplit('/').next().unwrap_or(path) };
             glob_matches(pattern, name.as_bytes())
         });
-        if hit { ignored = !keep; }
     }
     ignored
 }
 
 /// Size findings for everything in `staging` that a deploy uploads, largest file first.
-pub fn asset_sizes(staging: &str, deploy_target: &str) -> Result<Vec<AuditFinding>, String> {
+pub fn asset_sizes(project_dir: &str, staging: &str, deploy_target: &str) -> Result<Vec<AuditFinding>, String> {
     let mut files: Vec<String> = Vec::new();
     crate::builder::collect_files_no_symlinks(staging, true, &mut files)?;
     let ignore = std::fs::read_to_string(format!("{}/.assetsignore", staging)).unwrap_or_default();
+    let workers = is_workers_project(project_dir);
+    let unsure = ignore.lines().any(|l| l.starts_with('!') || (!l.starts_with('#') && is_unsure_pattern(l)));
     let mut found: Vec<(u64, AuditFinding)> = Vec::new();
     for file in &files {
         let rel = file.strip_prefix(staging).unwrap_or(file).trim_start_matches('/');
         let bytes = std::fs::metadata(file.as_str()).map_err(|e| format!("stat {}: {}", file, e))?.len();
-        if let Some(f) = asset_size_finding(rel, bytes, deploy_target) {
-            if !assets_ignored(&ignore, rel) { found.push((bytes, f)); }
+        let Some(mut f) = asset_size_finding(rel, bytes, deploy_target) else { continue; };
+        let ignored = assets_ignored(&ignore, rel);
+        if ignored && workers { continue; }
+        if ignored {
+            f.message.push_str("; .assetsignore lists it, but only Workers reads that file, and no wrangler config here has \"assets\" or \"main\" without \"pages_build_output_dir\"");
+        } else if workers && unsure {
+            f.message.push_str("; Click does not count on .assetsignore lines with !, [...], \\ or ** inside a name, so list the file by its path at the end if it is not uploaded");
         }
+        found.push((bytes, f));
     }
     found.sort_by(|a, b| b.0.cmp(&a.0));
     Ok(found.into_iter().map(|(_, f)| f).collect())

@@ -3322,6 +3322,26 @@ fn test_v073_budget_is_measured_without_sidecars() {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    // Repeats further apart than Gzip's 32 KiB window: far above the budget with Gzip, within it with Brotli
+    if compress::has_tool("brotli") {
+        let block = format!("<p>{}</p>", noise(40_000));
+        let d = guard_site("click-v073-budget-repeat", "", &block.repeat(3));
+        put(&format!("{}/click.toml", d), "site_url = \"https://site.test\"\n[build]\nprecompress = true\niw10_budget_bytes = 30000\n");
+        let cloudflare = build_for(&d, "cloudflare");
+        let html = std::fs::read(format!("{}/dist/index.html", d)).unwrap();
+        let gzip = compress::measure_transfer(&format!("{}/dist/index.html", d), &html, 30_000, false, true, "", false).unwrap();
+        assert!(gzip.codec == "gzip" && gzip.bytes > 45_000, "{}", gzip.bytes);
+        let local = build_for(&d, "local");
+        for rep in [&cloudflare, &local] {
+            let size = rep.pages[0].transfer.clone().unwrap();
+            assert!(size.codec == "br" && size.bytes <= 30_000, "{} {}", size.codec, size.bytes);
+            assert!(!has_rule(&rep.findings, "perf-iw10"));
+        }
+        assert_eq!(cloudflare.pages[0].transfer.clone().unwrap().bytes, local.pages[0].transfer.clone().unwrap().bytes);
+        assert_eq!(strict_error(&d, "cloudflare"), "");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     // No tools at all: the built-in Gzip measures. No measurement at all: a note, not silence
     let raw = noise(6000);
     let alone = compress::measure_transfer("", raw.as_bytes(), 10, false, false, "", false).unwrap();
@@ -3386,6 +3406,21 @@ fn test_v073_share_images_can_be_embedded() {
     // A folder or family that also holds something else is not opened as a whole
     assert_eq!(rules(&["og/a.png", "og/index.html"], &[]), v(&["/og/a.png"]));
     assert_eq!(rules(&["og-a.png", "og-b.png", "ogre/x.png"], &[]), v(&["/og-a.png", "/og-b.png"]));
+    // A compressed file is a sidecar only next to its original; an archive of its own keeps the folder closed
+    assert_eq!(rules(&["og/a.png", "og/a.png.br", "og/a.png.gz", "og/a.png.zst"], &[]), v(&["/og/*"]));
+    for archive in ["og/data.gz", "og/data.br", "og/data.zst"] {
+        let files = v(&["og/a.png", "og/b.png", archive]);
+        let share = security::share_image_rules(&files, &[], &cfg);
+        assert_eq!(share, v(&["/og/a.png", "/og/b.png"]), "{}", archive);
+        let (text, _) = security::cloudflare_headers_with_share(&cfg, &files, &share, None);
+        assert_eq!(embed_policy(&text, &format!("/{}", archive)), "same-origin", "{}", text);
+        assert_eq!(embed_policy(&text, "/og/a.png"), "cross-origin", "{}", text);
+    }
+    // Large families are grouped without a scan of all files for each image
+    let mut family: Vec<String> = (0..20_000).map(|i| format!("og-{}.png", i)).collect();
+    assert_eq!(security::share_image_rules(&family, &[], &cfg), v(&["/og*.png"]));
+    family.push("ogre/x.png".to_string());
+    assert_eq!(security::share_image_rules(&family, &[], &cfg).len(), 20_000);
     // og:image: only files of this site that exist, whatever the query, entities or escapes
     assert_eq!(rules(&["images/a.png", "images/b.png"], &["https://site.test/images/a.png?v=1#x", "https://other.test/images/b.png", "//site.test/images/b.png", "/images/gone.png", "images/b.png"]), v(&["/images/a.png"]));
     assert_eq!(rules(&["cards/a.png", "cards/b.png"], &["/cards/a.png", "/cards/%62.png"]), v(&["/cards/*"]));
@@ -3477,6 +3512,10 @@ fn test_v073_asset_size_limits() {
     for (ignore, rel, want) in [
         ("*.mp4", "v/a.mp4", true), ("/a.mp4", "v/a.mp4", false), ("v/", "v/a.mp4", true), ("v/", "v", false), ("raw", "x/raw/a.mp4", true),
         ("v/*.mp4", "v/x/a.mp4", false), ("v/**", "v/x/a.mp4", true), ("**/x/a.mp4", "v/x/a.mp4", true), ("*.mp4\n!a.mp4", "v/a.mp4", false), ("# *.mp4\n\n", "a.mp4", false), ("a.mp?", "a.mp4", true),
+        // Not evaluated, so never a reason to leave a file out; a plain line after them still is
+        ("*.mp4\n!b.mp4", "a.mp4", false), ("*.mp4\n!A.MP4", "a.mp4", false), ("!a.mp4\n*.mp4", "a.mp4", true), ("*.mp4\n!v/\n/v/a.mp4", "v/a.mp4", true),
+        ("[ab].mp4", "a.mp4", false), ("[!b].mp4", "a.mp4", false), ("*.mp4\n![b].mp4", "a.mp4", false), ("[ab].mp4\n*.mp4", "a.mp4", true),
+        ("\\*.mp4", "a.mp4", false), ("/v**.mp4", "v/x/a.mp4", false), (" *.mp4", "a.mp4", false),
     ] { assert_eq!(guards::assets_ignored(ignore, rel), want, "{} {}", ignore, rel); }
 
     let dir = guard_site("click-v073-size", "", "");
@@ -3490,7 +3529,39 @@ fn test_v073_asset_size_limits() {
     opts.publish_output = false;
     opts.fail_on_audit_error = false;
     assert!(builder::build_site_ex(&dir, &opts).unwrap().findings.iter().any(|f| f.rule == "asset-size" && f.severity == "error"));
+    // Only Workers reads .assetsignore: without a Workers config the file is still uploaded
     put(&format!("{}/public/.assetsignore", dir), "*.bin\n");
+    let size_error = || -> String {
+        builder::build_site_ex(&dir, &opts).unwrap().findings.iter().find(|f| f.rule == "asset-size" && f.severity == "error").map(|f| f.message.clone()).unwrap_or_default()
+    };
+    assert!(size_error().contains("only Workers reads that file"));
+    for (name, text, workers) in [
+        ("wrangler.toml", "name = \"x\"\npages_build_output_dir = \"dist\"\n", false),
+        ("wrangler.toml", "pages_build_output_dir = \"dist\"\n[assets]\ndirectory = \"dist\"\n", false),
+        ("wrangler.toml", "name = \"x\"\n# main = \"a.ts\"\n[vars]\nmain = \"x\"\n", false),
+        ("wrangler.toml", "name = \"x\"\n[assets] # files\ndirectory = \"dist\"\n", true),
+        ("wrangler.toml", "assets = { directory = \"dist\" }\n", true),
+        ("wrangler.toml", "main = \"src/worker.ts\"\n", true),
+        ("wrangler.jsonc", "{ \"pages_build_output_dir\": \"./dist\" }", false),
+        ("wrangler.jsonc", "{\n  // \"assets\": {},\n  /* \"main\": \"a.ts\" */ \"name\": \"x\"\n}", false),
+        ("wrangler.jsonc", "{ \"vars\": { \"assets\": {}, \"main\": \"x\" } }", false),
+        ("wrangler.jsonc", "{ \"assets\": ", false),
+        ("wrangler.jsonc", "{\n  \"$schema\": \"https://x.test/a.json\", // note\n  \"assets\": { \"directory\": \"./dist\", },\n}\n", true),
+        ("wrangler.json", "{ \"main\": \"src/worker.ts\" }", true),
+    ] {
+        let path = format!("{}/{}", dir, name);
+        put(&path, text);
+        assert_eq!(guards::is_workers_project(&dir), workers, "{} {}", name, text);
+        assert_eq!(size_error().is_empty(), workers, "{} {}", name, text);
+        std::fs::remove_file(&path).unwrap();
+    }
+    // On Workers, lines that Click does not evaluate leave the finding in place and say so
+    put(&format!("{}/wrangler.toml", dir), "[assets]\ndirectory = \"dist\"\n");
+    for (ignore, reported) in [("*.bin\n!keep.bin\n", true), ("[a-c]ig.bin\n", true), ("*.bin\n![b]ig.bin\n", true), ("*.bin\n!keep.bin\n/big.bin\n", false), ("*.bin\n", false)] {
+        put(&format!("{}/public/.assetsignore", dir), ignore);
+        assert_eq!(size_error().contains("does not count on .assetsignore lines"), reported, "{}", ignore);
+        assert_eq!(size_error().is_empty(), !reported, "{}", ignore);
+    }
     assert!(!has_rule(&build_for(&dir, "cloudflare").findings, "asset-size"));
     let _ = std::fs::remove_dir_all(&dir);
 }
