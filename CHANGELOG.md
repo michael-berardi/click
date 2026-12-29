@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.2 (2026-12-29)
+
+- Rebuilt on Clack 0.10.12. Updated the source-build Clack version note in README.md.
+
 ## 0.8.1 (2026-12-29)
 
 - **New warning `webkit-focusout-close`**: a menu that closes on `focusout` or `onBlur` with `!el.contains(e.relatedTarget)` loses clicks in Safari. Safari does not focus a clicked button or link, so `relatedTarget` is `null`, the menu closes on mousedown, and the click hits nothing. Write `if (e.relatedTarget && !el.contains(e.relatedTarget)) close()` and close on outside clicks with a `pointerdown` listener on the document. Minified and compiled React scripts are checked too. `--strict` builds fail on it.

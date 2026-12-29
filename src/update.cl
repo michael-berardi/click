@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-pub const VERSION: &str = "0.8.1";
+pub const VERSION: &str = "0.8.2";
 
 const AGENT: &str = "click-update-check";
 const DAY: u64 = 86400;

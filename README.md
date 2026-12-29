@@ -87,7 +87,7 @@ irm https://raw.githubusercontent.com/michael-berardi/click/main/install.ps1 | i
 click --version
 ```
 
-Or build from source with [Clack](https://github.com/michael-berardi/clack) 0.10.10 or newer:
+Or build from source with [Clack](https://github.com/michael-berardi/clack) 0.10.12 or newer:
 
 ```sh
 git clone https://github.com/michael-berardi/click.git
