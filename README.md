@@ -1,6 +1,6 @@
 # Click
 
-Click is a zero-JavaScript web framework. On an Apple M5 Max, Click rebuilt five pages in **33 ms**. Stock Astro v7.5.4 took **656 ms** for the same pages.
+Click is a zero-JavaScript web framework. On an Apple M5 Max, Click rebuilt five pages in **29 ms**. Stock Astro v7.5.4 took **473 ms** for the same pages.
 
 What still works with JavaScript off? On a production agency site we ported from Astro, visitors could switch tabs, open the mobile menu and change accessibility settings. Mobile Lighthouse measured **0 B of JavaScript** and **2.3 s** to paint the largest element, down from 496.5 KiB and 7.9 s.
 
@@ -12,15 +12,15 @@ Both frameworks built the same five pages with the same layout, stylesheet and c
 
 | Metric | Click v0.8.0 | Stock Astro v7.5.4 | Difference |
 | --- | ---: | ---: | ---: |
-| Warm rebuild (median) | **33 ms** | 656 ms | 19.9× faster |
-| Cold build (median) | **72 ms** | 636 ms | 8.8× faster |
-| Throughput (16 clients) | **45,229 req/sec** | 6,911 req/sec | 6.5× higher |
-| p99 latency (16 clients) | **756 µs** | 6,919 µs | 9.2× lower |
-| Server memory (RSS) | **5.5 MiB** | 242.5 MiB | 44.1× less RAM |
+| Warm rebuild (median) | **29 ms** | 473 ms | 16.3× faster |
+| Cold build (median) | **54 ms** | 489 ms | 9.1× faster |
+| Throughput (16 clients) | **46,495 req/sec** | 11,797 req/sec | 3.9× higher |
+| p99 latency (16 clients) | **627 µs** | 3,606 µs | 5.8× lower |
+| Server memory (RSS) | **5.5 MiB** | 239.9 MiB | 43.4× less RAM |
 | Install footprint | **2.06 MiB** | 176 MiB | 85× smaller |
-| Throughput (1 client) | **19,509 req/sec** | 2,696 req/sec | 7.2× higher |
-| p50 latency (1 client) | **45 µs** | 320 µs | 7.1× lower |
-| p99 latency (1 client) | **126 µs** | 1,140 µs | 9.0× lower |
+| Throughput (1 client) | **34,341 req/sec** | 6,114 req/sec | 5.6× higher |
+| p50 latency (1 client) | **28 µs** | 145 µs | 5.2× lower |
+| p99 latency (1 client) | **57 µs** | 376 µs | 6.6× lower |
 
 Other work was running on the machine during all three runs. RSS measures the serving process after requests. Install size compares the stripped Click binary with Astro’s `node_modules` directory. Ratios use unrounded measurements. [Inspect the raw runs](docs/BENCHMARKS.md) or run [the benchmark](bench/astro-vs-click.sh) from this repository:
 
