@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.4 (2026-12-29)
+
+- **Stylesheet before head scripts**: `click build` writes the page stylesheet ahead of the first script in the head. A script that read layout before the stylesheet arrived made Safari fade links and panels in from the browser's default colors on slow first visits. When other styles follow that script, the stylesheet stays at the end of the head, so the cascade never changes.
+- **New warning `undefined-value`**: a page that uses `{name}` without defining it anywhere used to render nothing there, without a word. Write `{{name}}` for literal braces.
+- **New warning `not-found-canonical`**: a 404 page that names another address, such as the home page, as its canonical address.
+- The `payment-policy` hint no longer takes webhook event names for payment hosts.
+- The release binaries are built with Clack 0.10.11.
+
 ## 0.7.3 — 2026-12-28
 
 - **HTML budget on Cloudflare**: `perf-iw10` now also checks builds without sidecars (`--target cloudflare`, `precompress = false`), which used to pass unmeasured. `click build` prints the measured size and codec, and the manifest has them as `transfer_bytes` and `transfer_codec`. Brotli is measured whenever Gzip is above the budget, so the result matches a build with sidecars. `--strict` builds can fail on pages that were over the budget all along.

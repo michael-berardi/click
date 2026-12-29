@@ -3620,3 +3620,16 @@ fn test_v073_hashed_families_need_every_member_hashed() {
     let paths: Vec<&str> = text.lines().filter(|l| l.starts_with('/')).collect();
     assert_eq!(paths, vec!["/*", "/_click/*", "/_astro/*", "/_click/3f2a9c1d.wasm", "/_click/app.3f2a9c1d.mjs", "/_click/app.4f2a9c1d.mjs", "/_click/lib.3f2a9c1d.mjs", "/_click/lib.4f2a9c1d.mjs", "/_click/one-3f2a9c1d.css"]);
 }
+
+#[test]
+fn test_stylesheet_goes_before_the_first_head_script() {
+    let at = |html: &str| -> String { html[builder::stylesheet_position(html)..].chars().take(14).collect() };
+    assert_eq!(at("<head><title>A</title><script src=\"/a.js\"></script></head>"), "<script src=\"/");
+    assert_eq!(at("<head><script type=\"application/ld+json\">{}</script><SCRIPT src=\"/a.js\"></SCRIPT></head>"), "<SCRIPT src=\"/");
+    // Data blocks, comments and body scripts do not count.
+    assert_eq!(at("<head><!-- <script> --><script type=\"application/ld+json\">{}</script></head><body><script></script>"), "</head><body><");
+    // Styles after the script keep winning or losing as the author wrote them.
+    assert_eq!(at("<head><script src=\"/a.js\"></script><style>p{color:red}</style></head>"), "</head>");
+    assert_eq!(at("<head><script></script><link rel=\"stylesheet\" href=\"/b.css\"></head>"), "</head>");
+    assert_eq!(builder::stylesheet_position("<p>no head</p>"), 0);
+}

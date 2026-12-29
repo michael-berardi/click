@@ -626,6 +626,36 @@ fn finish_css(css: String, cfg: &SiteConfig) -> PageCss {
     }
 }
 
+/// Where the page stylesheet goes: before the first script of the head, so a script that reads layout never
+/// sees the browser's default styles (WebKit then animates every transition from them). At the end of the
+/// head when other styles follow that script, which keeps the cascade order the author wrote.
+pub fn stylesheet_position(html: &str) -> usize {
+    let Some(end) = html.find("</head>") else { return 0; };
+    let head = html[..end].to_ascii_lowercase();
+    let mut at = 0usize;
+    while let Some(offset) = head[at..].find('<') {
+        let pos = at + offset;
+        let rest = &head[pos..];
+        if rest.starts_with("<!--") {
+            let Some(close) = rest.find("-->") else { return end; };
+            at = pos + close + 3;
+            continue;
+        }
+        if rest.starts_with("<script") {
+            let tag = &rest[..rest.find('>').unwrap_or(rest.len())];
+            // JSON-LD, import maps and speculation rules are data: they never read layout.
+            if !tag.contains("json") && !tag.contains("importmap") && !tag.contains("speculationrules") {
+                return if rest.contains("<style") || rest.contains("stylesheet") { end } else { pos };
+            }
+            let Some(close) = rest.find("</script") else { return end; };
+            at = pos + close + 8;
+            continue;
+        }
+        at = pos + 1;
+    }
+    end
+}
+
 type CssCell = Arc<OnceLock<PageCss>>;
 
 /// Finished stylesheets of one build, by the ordered digests of their sources. Base path and options are
@@ -854,11 +884,8 @@ fn compile_single_page(
                 }
             }
         }
-        if let Some(pos) = final_html.find("</head>") {
-            final_html = format!("{}{}{}", &final_html[..pos], page_css.tag, &final_html[pos..]);
-        } else {
-            final_html = format!("{}{}", page_css.tag, final_html);
-        }
+        let pos = stylesheet_position(final_html.as_str());
+        final_html = format!("{}{}{}", &final_html[..pos], page_css.tag, &final_html[pos..]);
     }
 
     if cfg.minify {
