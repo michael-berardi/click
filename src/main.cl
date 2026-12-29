@@ -288,12 +288,13 @@ fn main() {
                         );
                         for p in &rep.pages {
                             println!(
-                                "  {:24} raw={:6} B  br={}  zst={}  gz={}",
+                                "  {:24} raw={:6} B  br={}  zst={}  gz={}  transfer={}",
                                 p.route,
                                 p.raw_bytes,
                                 fmt_codec(p.br_bytes, p.br_ok),
                                 fmt_codec(p.zst_bytes, p.zst_ok),
-                                fmt_codec(p.gz_bytes, p.gz_ok)
+                                fmt_codec(p.gz_bytes, p.gz_ok),
+                                p.transfer.as_ref().map(|t| format!("{} B ({})", t.bytes, t.codec)).unwrap_or("not measured".to_string())
                             );
                         }
                         for f in &rep.findings {
@@ -489,7 +490,7 @@ fn test_template_injection_sealed_and_utf8_safe() {
         components: std::collections::HashMap::new(),
         layouts: std::collections::HashMap::new(),
         collected_styles: Vec::new(),
-        seen_style_hashes: std::collections::HashMap::new(),
+        style_hashes: Vec::new(),
     };
     let scope = serde_json::json!({
         "evil": "{@raw raw_xss}",
@@ -533,7 +534,7 @@ fn test_opus_signoff_blockers_fixed() {
         components: std::collections::HashMap::new(),
         layouts: std::collections::HashMap::new(),
         collected_styles: Vec::new(),
-        seen_style_hashes: std::collections::HashMap::new(),
+        style_hashes: Vec::new(),
     };
     let scope = serde_json::json!({ "show": true });
     let r = template::render_template(&mut ctx, "Élan {#if show}ok{/if}é — end", &scope, "", 0).unwrap();
@@ -2981,7 +2982,7 @@ fn test_v070_site_cache_rules_win_everywhere() {
             assert_eq!(header_of(&text, urls[i]), expected, "{} with {}\n{}", urls[i], custom, text);
             assert_eq!(rules.get(urls[i]).unwrap_or("=".to_string()), want[i], "{} with {}", urls[i], custom);
         }
-        assert!(findings.is_empty());
+        assert!(findings.iter().all(|f| f.rule == "headers-shadow-immutable"));
         let paths: Vec<&str> = text.lines().filter(|l| l.starts_with('/') || l.starts_with("http")).collect();
         assert!(paths.iter().all(|p| paths.iter().filter(|q| q == &p).count() == 1), "{}", text);
     }
@@ -3250,4 +3251,256 @@ fn test_builds_leave_no_staging_or_prev_dirs() {
     assert!(!has("dist.4000000.7.prev") && has(&mine) && has("dist.notes.staging"), "{:?}", left());
     assert!(has("dist.4000000.9.staging") == (std::env::consts::OS == "windows"), "{:?}", left());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn build_for(dir: &str, target: &str) -> builder::BuildReport {
+    let mut opts = builder::BuildOptions::defaults();
+    opts.deploy_target_override = target.to_string();
+    builder::build_site_ex(dir, &opts).unwrap()
+}
+
+/// `n` bytes of text that compresses badly, the same on every run.
+fn noise(n: usize) -> String {
+    let mut x: u64 = 88172645463325252;
+    let mut out = String::with_capacity(n);
+    while out.len() < n {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        out.push((b'a' + (x % 26) as u8) as char);
+    }
+    out
+}
+
+#[test]
+fn test_v073_budget_is_measured_without_sidecars() {
+    let site = |name: &str, budget: usize| -> String {
+        let dir = guard_site(name, "", &format!("<p>{}</p>", noise(6000)));
+        put(&format!("{}/click.toml", dir), &format!("site_url = \"https://site.test\"\n[build]\nprecompress = true\niw10_budget_bytes = {}\n", budget));
+        dir
+    };
+    let dir = site("click-v073-budget", 14600);
+    let rep = build_for(&dir, "cloudflare");
+    let size = rep.pages[0].transfer.clone().unwrap();
+    assert!(size.bytes > 1000 && size.bytes < rep.pages[0].raw_bytes, "{}", size.bytes);
+    assert!(!has_rule(&rep.findings, "perf-iw10") && !has_rule(&rep.findings, "perf-iw10-skipped"));
+    for ext in ["br", "zst", "gz"] { assert!(!std::path::Path::new(&format!("{}/dist/index.html.{}", dir, ext)).exists()); }
+    // Sizes that no sidecar backs are null in the manifest, not the raw length
+    let manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{}/.click-cache/last-manifest.json", dir)).unwrap()).unwrap();
+    assert!(manifest["pages"][0]["br_bytes"].is_null() && manifest["pages"][0]["gz_bytes"].is_null());
+    assert_eq!(manifest["pages"][0]["transfer_bytes"].as_u64(), Some(size.bytes as u64));
+
+    // One byte decides, and a build with sidecars agrees
+    let exact = {
+        let d = site("click-v073-budget-low", 10);
+        let n = build_for(&d, "local").pages[0].transfer.clone().unwrap();
+        assert!(has_rule(&build_for(&d, "cloudflare").findings, "perf-iw10"));
+        let _ = std::fs::remove_dir_all(&d);
+        n.bytes
+    };
+    for (budget, over) in [(exact - 1, true), (exact, false)] {
+        let d = site("click-v073-budget-edge", budget);
+        // The second round reads the measurement from the cache
+        for round in 0..2 {
+            for target in ["cloudflare", "local"] {
+                let rep = build_for(&d, target);
+                assert_eq!(has_rule(&rep.findings, "perf-iw10"), over, "{} {} {}", budget, target, round);
+                assert!(!over || rep.pages[0].transfer.clone().unwrap().bytes == exact, "{} {}", target, round);
+            }
+        }
+        // `click check` reports what `click build` does
+        let mut check = builder::BuildOptions::defaults();
+        check.publish_output = false;
+        check.fail_on_audit_error = false;
+        check.deploy_target_override = "cloudflare".to_string();
+        let checked = builder::build_site_ex(&d, &check).unwrap();
+        let built = build_for(&d, "cloudflare");
+        let list = |r: &builder::BuildReport| -> String { r.findings.iter().map(|f| format!("{} {} {}\n", f.severity, f.rule, f.message)).collect::<Vec<String>>().join("") };
+        assert_eq!(list(&checked), list(&built));
+        assert_eq!(checked.pages[0].transfer.clone().unwrap().bytes, built.pages[0].transfer.clone().unwrap().bytes);
+        assert_eq!(strict_error(&d, "cloudflare").contains("[perf-iw10]"), over);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // No tools at all: the built-in Gzip measures. No measurement at all: a note, not silence
+    let raw = noise(6000);
+    let alone = compress::measure_transfer("", raw.as_bytes(), 10, false, false, "", false).unwrap();
+    assert!(alone.codec == "gzip" && alone.bytes < raw.len());
+    let skipped = security::audit_html("/", &page_with("", ""), 0, &config::SiteConfig::defaults());
+    assert!(skipped.iter().any(|f| f.rule == "perf-iw10-skipped" && f.severity == "info") && !has_rule(&skipped, "perf-iw10"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v073_shared_stylesheet_is_finished_once_and_stays_per_page_correct() {
+    for inline in [true, false] {
+        let dir = fresh_dir("click-v073-css");
+        put(&format!("{}/click.toml", dir), &format!("site_url = \"https://site.test\"\n[site]\nbase_path = \"/sub\"\n[build]\npurge_css = false\nprecompress = false\ninline_css = {}\n", inline));
+        put(&format!("{}/src/styles/a.css", dir), "@font-face { font-family: F; src: url(/fonts/f.woff2) format(\"woff2\"); }\n.a { color: red; content: \"</style>\"; }\n");
+        put(&format!("{}/src/styles/b.css", dir), ".b { color: blue; }\n");
+        put(&format!("{}/public/fonts/f.woff2", dir), "x");
+        for i in 0..6 { put(&format!("{}/src/pages/p{}.click", dir, i), &page_with("", "")); }
+        put(&format!("{}/src/pages/own.click", dir), &page_with("<style>.own { color: green; }</style>", ""));
+        put(&format!("{}/src/pages/ab.click", dir), &format!("---\nstyles = \"a.css, b.css\"\n---\n{}", page_with("", "")));
+        put(&format!("{}/src/pages/ba.click", dir), &format!("---\nstyles = \"b.css, a.css\"\n---\n{}", page_with("", "")));
+        put(&format!("{}/src/pages/b.click", dir), &format!("---\nstyles = \"b.css\"\n---\n{}", page_with("", "")));
+        build_for(&dir, "cloudflare");
+        // The stylesheet each page ends up with, inline or through its link
+        let css = |page: &str| -> String {
+            let html = std::fs::read_to_string(format!("{}/dist/{}/index.html", dir, page)).unwrap();
+            if inline { return html.split_once("<style>").unwrap().1.split_once("</style>").unwrap().0.to_string(); }
+            let href = html.split_once("href=\"/sub/_click/").unwrap().1.split_once('"').unwrap().0.to_string();
+            let text = std::fs::read_to_string(format!("{}/dist/_click/{}", dir, href)).unwrap();
+            assert_eq!(href, format!("style.{}.css", &std::crypto::sha256::str(text.as_str())[..12]));
+            text
+        };
+        let (a, b) = (css("p0"), css("b"));
+        for i in 1..6 { assert_eq!(css(&format!("p{}", i)), a); }
+        assert!(a.contains(".a{") && a.contains(".b{") && !a.contains(".own"), "{}", a);
+        assert!(b.contains(".b{") && !b.contains(".a{"), "{}", b);
+        assert!(css("own").contains(".a{") && css("own").contains(".own{"));
+        let (ab, ba) = (css("ab"), css("ba"));
+        assert!(ab.find(".a{") < ab.find(".b{") && ba.find(".b{") < ba.find(".a{"), "{} / {}", ab, ba);
+        // The font of the shared sheet is preloaded on each page that has it, and only there
+        for (page, font) in [("p0", true), ("p5", true), ("own", true), ("b", false)] {
+            let html = std::fs::read_to_string(format!("{}/dist/{}/index.html", dir, page)).unwrap();
+            assert_eq!(html.contains("rel=\"preload\" href=\"/fonts/f.woff2\""), font, "{} {}", page, html);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+fn embed_policy(headers: &str, url: &str) -> String {
+    security::effective_header(headers, "https://site.test", url, "cross-origin-resource-policy").join(", ")
+}
+
+#[test]
+fn test_v073_share_images_can_be_embedded() {
+    let mut cfg = config::SiteConfig::defaults();
+    cfg.site_url = "https://site.test".to_string();
+    let v = |list: &[&str]| -> Vec<String> { list.iter().map(|s| s.to_string()).collect() };
+    let rules = |files: &[&str], refs: &[&str]| -> Vec<String> { security::share_image_rules(&v(files), &v(refs), &cfg) };
+    assert!(rules(&["index.html", "images/a.png", "ogre/x.png"], &[]).is_empty(), "nothing to share");
+    assert_eq!(rules(&["og/a.png", "og/en/b.jpg", "images/og/c.webp", "og.png"], &[]), v(&["/images/og/*", "/og.png", "/og/*"]));
+    assert_eq!(rules(&["og-a.png", "og-b.png", "og.jpg", "og-notes.txt"], &[]), v(&["/og*.png", "/og.jpg"]));
+    // A folder or family that also holds something else is not opened as a whole
+    assert_eq!(rules(&["og/a.png", "og/index.html"], &[]), v(&["/og/a.png"]));
+    assert_eq!(rules(&["og-a.png", "og-b.png", "ogre/x.png"], &[]), v(&["/og-a.png", "/og-b.png"]));
+    // og:image: only files of this site that exist, whatever the query, entities or escapes
+    assert_eq!(rules(&["images/a.png", "images/b.png"], &["https://site.test/images/a.png?v=1#x", "https://other.test/images/b.png", "//site.test/images/b.png", "/images/gone.png", "images/b.png"]), v(&["/images/a.png"]));
+    assert_eq!(rules(&["cards/a.png", "cards/b.png"], &["/cards/a.png", "/cards/%62.png"]), v(&["/cards/*"]));
+    assert_eq!(rules(&["images/my card.png", "images/x.png"], &["/images/my%20card.png"]), Vec::<String>::new());
+    let html = "<meta property=\"og:image\" content=\"https://site.test/a.png?x=1&amp;y=2\"><meta content='/b.png' name=og:image:secure_url><meta property=\"og:image:alt\" content=\"/c.png\"><!-- <meta property=\"og:image\" content=\"/d.png\"> -->";
+    assert_eq!(security::share_image_refs(html), v(&["https://site.test/a.png?x=1&y=2", "/b.png"]));
+
+    // The site's own policy wins, whether wider, equal or narrower
+    let share = v(&["/og/*"]);
+    for (custom, a, b) in [
+        ("", "cross-origin", "cross-origin"),
+        ("/og/*\n  X-A: 1\n", "cross-origin", "cross-origin"),
+        ("/*\n  Cross-Origin-Resource-Policy: same-site\n", "same-site", "same-site"),
+        ("/*\n  ! Cross-Origin-Resource-Policy\n", "", ""),
+        ("/og/*\n  Cross-Origin-Resource-Policy: same-origin\n", "same-origin", "same-origin"),
+        ("/og/a.png\n  Cross-Origin-Resource-Policy: same-origin\n", "same-origin", "cross-origin"),
+        ("/o*\n  X-Frame-Options: ONE\n/og/*\n  X-Frame-Options: TWO\n", "cross-origin", "cross-origin"),
+    ] {
+        let (text, _) = security::cloudflare_headers_with_share(&cfg, &[], &share, Some(custom));
+        assert_eq!(embed_policy(&text, "/og/a.png"), a, "{}\n{}", custom, text);
+        assert_eq!(embed_policy(&text, "/og/b.png"), b, "{}\n{}", custom, text);
+        assert_eq!(embed_policy(&text, "/"), if a == b && custom.starts_with("/*") { a } else { "same-origin" }, "{}\n{}", custom, text);
+        if custom.contains("TWO") { assert_eq!(security::effective_header(&text, "", "/og/a.png", "x-frame-options"), vec!["TWO"], "{}", text); }
+    }
+
+    // Never above 100 rules, and neither kind of rule starves the other
+    let many: Vec<String> = (0..300).map(|i| format!("/s/{}.png", i)).collect();
+    let hashed: Vec<String> = (0..300).map(|i| format!("_click/f{}.3f2a9c1d.mjs", i)).collect();
+    for custom in ["".to_string(), (0..40).map(|i| format!("/x{}\n  X-A: 1\n", i)).collect::<Vec<String>>().join("")] {
+        let (text, findings) = security::cloudflare_headers_with_share(&cfg, &hashed, &many, Some(&custom));
+        assert_eq!(text.lines().filter(|l| l.starts_with('/')).count(), 100);
+        assert!(text.lines().filter(|l| l.starts_with("/s/")).count() >= 25 && text.lines().filter(|l| l.starts_with("/_click/f")).count() >= 25, "{}", text);
+        assert_eq!(findings.iter().filter(|f| f.rule == "headers-limit" && f.severity == "info").count(), 2);
+    }
+
+    // Through a real build, with a base path, a page's og:image and a static page
+    let dir = fresh_dir("click-v073-share");
+    put(&format!("{}/click.toml", dir), "site_url = \"https://site.test\"\n[site]\nbase_path = \"/sub\"\n[build]\nprecompress = false\n");
+    put(&format!("{}/src/pages/index.click", dir), &page_with("<meta property=\"og:image\" content=\"https://site.test/sub/images/hero.jpg\">", ""));
+    put(&format!("{}/public/static.html", dir), &page_with("<meta property=\"og:image\" content=\"/sub/images/static.png\">", ""));
+    for f in ["og/a.png", "images/hero.jpg", "images/static.png", "images/private.png"] { put(&format!("{}/public/{}", dir, f), "x"); }
+    build_for(&dir, "cloudflare");
+    let text = std::fs::read_to_string(format!("{}/dist/_headers", dir)).unwrap();
+    for (url, want) in [("/sub/og/a.png", "cross-origin"), ("/sub/images/hero.jpg", "cross-origin"), ("/sub/images/static.png", "cross-origin"), ("/sub/images/private.png", "same-origin"), ("/sub/", "same-origin")] {
+        assert_eq!(embed_policy(&text, url), want, "{}\n{}", url, text);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v073_warns_when_a_site_rule_hides_an_immutable_file() {
+    let cfg = config::SiteConfig::defaults();
+    let assets = vec!["_click/style.3f2a9c1d04be.css".to_string(), "_click/lib.3f2a9c1d.mjs".to_string(), "_click/app.mjs".to_string()];
+    for (custom, count) in [
+        ("/_click/*\n  Cache-Control: no-cache\n", 2),
+        ("/_click/*\n  ! Cache-Control\n", 2),
+        ("/_click/:file\n  Cache-Control: no-cache\n", 2),
+        ("/_click/*.mjs\n  Cache-Control: no-cache\n/_click/lib.3f2a9c1d.mjs\n  X-Own: 1\n", 1),
+        // Not hidden, or plainly meant
+        ("", 0),
+        ("/_click/*\n  X-A: 1\n", 0),
+        ("/_click/app.mjs\n  Cache-Control: no-cache\n", 0),
+        ("/_click/lib.3f2a9c1d.mjs\n  Cache-Control: no-cache\n", 0),
+        ("/_click/*\n  Cache-Control: public, max-age=31536000, immutable\n", 0),
+        ("/*\n  Cache-Control: no-store\n", 0),
+    ] {
+        let (text, findings) = security::cloudflare_headers_file(&cfg, &assets, Some(custom));
+        let hit = findings.iter().find(|f| f.rule == "headers-shadow-immutable");
+        let hidden = ["/_click/style.3f2a9c1d04be.css", "/_click/lib.3f2a9c1d.mjs"].iter().filter(|u| !header_of(&text, u).contains("immutable")).count();
+        assert_eq!(hit.map(|f| f.message.contains(&format!("{} hashed file(s)", count))).unwrap_or(count == 0), true, "{} {:?}\n{}", custom, findings, text);
+        if count > 0 { assert!(hit.unwrap().severity == "warn" && hidden == count, "{}\n{}", custom, text); }
+    }
+    let dir = guard_site("click-v073-shadow", "", "");
+    put(&format!("{}/public/_click/lib.3f2a9c1d.css", dir), "a{}");
+    put(&format!("{}/public/_headers", dir), "/_click/*\n  Cache-Control: no-cache\n");
+    assert!(strict_error(&dir, "cloudflare").contains("[headers-shadow-immutable]"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v073_asset_size_limits() {
+    let mib = 1024u64 * 1024;
+    for (bytes, cloudflare, all) in [(10 * mib - 1, "", ""), (10 * mib, "info", "info"), (15 * mib - 1, "info", "info"), (15 * mib, "warn", "warn"), (26_214_400, "warn", "warn"), (26_214_401, "error", "warn")] {
+        for (target, want) in [("cloudflare", cloudflare), ("all", all), ("aws", ""), ("local", "")] {
+            let got = guards::asset_size_finding("a.mp4", bytes, target).map(|f| f.severity).unwrap_or_default();
+            assert_eq!(got, want, "{} {}", target, bytes);
+        }
+    }
+    for (ignore, rel, want) in [
+        ("*.mp4", "v/a.mp4", true), ("/a.mp4", "v/a.mp4", false), ("v/", "v/a.mp4", true), ("v/", "v", false), ("raw", "x/raw/a.mp4", true),
+        ("v/*.mp4", "v/x/a.mp4", false), ("v/**", "v/x/a.mp4", true), ("**/x/a.mp4", "v/x/a.mp4", true), ("*.mp4\n!a.mp4", "v/a.mp4", false), ("# *.mp4\n\n", "a.mp4", false), ("a.mp?", "a.mp4", true),
+    ] { assert_eq!(guards::assets_ignored(ignore, rel), want, "{} {}", ignore, rel); }
+
+    let dir = guard_site("click-v073-size", "", "");
+    put(&format!("{}/public/big.bin", dir), &"x".repeat(26_214_401));
+    let mut opts = builder::BuildOptions::defaults();
+    opts.deploy_target_override = "cloudflare".to_string();
+    let err = builder::build_site_ex(&dir, &opts).err().unwrap();
+    assert!(err.contains("[ERROR] [asset-size] /big.bin: 26214401 B"), "{}", err);
+    assert!(!std::path::Path::new(&format!("{}/dist", dir)).exists());
+    // `click check` sees it too, and a file that is not uploaded does not count
+    opts.publish_output = false;
+    opts.fail_on_audit_error = false;
+    assert!(builder::build_site_ex(&dir, &opts).unwrap().findings.iter().any(|f| f.rule == "asset-size" && f.severity == "error"));
+    put(&format!("{}/public/.assetsignore", dir), "*.bin\n");
+    assert!(!has_rule(&build_for(&dir, "cloudflare").findings, "asset-size"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v073_hashed_families_need_every_member_hashed() {
+    let cfg = config::SiteConfig::defaults();
+    let assets: Vec<String> = ["app.3f2a9c1d.mjs", "app.4f2a9c1d.mjs", "app.5f2a9c1d.mjs.br", "app.mjs", "lib.3f2a9c1d.mjs", "lib.4f2a9c1d.mjs", "lib.txt", "one-3f2a9c1d.css", "a b.3f2a9c1d.css", "3f2a9c1d.wasm"]
+        .iter().map(|f| format!("_click/{}", f)).collect();
+    let text = security::build_cloudflare_headers(&cfg, &assets);
+    let paths: Vec<&str> = text.lines().filter(|l| l.starts_with('/')).collect();
+    assert_eq!(paths, vec!["/*", "/_click/*", "/_astro/*", "/_click/3f2a9c1d.wasm", "/_click/app.3f2a9c1d.mjs", "/_click/app.4f2a9c1d.mjs", "/_click/lib.3f2a9c1d.mjs", "/_click/lib.4f2a9c1d.mjs", "/_click/one-3f2a9c1d.css"]);
 }

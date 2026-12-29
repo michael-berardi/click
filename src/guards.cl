@@ -519,6 +519,81 @@ pub fn run(project_dir: &str, staging: &str, cfg: &SiteConfig, manifest_csp: Opt
     Ok(findings)
 }
 
+const MIB: u64 = 1024 * 1024;
+/// Cloudflare Assets rejects a larger file and with it the whole deploy.
+const MAX_ASSET_BYTES: u64 = 25 * MIB;
+
+/// Finding for one output file that is near or above Cloudflare's limit for a single asset.
+pub fn asset_size_finding(rel: &str, bytes: u64, deploy_target: &str) -> Option<AuditFinding> {
+    // S3 and `click serve` have no such limit
+    if bytes < 10 * MIB || !matches!(deploy_target, "cloudflare" | "all") { return None; }
+    let over = bytes > MAX_ASSET_BYTES;
+    let severity = if over && deploy_target == "cloudflare" { "error" } else if bytes >= 15 * MIB { "warn" } else { "info" };
+    let limit = if over { format!("above the {} B that Cloudflare accepts per file; compress it, split it, or serve it from object storage", MAX_ASSET_BYTES) }
+        else { format!("Cloudflare accepts at most {} B per file", MAX_ASSET_BYTES) };
+    Some(AuditFinding { severity: severity.to_string(), rule: "asset-size".to_string(), message: format!("/{}: {} B ({:.1} MiB), {}", rel, bytes, bytes as f64 / MIB as f64, limit) })
+}
+
+/// `*` and `?` stay within one path segment, `**` does not.
+fn glob_matches(p: &[u8], s: &[u8]) -> bool {
+    match p.first() {
+        None => s.is_empty(),
+        Some(b'*') if p.starts_with(b"**/") && glob_matches(&p[3..], s) => true,
+        Some(b'*') => {
+            let deep = p.starts_with(b"**");
+            let rest = if deep { &p[2..] } else { &p[1..] };
+            for k in 0..=s.len() {
+                if glob_matches(rest, &s[k..]) { return true; }
+                if k < s.len() && s[k] == b'/' && !deep { return false; }
+            }
+            false
+        }
+        Some(b'?') => !s.is_empty() && s[0] != b'/' && glob_matches(&p[1..], &s[1..]),
+        Some(c) => s.first() == Some(c) && glob_matches(&p[1..], &s[1..]),
+    }
+}
+
+/// Whether `.assetsignore` (gitignore syntax) keeps the output file `rel` out of the upload.
+pub fn assets_ignored(ignore: &str, rel: &str) -> bool {
+    let mut ignored = false;
+    for raw in ignore.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') { continue; }
+        let (keep, pattern) = match line.strip_prefix('!') { Some(p) => (true, p), None => (false, line) };
+        let dir_only = pattern.ends_with('/');
+        let pattern = pattern.trim_end_matches('/');
+        let rooted = pattern.contains('/');
+        let pattern = pattern.trim_start_matches('/').as_bytes();
+        // The file itself and each folder above it
+        let mut ends: Vec<usize> = rel.match_indices('/').map(|(at, _)| at).collect();
+        if !dir_only { ends.push(rel.len()); }
+        let hit = ends.iter().any(|end| {
+            let path = &rel[..*end];
+            let name = if rooted { path } else { path.rsplit('/').next().unwrap_or(path) };
+            glob_matches(pattern, name.as_bytes())
+        });
+        if hit { ignored = !keep; }
+    }
+    ignored
+}
+
+/// Size findings for everything in `staging` that a deploy uploads, largest file first.
+pub fn asset_sizes(staging: &str, deploy_target: &str) -> Result<Vec<AuditFinding>, String> {
+    let mut files: Vec<String> = Vec::new();
+    crate::builder::collect_files_no_symlinks(staging, true, &mut files)?;
+    let ignore = std::fs::read_to_string(format!("{}/.assetsignore", staging)).unwrap_or_default();
+    let mut found: Vec<(u64, AuditFinding)> = Vec::new();
+    for file in &files {
+        let rel = file.strip_prefix(staging).unwrap_or(file).trim_start_matches('/');
+        let bytes = std::fs::metadata(file.as_str()).map_err(|e| format!("stat {}: {}", file, e))?.len();
+        if let Some(f) = asset_size_finding(rel, bytes, deploy_target) {
+            if !assets_ignored(&ignore, rel) { found.push((bytes, f)); }
+        }
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    Ok(found.into_iter().map(|(_, f)| f).collect())
+}
+
 fn turnstile_message(place: &str) -> String {
     format!("{}: turnstile.ready() throws when api.js loads with async or defer (Turnstile error 3857); use ?onload=callback or the script's load event", place)
 }

@@ -2,6 +2,7 @@
 // HTML/SVG tag-tokenizer static auditor (entity-decoded URLs, every on* handler, srcdoc, strict JSON-LD),
 // URL/path guards, fail-closed CSRF verification, and strict HTTP headers.
 
+use std::collections::HashSet;
 use crate::config::{self, SiteConfig};
 
 const TURNSTILE_ORIGIN: &str = "https://challenges.cloudflare.com";
@@ -462,21 +463,121 @@ pub fn framework_cache_control(url: &str) -> Option<&'static str> {
     else { None }
 }
 
-/// `_headers` paths for the hashed files among `assets` (output paths such as `_click/style.<hash>.css`).
-/// A family such as `/_click/style.*` shares one rule when all of its files are hashed.
-fn hashed_asset_rules(assets: &[String]) -> Vec<String> {
+/// Sorted URLs of the output files `assets` (paths such as `_click/style.<hash>.css`), without sidecars.
+fn asset_urls(assets: &[String]) -> Vec<String> {
     let mut urls: Vec<String> = assets.iter().map(|a| format!("/{}", a.trim_start_matches('/')))
-        .filter(|u| u.starts_with("/_click/") && !(u.ends_with(".br") || u.ends_with(".zst") || u.ends_with(".gz"))).collect();
+        .filter(|u| !(u.ends_with(".br") || u.ends_with(".zst") || u.ends_with(".gz"))).collect();
     urls.sort();
+    urls
+}
+
+/// Whether a URL means only itself in a `_headers` path: no splat, placeholder or character that needs escaping.
+fn is_plain_url(url: &str) -> bool {
+    url.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_' | b'~'))
+}
+
+/// Sorted URLs with a yes/no property, to ask about everything under a prefix without a scan.
+struct UrlIndex {
+    urls: Vec<String>,
+    /// How many of the first `i` URLs lack the property.
+    lacking: Vec<usize>,
+}
+
+impl UrlIndex {
+    fn new(urls: Vec<String>, has: &dyn Fn(&str) -> bool) -> UrlIndex {
+        let mut lacking = vec![0usize];
+        let mut n = 0usize;
+        for url in &urls {
+            if !has(url.as_str()) { n += 1; }
+            lacking.push(n);
+        }
+        UrlIndex { urls, lacking }
+    }
+
+    /// How many URLs start with `prefix`, and whether all of them have the property.
+    fn under(&self, prefix: &str) -> (usize, bool) {
+        let from = self.urls.partition_point(|u| u.as_str() < prefix);
+        let to = self.urls.partition_point(|u| u.as_str() < prefix || u.starts_with(prefix));
+        (to - from, self.lacking[to] == self.lacking[from])
+    }
+}
+
+/// `_headers` paths for the hashed files among `urls` (see `asset_urls`).
+/// A family such as `/_click/style.*` shares one rule when all of its files are hashed.
+fn hashed_asset_rules(urls: &[String]) -> Vec<String> {
+    let index = UrlIndex::new(urls.iter().filter(|u| u.starts_with("/_click/")).cloned().collect(), &is_content_hashed);
     let mut rules: Vec<String> = Vec::new();
-    for url in urls.iter().filter(|u| is_content_hashed(u)) {
-        if !url.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_' | b'~')) { continue; }
+    let mut seen: HashSet<String> = HashSet::new();
+    for url in index.urls.iter().filter(|u| is_content_hashed(u) && is_plain_url(u)) {
         let stem = url.rsplit_once('.').map(|(s, _)| s).unwrap_or(url);
         let family = &url[..stem.rfind(|c| matches!(c, '/' | '.' | '-' | '_')).map(|p| p + 1).unwrap_or(0)];
-        let members: Vec<&String> = urls.iter().filter(|u| u.starts_with(family)).collect();
-        let shared = !family.ends_with('/') && members.len() > 1 && members.iter().all(|u| is_content_hashed(u));
+        let shared = !family.ends_with('/') && index.under(family).0 > 1 && index.under(family).1;
         let rule = if shared { format!("{}*", family) } else { url.clone() };
-        if !rules.contains(&rule) { rules.push(rule); }
+        if seen.insert(rule.clone()) { rules.push(rule); }
+    }
+    rules
+}
+
+/// `og:image` URLs of a page, as written.
+pub fn share_image_refs(html: &str) -> Vec<String> {
+    let mut refs: Vec<String> = Vec::new();
+    if !html.contains("og:image") { return refs; }
+    for (tag, attrs, _) in tokenize_open_tags(html, false) {
+        if tag != "meta" { continue; }
+        let named = attrs.iter().any(|(k, v)| (k == "property" || k == "name")
+            && matches!(v.trim().to_ascii_lowercase().as_str(), "og:image" | "og:image:url" | "og:image:secure_url"));
+        if !named { continue; }
+        if let Some((_, url)) = attrs.iter().find(|(k, _)| k == "content") {
+            let url = decode_html_entities(url).trim().to_string();
+            if !url.is_empty() && !refs.contains(&url) { refs.push(url); }
+        }
+    }
+    refs
+}
+
+/// Output file that an `og:image` value names, as a URL without `base_path`. None for another site.
+fn share_image_file(value: &str, cfg: &SiteConfig) -> Option<String> {
+    let path = value.strip_prefix(cfg.site_url.trim_end_matches('/')).unwrap_or(value);
+    if !path.starts_with('/') || path.starts_with("//") { return None; }
+    let path = path.split('#').next().unwrap_or("");
+    let path = path.strip_prefix(cfg.base_path.as_str()).filter(|p| p.starts_with('/')).unwrap_or(path);
+    normalize_request_path(path)
+}
+
+/// `_headers` paths, `base_path` included, for the share images among `assets`: `/og/`, `/images/og/`,
+/// root `og*` files and what the pages name in `og:image` (`refs`). A folder gets one rule when it holds
+/// nothing but share images; other files keep `Cross-Origin-Resource-Policy: same-origin`.
+pub fn share_image_rules(assets: &[String], refs: &[String], cfg: &SiteConfig) -> Vec<String> {
+    let is_image = |url: &str| -> bool {
+        let low = url.to_ascii_lowercase();
+        [".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif"].iter().any(|ext| low.ends_with(*ext))
+    };
+    let conventional = |url: &str| -> bool {
+        url.starts_with("/og/") || url.starts_with("/images/og/") || (url.starts_with("/og") && url.rfind('/') == Some(0))
+    };
+    let named: HashSet<String> = refs.iter().filter_map(|r| share_image_file(r, cfg)).collect();
+    let shared = |url: &str| -> bool { is_image(url) && (conventional(url) || named.contains(url)) };
+    let index = UrlIndex::new(asset_urls(assets), &shared);
+    let mut images: Vec<&String> = index.urls.iter().filter(|u| shared(u.as_str())).collect();
+    // When rules run out, the ones that cover most go first
+    images.sort_by_key(|u| !conventional(u.as_str()));
+    let mut rules: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for url in images {
+        let dir = &url[..url.rfind('/').unwrap_or(0) + 1];
+        let top = if url.starts_with("/og/") { "/og/" } else if url.starts_with("/images/og/") { "/images/og/" } else { dir };
+        let rule = if top != "/" && index.under(top).1 && (top != dir || conventional(url) || index.under(top).0 > 1) {
+            format!("{}*", top)
+        } else if dir == "/" && conventional(url) {
+            let family = format!("/og*{}", &url[url.rfind('.').unwrap_or(0)..]);
+            let covered: Vec<&String> = index.urls.iter().filter(|u| header_path_matches(&family, "", u.as_str())).collect();
+            let at_root = covered.iter().filter(|u| u.rfind('/') == Some(0)).count();
+            if at_root > 1 && covered.iter().all(|u| shared(u.as_str())) { family } else { url.clone() }
+        } else {
+            url.clone()
+        };
+        if !is_plain_url(&rule.replace('*', "")) { continue; }
+        if seen.insert(rule.clone()) { rules.push(format!("{}{}", cfg.base_path, rule)); }
     }
     rules
 }
@@ -525,6 +626,39 @@ fn header_limit_finding(dropped: usize) -> Option<AuditFinding> {
     Some(AuditFinding {
         severity: "info".to_string(), rule: "headers-limit".to_string(),
         message: format!("_headers holds at most {} rules: {} hashed /_click/ file(s) revalidate instead of caching for a year", MAX_HEADER_RULES, dropped),
+    })
+}
+
+/// Site rules in `public/_headers` that take the one-year cache away from hashed `/_click/` files. A rule for
+/// exactly one file, or for more than `/_click/`, is taken as meant.
+fn shadowed_cache_findings(custom: &str, urls: &[String], cfg: &SiteConfig) -> Vec<AuditFinding> {
+    let site = SiteCacheRules::new(custom, cfg);
+    let mut hits: Vec<(String, String, String, usize)> = Vec::new();
+    if site.rules.is_empty() { return Vec::new(); }
+    for url in urls.iter().filter(|u| u.starts_with("/_click/") && is_content_hashed(u)) {
+        let full = format!("{}{}", cfg.base_path, url);
+        let Some((rule, value)) = site.winner(&full) else { continue; };
+        if value.to_ascii_lowercase().contains("immutable") { continue; }
+        let path = match rule.split_once("://") { Some((_, r)) => r.find('/').map(|p| &r[p..]).unwrap_or("/"), None => rule.as_str() };
+        if path == full || !path.starts_with(&format!("{}/_click/", cfg.base_path)) { continue; }
+        match hits.iter().position(|h| h.0 == rule) {
+            Some(at) => hits[at].3 += 1,
+            None => hits.push((rule.clone(), value, full, 1)),
+        }
+    }
+    hits.into_iter().map(|(rule, value, example, count)| AuditFinding {
+        severity: "warn".to_string(), rule: "headers-shadow-immutable".to_string(),
+        message: format!("public/_headers: {} {} for {} hashed file(s) such as {}, which could be cached for a year; name only the unhashed files in that rule",
+            rule, if value.is_empty() { "removes Cache-Control".to_string() } else { format!("sets Cache-Control: {}", value) }, count, example),
+    }).collect()
+}
+
+/// Note for share images left out of `_headers`: other sites cannot embed them.
+fn share_limit_finding(dropped: usize) -> Option<AuditFinding> {
+    if dropped == 0 { return None; }
+    Some(AuditFinding {
+        severity: "info".to_string(), rule: "headers-limit".to_string(),
+        message: format!("_headers holds at most {} rules: {} share image rule(s) left out, so other sites cannot embed those images; move share images to /og/", MAX_HEADER_RULES, dropped),
     })
 }
 
@@ -603,6 +737,10 @@ fn header_path_covers(pattern: &str, path: &str) -> bool {
     !pattern.contains("://") && ["", "\u{1}", "\u{1}/\u{2}"].iter().all(|s| header_path_matches(pattern, "", &path.replace('*', s)))
 }
 
+fn share_lines() -> Vec<String> {
+    vec!["! Cross-Origin-Resource-Policy".to_string(), "Cross-Origin-Resource-Policy: cross-origin".to_string()]
+}
+
 fn sets_cache(rule: &HeaderRule) -> bool {
     rule.lines.iter().any(|l| header_line_name(l) == "cache-control")
 }
@@ -643,9 +781,15 @@ impl SiteCacheRules {
 
     /// The site's value for `url`: "" when it removes the header, None when it has no say.
     pub fn get(&self, url: &str) -> Option<String> {
+        self.winner(url).map(|(_, value)| value)
+    }
+
+    /// The path of the rule that decides for `url`, and its value as in `get`.
+    fn winner(&self, url: &str) -> Option<(String, String)> {
         let rule = self.rules.iter().rev().find(|r| header_path_matches(&r.path, &self.site_url, url))?;
         let line = rule.lines.iter().rev().find(|l| header_line_name(l) == "cache-control")?;
-        Some(if line.starts_with('!') { String::new() } else { line.split_once(':').map(|(_, v)| v.trim().to_string()).unwrap_or_default() })
+        let value = if line.starts_with('!') { String::new() } else { line.split_once(':').map(|(_, v)| v.trim().to_string()).unwrap_or_default() };
+        Some((rule.path.clone(), value))
     }
 }
 
@@ -657,7 +801,14 @@ impl SiteCacheRules {
 /// Click's goes when a site rule covers its path. `/*` is the base that narrower rules build on.
 /// The file never has more than 100 rules: Click's per-file rules make room for the site's.
 pub fn cloudflare_headers_file(cfg: &SiteConfig, assets: &[String], custom: Option<&str>) -> (String, Vec<AuditFinding>) {
+    cloudflare_headers_with_share(cfg, assets, &[], custom)
+}
+
+/// `cloudflare_headers_file` that also lets other sites embed the paths `share` (see `share_image_rules`).
+/// A site rule on `Cross-Origin-Resource-Policy` wins there too.
+pub fn cloudflare_headers_with_share(cfg: &SiteConfig, assets: &[String], share: &[String], custom: Option<&str>) -> (String, Vec<AuditFinding>) {
     let custom = custom.unwrap_or("");
+    let urls = asset_urls(assets);
     let (site_rules, orphans) = parse_header_rules(custom);
     let mut findings: Vec<AuditFinding> = header_rules_finding(custom, true).into_iter().collect();
     for line in &orphans {
@@ -680,20 +831,49 @@ pub fn cloudflare_headers_file(cfg: &SiteConfig, assets: &[String], custom: Opti
     let wanted = |path: &str| -> bool { !site_rules.iter().any(|r| sets_cache(r) && header_path_covers(&r.path, path)) && !reordered(path) };
     let known = |path: &str| -> bool { site_rules.iter().any(|r| r.path == path) };
     let mut room = MAX_HEADER_RULES.saturating_sub(site_rules.len() + !known("/*") as usize);
+    let sets_share = |r: &HeaderRule| -> bool { r.lines.iter().any(|l| header_line_name(l) == "cross-origin-resource-policy") };
     let mut cache_rules: Vec<(String, &str)> = vec![
         (format!("{}/_click/*", cfg.base_path), REVALIDATE_CACHE), (format!("{}/_astro/*", cfg.base_path), IMMUTABLE_CACHE),
     ];
-    for path in hashed_asset_rules(assets) { cache_rules.push((format!("{}{}", cfg.base_path, path), IMMUTABLE_CACHE)); }
-    let mut dropped = 0usize;
-    for (i, (path, value)) in cache_rules.iter().enumerate() {
-        if !wanted(path) { continue; }
+    for path in hashed_asset_rules(&urls) { cache_rules.push((format!("{}{}", cfg.base_path, path), IMMUTABLE_CACHE)); }
+    cache_rules.retain(|(path, _)| wanted(path));
+    // Share images may use what the cache rules leave, and at least half of the room
+    let cache_need = cache_rules.iter().filter(|(path, _)| !known(path)).count();
+    let mut share_room = std::cmp::max(room.saturating_sub(cache_need), room / 2);
+    let mut share_dropped = 0usize;
+    // Paths whose site rule has to stay behind an earlier one: the header joins that rule in place
+    let mut share_in_place: Vec<&String> = Vec::new();
+    let mut share_rules: Vec<HeaderRule> = Vec::new();
+    for path in share {
+        if site_rules.iter().any(|r| sets_share(r) && header_path_covers(&r.path, path)) { continue; }
+        if reordered(path) {
+            if !site_rules.iter().any(|r| sets_share(r)) { share_in_place.push(path); }
+            continue;
+        }
         if !known(path) {
-            if room == 0 { if i > 1 { dropped += 1; } continue; }
+            if share_room == 0 { share_dropped += 1; continue; }
+            share_room -= 1;
+            room -= 1;
+        }
+        share_rules.push(HeaderRule { path: path.clone(), lines: share_lines() });
+    }
+    if let Some(note) = share_limit_finding(share_dropped) { findings.push(note); }
+    let mut dropped = 0usize;
+    for (path, value) in &cache_rules {
+        if !known(path) {
+            if room == 0 { if !path.ends_with("/_click/*") && !path.ends_with("/_astro/*") { dropped += 1; } continue; }
             room -= 1;
         }
         rules.push(HeaderRule { path: path.clone(), lines: vec!["! Cache-Control".to_string(), format!("Cache-Control: {}", value)] });
     }
     if let Some(note) = header_limit_finding(dropped) { findings.push(note); }
+    for mut rule in share_rules {
+        match rules.iter().position(|r| r.path == rule.path) {
+            Some(at) => rules[at].lines.append(&mut rule.lines),
+            None => rules.push(rule),
+        }
+    }
+    findings.append(&mut shadowed_cache_findings(custom, &urls, cfg));
 
     let merged = !site_rules.is_empty();
     for site in site_rules {
@@ -723,6 +903,7 @@ pub fn cloudflare_headers_file(cfg: &SiteConfig, assets: &[String], custom: Opti
             }
             rules[at].lines.push(line.clone());
         }
+        if share_in_place.contains(&&site.path) { rules[at].lines.append(&mut share_lines()); }
     }
     rules.truncate(MAX_HEADER_RULES);
     let mut out = String::from(if merged { "# Generated by Click framework, merged with public/_headers\n" }
@@ -1341,7 +1522,8 @@ fn audit_tags(route: &str, markup: &str, cfg: &SiteConfig, is_xml: bool,
 }
 
 /// Full static security + zero-JS + WCAG 2.1 AA + IW10 performance budget audit of compiled HTML.
-pub fn audit_html(route: &str, html: &str, brotli_bytes: usize, cfg: &SiteConfig) -> Vec<AuditFinding> {
+/// `transfer_bytes` is its compressed size, 0 when that could not be measured.
+pub fn audit_html(route: &str, html: &str, transfer_bytes: usize, cfg: &SiteConfig) -> Vec<AuditFinding> {
     let tags = tokenize_open_tags(html, false);
     let mut findings = audit_tags(route, html, cfg, false, &tags);
     if html.contains("cf-error-details") || html.contains("cf-footer-ip") || html.contains("Sorry, you have been blocked") {
@@ -1435,13 +1617,19 @@ pub fn audit_html(route: &str, html: &str, brotli_bytes: usize, cfg: &SiteConfig
             message: format!("{}: missing meta description", route),
         });
     }
-    if brotli_bytes > 0 && brotli_bytes > cfg.iw10_budget_bytes {
+    if transfer_bytes == 0 {
+        findings.push(AuditFinding {
+            severity: "info".to_string(),
+            rule: "perf-iw10-skipped".to_string(),
+            message: format!("{}: no codec could compress the HTML, so the IW10 budget ({} B) was not checked", route, cfg.iw10_budget_bytes),
+        });
+    } else if transfer_bytes > cfg.iw10_budget_bytes {
         findings.push(AuditFinding {
             severity: "warn".to_string(),
             rule: "perf-iw10".to_string(),
             message: format!(
                 "{}: compressed HTML {} B exceeds IW10 single-roundtrip budget ({} B)",
-                route, brotli_bytes, cfg.iw10_budget_bytes
+                route, transfer_bytes, cfg.iw10_budget_bytes
             ),
         });
     }

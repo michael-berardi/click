@@ -518,6 +518,55 @@ fn run_gzip(path: &str, out_path: &str, raw: &[u8], cache_dir: &str, hash: &str,
     (raw_bytes, false)
 }
 
+/// Compressed size of a page as a browser downloads it, and the codec that gave it.
+#[derive(Clone)]
+pub struct TransferSize {
+    pub bytes: usize,
+    pub codec: &'static str,
+}
+
+/// Size of what a codec makes of `path`, from the cache or its standard output. None when it fails.
+fn codec_size(tool: &str, args: &[&str], path: &str, codec: &str, cache_dir: &str, key: &str) -> Option<usize> {
+    if let Some(cached) = cache_get(cache_dir, key, codec) { return Some(cached.len()); }
+    let sem = codec_sem();
+    sem.acquire();
+    let _guard = SemGuard { sem };
+    let out = Command::new(tool).args(args).arg("--").arg(path).stderr(Stdio::null()).output().ok()?;
+    if !out.status.success() || !valid_codec_bytes(codec, &out.stdout) { return None; }
+    cache_put(cache_dir, key, codec, &out.stdout);
+    Some(out.stdout.len())
+}
+
+/// Measure `raw` (the bytes of `path`) without writing sidecars. The built-in Gzip settles most pages within
+/// `budget`. It compresses less than the codecs that write sidecars, so a page above the budget is measured
+/// again with `gzip`, then with Brotli: builds with and without sidecars judge a page alike. Brotli makes
+/// pages about a fifth smaller than `gzip`, so it is skipped for its cost at more than 1.5 times the budget.
+/// None when no codec produced a valid result.
+pub fn measure_transfer(path: &str, raw: &[u8], budget: usize, use_br: bool, use_gz: bool, cache_dir: &str, fast: bool) -> Option<TransferSize> {
+    let plain = TransferSize { bytes: raw.len(), codec: "identity" };
+    if raw.len() < 128 { return Some(plain); }
+    let quick = native_gzip_compress(raw);
+    let mut best = if valid_codec_bytes("gz", &quick) { Some(TransferSize { bytes: quick.len(), codec: "gzip" }) } else { None };
+    let above = |size: &Option<TransferSize>, limit: usize| -> bool { size.as_ref().map(|b| b.bytes > limit).unwrap_or(true) };
+    if above(&best, budget) && (use_gz || use_br) {
+        // Same keys as the sidecars, so either kind of build reuses the other's work
+        let hash = std::crypto::sha256::hex(raw);
+        if use_gz {
+            let key = format!("{}{}.gz", hash, if fast { ".f" } else { "" });
+            if let Some(n) = codec_size("gzip", &[if fast { "-3" } else { "-9" }, "-n", "-c"], path, "gz", cache_dir, key.as_str()) {
+                best = Some(TransferSize { bytes: n, codec: "gzip" });
+            }
+        }
+        if use_br && above(&best, budget) && (best.is_none() || !above(&best, budget.saturating_add(budget / 2))) {
+            let key = format!("{}{}.br", hash, if fast { ".q4" } else { "" });
+            if let Some(n) = codec_size("brotli", &["-q", if fast { "4" } else { "11" }, "-c"], path, "br", cache_dir, key.as_str()) {
+                best = Some(TransferSize { bytes: n, codec: "br" });
+            }
+        }
+    }
+    best.map(|b| if b.bytes < raw.len() { b } else { plain })
+}
+
 /// Precompress a file on disk into .br, .zst, and .gz sidecars with SHA-256 caching
 /// and built-in pure-Clack Gzip fallback so Windows and minimal Linux always compress.
 pub fn precompress_file(path: &str, use_br: bool, use_zst: bool, use_gz: bool, cache_dir: &str) -> CompressedSet {

@@ -20,6 +20,11 @@ Every build and check inspects the staged output and Worker source. `--strict` t
 | `turnstile-ready` | A script calls `turnstile.ready(`, which fails when `api.js` loads with `async` or `defer` |
 | `worker-redirect-error` | `src/worker.*`, `src/worker/`, `src/edge/`, `worker/`, `functions/`, or `_worker.js` sets `redirect: "error"` |
 | `forbid-ga` | `security.forbid_ga = true` and the output mentions Google Analytics or Tag Manager |
+| `perf-iw10` | A page's compressed HTML is larger than `build.iw10_budget_bytes` (14,600 by default) |
+| `headers-shadow-immutable` | A wildcard `/_click/*` rule in `public/_headers` takes the one-year cache away from content-hashed files |
+| `asset-size` | An output file is 15 MiB or larger. Above 25 MiB (26,214,400 bytes), the most Cloudflare accepts per file, `--target cloudflare` fails even without `--strict`. From 10 MiB it is a note. Files in `.assetsignore` do not count, and `--target aws` and `local` skip the check |
+
+The budget is checked on every target. Without sidecars (`--target cloudflare`, `precompress = false`) Click measures in memory: built-in Gzip first, then `gzip` and Brotli from `PATH` for pages above the budget. `click build` and `click-manifest.json` report the size and codec as `transfer`. A page that cannot be measured gets a `perf-iw10-skipped` note.
 
 ### Payment policy
 
@@ -31,6 +36,10 @@ Every build and check inspects the staged output and Worker source. `--strict` t
 ### Cache policy
 
 Files under `/_click/` are immutable for a year only when the name ends in a content hash (`style.3f2a9c1d04be.css`: eight or more hex digits with a letter and a number). Other `/_click/` files get `public, max-age=300, stale-while-revalidate=86400`. `Cache-Control` rules in `public/_headers` override both, in Cloudflare `_headers`, the AWS manifest, and `click serve` (which reads the project's `public/_headers` at startup). `/*` is the base, narrower rules override it, and among those the last one wins. The merged `_headers` holds at most 100 rules; hashed files without room for a rule revalidate, and more than 100 site rules fail the build. The AWS manifest takes no other header from `public/_headers`.
+
+### Share images
+
+Click sends `Cross-Origin-Resource-Policy: same-origin` for everything except share images, which other sites have to load: `/og/`, `/images/og/`, `og*` images in the root, and local files named in a page's `og:image`. Cloudflare `_headers` gets a `cross-origin` rule for those in the output. A folder gets one rule if it holds only share images. Your own `Cross-Origin-Resource-Policy` rules in `public/_headers` win. Images generated after `click build` have no rule unless their folder already had share images.
 
 ## Pre-Baked Wire Server (`click serve`)
 

@@ -3,7 +3,7 @@
 // (local/Cloudflare/AWS), and Brotli-11/Zstd-19/Gzip-9 precompression.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use crate::config::{is_preloadable_font, is_safe_path_segment, load_config_checked, strip_bom, SiteConfig};
@@ -26,6 +26,8 @@ pub struct BuiltPage {
     pub br_ok: bool,
     pub zst_ok: bool,
     pub gz_ok: bool,
+    /// Compressed HTML size checked against `iw10_budget_bytes`, also without sidecars. None when not measured.
+    pub transfer: Option<compress::TransferSize>,
     pub css_bytes: usize,
     /// Page-specific module transfer size is unknown without a browser's dependency graph.
     pub js_bytes: Option<usize>,
@@ -500,6 +502,7 @@ fn copy_and_audit_public_assets(
     fast_compress: bool,
     cache_dir: &str,
     findings: &mut Vec<security::AuditFinding>,
+    share_refs: &mut Vec<String>,
 ) -> Result<(usize, usize, Option<String>), String> {
     let mut files: Vec<String> = Vec::new();
     collect_files_no_symlinks(public_dir, false, &mut files)?;
@@ -544,6 +547,7 @@ fn copy_and_audit_public_assets(
             // Reject invalid UTF-8 in public markup instead of lossy-auditing different bytes than published (P1.16)
             match std::str::from_utf8(&bytes) {
                 Ok(text) => {
+                    if lower.ends_with(".html") || lower.ends_with(".htm") { share_refs.append(&mut security::share_image_refs(&text)); }
                     let mut af = security::audit_markup_asset(&format!("/{}", rel), text, cfg);
                     findings.append(&mut af);
                 }
@@ -573,6 +577,77 @@ fn copy_and_audit_public_assets(
 struct PageBuildResult {
     page: BuiltPage,
     findings: Vec<security::AuditFinding>,
+    share_refs: Vec<String>,
+}
+
+/// A shared stylesheet, trimmed and hashed once for the whole build.
+struct StyleChunk {
+    css: String,
+    hash: String,
+}
+
+impl StyleChunk {
+    fn new(css: &str) -> StyleChunk {
+        let css = css.trim().to_string();
+        let hash = std::crypto::sha256::str(css.as_str());
+        StyleChunk { css, hash }
+    }
+
+    fn add_to(&self, ctx: &mut RenderContext) {
+        if !self.css.is_empty() { ctx.add_hashed_style(self.css.as_str(), self.hash.as_str()); }
+    }
+}
+
+/// The final stylesheet of a page and everything the page needs to reference it.
+struct PageCss {
+    /// Text of the external file; empty with `inline_css`, where `tag` has it.
+    file_text: String,
+    file_hash: String,
+    bytes: usize,
+    tag: String,
+    /// The face that `preload_fonts = true` picks.
+    auto_font: Option<String>,
+}
+
+fn finish_css(css: String, cfg: &SiteConfig) -> PageCss {
+    let css = if cfg.minify { minify::minify_css(css.as_str()) } else { css };
+    let auto_font = if cfg.preload_fonts && cfg.preload_font_list.is_empty() {
+        css_purge::extract_local_woff2_urls(css.as_str()).into_iter().next()
+    } else { None };
+    let bytes = css.len();
+    if css.is_empty() {
+        PageCss { file_text: css, file_hash: String::new(), bytes, tag: String::new(), auto_font }
+    } else if cfg.inline_css {
+        PageCss { file_text: String::new(), file_hash: String::new(), bytes, tag: format!("<style>{}</style>", escape_style_close(css.as_str())), auto_font }
+    } else {
+        let file_hash = std::crypto::sha256::str(css.as_str())[..12].to_string();
+        let tag = format!("<link rel=\"stylesheet\" href=\"{}/_click/style.{}.css\">", cfg.base_path, file_hash);
+        PageCss { file_text: css, file_hash, bytes, tag, auto_font }
+    }
+}
+
+type CssCell = Arc<OnceLock<PageCss>>;
+
+/// Finished stylesheets of one build, by the ordered digests of their sources. Base path and options are
+/// the same for the whole build. Used only without the purge, whose result depends on each page.
+struct CssMemo {
+    cells: Mutex<HashMap<String, CssCell>>,
+}
+
+impl CssMemo {
+    fn new() -> CssMemo {
+        CssMemo { cells: Mutex::new(HashMap::new()) }
+    }
+
+    /// The caller fills the cell after the lock is released, so other stylesheets never wait for it.
+    fn cell(&self, style_hashes: &[String]) -> CssCell {
+        let key = style_hashes.join(",");
+        let mut cells = self.cells.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cell) = cells.get(&key) { return Arc::clone(cell); }
+        let cell: CssCell = Arc::new(OnceLock::new());
+        cells.insert(key, Arc::clone(&cell));
+        cell
+    }
 }
 
 fn compile_single_page(
@@ -585,8 +660,9 @@ fn compile_single_page(
     route: &str,
     components: &HashMap<String, ParsedDoc>,
     layouts: &HashMap<String, ParsedDoc>,
-    global_css: &str,
-    style_map: &HashMap<String, String>,
+    global_css: &StyleChunk,
+    style_map: &HashMap<String, StyleChunk>,
+    css_memo: &CssMemo,
     written_css_chunks: &Mutex<HashSet<String>>,
     script_refs: Option<&Arc<css_purge::ScriptRefs>>,
     emit_sidecars: bool,
@@ -609,7 +685,7 @@ fn compile_single_page(
         components: components.clone(),
         layouts: layouts.clone(),
         collected_styles: Vec::new(),
-        seen_style_hashes: HashMap::new(),
+        style_hashes: Vec::new(),
     };
 
     if let Some(style_list) = doc.frontmatter.get("styles") {
@@ -624,12 +700,10 @@ fn compile_single_page(
             let Some(css_chunk) = style_map.get(nm) else {
                 return Err(format!("{}: style '{}' not found in {}/styles", pf, nm, cfg.src_dir));
             };
-            if !css_chunk.trim().is_empty() {
-                ctx.add_style(css_chunk.as_str());
-            }
+            css_chunk.add_to(&mut ctx);
         }
-    } else if !global_css.trim().is_empty() {
-        ctx.add_style(global_css);
+    } else {
+        global_css.add_to(&mut ctx);
     }
     let layout_opt = if let Some(layout_name) = doc.frontmatter.get("layout") {
         let Some(layout_doc) = layouts.get(layout_name).cloned() else {
@@ -645,6 +719,8 @@ fn compile_single_page(
     } else {
         None
     };
+    // Every style so far is shared between pages; what the page or a component adds is its own
+    let shared_styles = ctx.collected_styles.len();
 
     let mut scope_map = serde_json::Map::new();
     let full_route = if cfg.base_path.is_empty() {
@@ -726,20 +802,18 @@ fn compile_single_page(
             }
         }
     }
-    let combined_css_raw = ctx.collected_styles.join("\n");
-    let combined_css_purged = if cfg.purge_css {
-        css_purge::purge_css_with_scripts(combined_css_raw.as_str(), final_html.as_str(), &keep_classes, script_refs)
+    let css_cell: CssCell = if !cfg.purge_css && ctx.collected_styles.len() == shared_styles {
+        css_memo.cell(&ctx.style_hashes)
     } else {
-        combined_css_raw
+        Arc::new(OnceLock::new())
     };
-    let combined_css = if cfg.minify {
-        minify::minify_css(combined_css_purged.as_str())
-    } else {
-        combined_css_purged
-    };
+    let page_css = css_cell.get_or_init(|| {
+        let raw = ctx.collected_styles.join("\n");
+        finish_css(if cfg.purge_css { css_purge::purge_css_with_scripts(raw.as_str(), final_html.as_str(), &keep_classes, script_refs) } else { raw }, cfg)
+    });
     if cfg.preload_fonts {
         let fonts: Vec<String> = if cfg.preload_font_list.is_empty() {
-            css_purge::extract_local_woff2_urls(combined_css.as_str()).into_iter().take(1).collect()
+            page_css.auto_font.iter().cloned().collect()
         } else {
             cfg.preload_font_list.clone()
         };
@@ -758,34 +832,29 @@ fn compile_single_page(
             }
         }
     }
-    let css_bytes = combined_css.len();
+    let css_bytes = page_css.bytes;
 
-    if !combined_css.is_empty() {
-        let css_tag = if cfg.inline_css {
-            format!("<style>{}</style>", escape_style_close(combined_css.as_str()))
-        } else {
-            let hash = std::crypto::sha256::str(combined_css.as_str())[..12].to_string();
-            let css_rel = format!("_click/style.{}.css", hash);
+    if css_bytes > 0 {
+        if !cfg.inline_css {
             let should_write = {
                 let mut guard = written_css_chunks.lock().unwrap_or_else(|e| e.into_inner());
-                guard.insert(hash)
+                guard.insert(page_css.file_hash.clone())
             };
             // Single-producer guarantee prevents parallel workers racing on identical CSS chunks (P1.11)
             if should_write {
-                let css_out = format!("{}/{}", staging_dir, css_rel);
+                let css_out = format!("{}/_click/style.{}.css", staging_dir, page_css.file_hash);
                 ensure_parent(css_out.as_str())?;
-                std::fs::write(css_out.as_str(), combined_css.as_bytes())
+                std::fs::write(css_out.as_str(), page_css.file_text.as_bytes())
                     .map_err(|e| format!("write {}: {}", css_out, e))?;
                 if emit_sidecars {
                     let _ = compress::precompress_file_ex(css_out.as_str(), use_br, use_zst, use_gz, cache_dir, fast_compress);
                 }
             }
-            format!("<link rel=\"stylesheet\" href=\"{}/{}\">", cfg.base_path, css_rel)
-        };
+        }
         if let Some(pos) = final_html.find("</head>") {
-            final_html = format!("{}{}{}", &final_html[..pos], css_tag, &final_html[pos..]);
+            final_html = format!("{}{}{}", &final_html[..pos], page_css.tag, &final_html[pos..]);
         } else {
-            final_html = format!("{}{}", css_tag, final_html);
+            final_html = format!("{}{}", page_css.tag, final_html);
         }
     }
 
@@ -813,15 +882,16 @@ fn compile_single_page(
     };
 
     let etag = format!("W/\"{}\"", &std::crypto::sha256::str(final_html.as_str())[..32]);
-    // Use best available compressed size for IW10 budget check; pass 0 if no compressor ran so missing brotli doesn't falsely fail strict builds (H13)
-    let budget_bytes = if cset.br_ok {
-        cset.br_bytes
+    // The IW10 budget is about what browsers download, with or without sidecars in the output (H13)
+    let transfer = if cset.br_ok {
+        Some(compress::TransferSize { bytes: cset.br_bytes, codec: "br" })
     } else if cset.gz_ok {
-        cset.gz_bytes
+        Some(compress::TransferSize { bytes: cset.gz_bytes, codec: "gzip" })
     } else {
-        0
+        compress::measure_transfer(out_path.as_str(), final_html.as_bytes(), cfg.iw10_budget_bytes, use_br, use_gz, cache_dir, fast_compress)
     };
-    let findings = security::audit_html(route, final_html.as_str(), budget_bytes, cfg);
+    let findings = security::audit_html(route, final_html.as_str(), transfer.as_ref().map(|t| t.bytes).unwrap_or(0), cfg);
+    let share_refs = security::share_image_refs(final_html.as_str());
     let noindex = security::is_noindex(final_html.as_str());
     let mut alternates: Vec<(String, String)> = Vec::new();
     if let Some(alts) = doc.frontmatter.get("alternates") {
@@ -852,6 +922,7 @@ fn compile_single_page(
             br_ok: cset.br_ok,
             zst_ok: cset.zst_ok,
             gz_ok: cset.gz_ok,
+            transfer,
             css_bytes,
             js_bytes: if script_mode(cfg) == "Zero-JS" { Some(0) } else { None },
             etag,
@@ -860,6 +931,7 @@ fn compile_single_page(
             noindex,
         },
         findings,
+        share_refs,
     })
 }
 
@@ -1005,7 +1077,7 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
     if let Err(e) = collect_files_no_symlinks(styles_dir.as_str(), false, &mut global_style_files) { let _ = std::fs::remove_dir_all(staging_dir.as_str()); return Err(e); }
     global_style_files.sort();
     let mut global_css = String::new();
-    let mut style_map_raw: HashMap<String, String> = HashMap::new();
+    let mut style_map_raw: HashMap<String, StyleChunk> = HashMap::new();
     let styles_prefix = format!("{}/", styles_dir.trim_end_matches('/'));
     for sf in &global_style_files {
         if sf.ends_with(".css") {
@@ -1016,25 +1088,28 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
             let c = strip_bom(raw_c.as_str()).to_string();
             let rel_key = sf.strip_prefix(styles_prefix.as_str()).unwrap_or(sf.as_str());
             if !rel_key.contains('/') {
-                style_map_raw.insert(rel_key.to_string(), c.clone());
+                style_map_raw.insert(rel_key.to_string(), StyleChunk::new(c.as_str()));
             }
             global_css.push_str(c.as_str());
             global_css.push('\n');
         }
     }
-    let shared_css = Arc::new(global_css);
+    let shared_css = Arc::new(StyleChunk::new(global_css.as_str()));
     let shared_style_map = Arc::new(style_map_raw);
+    let css_memo = Arc::new(CssMemo::new());
     let shared_cfg = Arc::new(cfg.clone());
     let written_css_chunks = Arc::new(Mutex::new(HashSet::<String>::new()));
 
     // Cloudflare Pages/Workers compresses at edge automatically -> skip redundant sidecars to stay 4x below 20k-file cap (M8, E10)
     let emit_sidecars = cfg.precompress && deploy_target != "cloudflare";
-    let use_br = emit_sidecars && compress::has_tool("brotli");
+    // Brotli and Gzip also measure pages for the IW10 budget when no sidecars are written
+    let use_br = compress::has_tool("brotli");
     let use_zst = emit_sidecars && compress::has_tool("zstd");
-    let use_gz = emit_sidecars && compress::has_tool("gzip");
+    let use_gz = compress::has_tool("gzip");
     let fast_compress = opts.fast_compress;
 
     let mut all_findings: Vec<security::AuditFinding> = Vec::new();
+    let mut share_refs: Vec<String> = Vec::new();
     if !cfg.site_url_explicit && deploy_target != "local" {
         all_findings.push(security::AuditFinding {
             severity: "info".to_string(),
@@ -1054,6 +1129,7 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
         fast_compress,
         cache_dir.as_str(),
         &mut all_findings,
+        &mut share_refs,
     ) {
         Ok(v) => v,
         Err(e) => {
@@ -1116,7 +1192,7 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
             results.push(compile_single_page(
                 project_dir, src_dir.as_str(), staging_dir.as_str(), cache_dir.as_str(),
                 &cfg, pf.as_str(), route.as_str(), components.as_ref(), layouts.as_ref(),
-                shared_css.as_str(), shared_style_map.as_ref(), written_css_chunks.as_ref(), script_refs.as_ref(),
+                shared_css.as_ref(), shared_style_map.as_ref(), css_memo.as_ref(), written_css_chunks.as_ref(), script_refs.as_ref(),
                 emit_sidecars, use_br, use_zst, use_gz, fast_compress,
             ));
         }
@@ -1138,6 +1214,7 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
             let lay_arc = Arc::clone(&layouts);
             let css_arc = Arc::clone(&shared_css);
             let smap_arc = Arc::clone(&shared_style_map);
+            let memo_arc = Arc::clone(&css_memo);
             let wcss_arc = Arc::clone(&written_css_chunks);
             let refs_arc = script_refs.clone();
             handles.push(thread::spawn(move || {
@@ -1146,8 +1223,8 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
                     local_res.push(compile_single_page(
                         p_dir.as_str(), s_dir.as_str(), st_dir.as_str(), c_dir.as_str(),
                         cfg_arc.as_ref(), pf.as_str(), route.as_str(),
-                        comp_arc.as_ref(), lay_arc.as_ref(), css_arc.as_str(),
-                        smap_arc.as_ref(), wcss_arc.as_ref(), refs_arc.as_ref(),
+                        comp_arc.as_ref(), lay_arc.as_ref(), css_arc.as_ref(),
+                        smap_arc.as_ref(), memo_arc.as_ref(), wcss_arc.as_ref(), refs_arc.as_ref(),
                         emit_sidecars, use_br, use_zst, use_gz, fast_compress,
                     ));
                 }
@@ -1170,8 +1247,9 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
         match r {
             Ok(mut res) => {
                 total_raw_html += res.page.raw_bytes;
-                total_br_html += res.page.br_bytes;
+                total_br_html += res.page.transfer.as_ref().map(|t| t.bytes).unwrap_or(res.page.raw_bytes);
                 all_findings.append(&mut res.findings);
+                share_refs.append(&mut res.share_refs);
                 built_pages.push(res.page);
             }
             Err(e) => {
@@ -1292,10 +1370,11 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
         if let Some(f) = security::header_rules_finding(site_headers, false) { all_findings.push(f); }
     }
     if cfg.generate_cf_headers && deploy_target != "aws" {
-        let mut click_files: Vec<String> = Vec::new();
-        collect_files_no_symlinks(format!("{}/_click", staging_dir).as_str(), false, &mut click_files)?;
-        let assets: Vec<String> = click_files.iter().filter_map(|f| f.strip_prefix(staging_dir.as_str())).map(|f| f.to_string()).collect();
-        let (cf_headers, mut header_findings) = security::cloudflare_headers_file(&cfg, &assets, custom_headers.as_deref());
+        let mut staged: Vec<String> = Vec::new();
+        collect_files_no_symlinks(staging_dir.as_str(), true, &mut staged)?;
+        let assets: Vec<String> = staged.iter().filter_map(|f| f.strip_prefix(staging_dir.as_str())).map(|f| f.to_string()).collect();
+        let share_rules = security::share_image_rules(&assets, &share_refs, &cfg);
+        let (cf_headers, mut header_findings) = security::cloudflare_headers_with_share(&cfg, &assets, &share_rules, custom_headers.as_deref());
         all_findings.append(&mut header_findings);
         let h_path = format!("{}/_headers", staging_dir);
         std::fs::write(h_path.as_str(), cf_headers.as_bytes()).map_err(|e| format!("write _headers: {}", e))?;
@@ -1355,9 +1434,11 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
         routes_json.push(serde_json::json!({
             "route": p.route,
             "raw_bytes": p.raw_bytes,
-            "br_bytes": p.br_bytes,
-            "zst_bytes": p.zst_bytes,
-            "gz_bytes": p.gz_bytes,
+            "br_bytes": if p.br_ok { Some(p.br_bytes) } else { None },
+            "zst_bytes": if p.zst_ok { Some(p.zst_bytes) } else { None },
+            "gz_bytes": if p.gz_ok { Some(p.gz_bytes) } else { None },
+            "transfer_bytes": p.transfer.as_ref().map(|t| t.bytes),
+            "transfer_codec": p.transfer.as_ref().map(|t| t.codec),
             "css_bytes": p.css_bytes,
             "js_bytes": p.js_bytes,
             "etag": p.etag
@@ -1400,6 +1481,8 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
         std::fs::write(format!("{}/.assetsignore", staging_dir).as_str(), ignore.as_str())
             .map_err(|e| format!("write .assetsignore: {}", e))?;
     }
+
+    all_findings.append(&mut crate::guards::asset_sizes(staging_dir.as_str(), deploy_target.as_str())?);
 
     // Evaluate BOTH audit errors AND strict warnings BEFORE publishing output (P0.3)
     let error_count = all_findings.iter().filter(|f| f.severity == "error").count();

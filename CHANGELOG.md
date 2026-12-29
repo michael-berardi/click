@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **HTML budget on Cloudflare**: `perf-iw10` now also checks builds without sidecars (`--target cloudflare`, `precompress = false`), which used to pass unmeasured. `click build` prints the measured size and codec, and the manifest has them as `transfer_bytes` and `transfer_codec`. `br_bytes`, `zst_bytes` and `gz_bytes` are now `null` without a sidecar instead of the uncompressed size. `--strict` builds can fail on pages that were over the budget all along.
+- **Shared stylesheets**: with `purge_css = false`, a stylesheet that several pages share is joined, minified and hashed once per build instead of once per page. The output is the same.
+- **Share images**: Cloudflare `_headers` allows other sites to load images in `/og/` and `/images/og/`, `og*` images in the root, and local `og:image` files. They were blocked by `Cross-Origin-Resource-Policy: same-origin`. Your own rules win.
+- **New warning `headers-shadow-immutable`**: a wildcard `/_click/*` rule in `public/_headers` replaces the one-year cache of content-hashed files.
+- **New check `asset-size`**: a note from 10 MiB, a warning from 15 MiB, and an error above Cloudflare's 25 MiB per-file limit with `--target cloudflare`.
+- Cache rules for sites with many hashed files are built without rescanning the file list for each one.
+
 ## 0.7.2 (2026-12-28)
 
 - The release binaries are built with Clack 0.10.10. When `click build` copies binary and media files from `public/` into a new `dist/`, they share disk blocks with the originals on APFS, and on Btrfs and XFS under Linux. On APFS these copies also keep the original modification time.

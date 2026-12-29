@@ -428,7 +428,8 @@ pub struct RenderContext {
     pub components: HashMap<String, ParsedDoc>,
     pub layouts: HashMap<String, ParsedDoc>,
     pub collected_styles: Vec<String>,
-    pub seen_style_hashes: HashMap<String, bool>,
+    /// Digests of `collected_styles`, in the same order.
+    pub style_hashes: Vec<String>,
 }
 
 impl RenderContext {
@@ -437,10 +438,14 @@ impl RenderContext {
         if trimmed.is_empty() {
             return;
         }
-        let hash = std::crypto::sha256::str(trimmed);
-        if !self.seen_style_hashes.contains_key(&hash) {
-            self.seen_style_hashes.insert(hash, true);
-            self.collected_styles.push(trimmed.to_string());
+        self.add_hashed_style(trimmed, std::crypto::sha256::str(trimmed).as_str());
+    }
+
+    /// `add_style` for trimmed, non-empty CSS whose digest is already known.
+    pub fn add_hashed_style(&mut self, css: &str, hash: &str) {
+        if !self.style_hashes.iter().any(|h| h == hash) {
+            self.style_hashes.push(hash.to_string());
+            self.collected_styles.push(css.to_string());
         }
     }
 }
