@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **Components without JavaScript**: tabs, accordion, dialog, menu, disclosure, filter, tip, theme switch, carousel, table of contents and form field. See `docs/PRIMITIVES.md`.
+- **Accessibility options**: two text sizes (115% and 130%; the single one was 118%), every text can be translated, and `persist` keeps the choices across pages. Enter in a checkbox no longer reloads the page, and the statement link follows `base_path` and `trailing_slash`.
+- **Scroll progress** can follow an article instead of the page.
+- **WebAssembly from Clack**: a `[wasm]` table compiles Clack files during `click build`, and `<ClickWasm>` connects a function to form inputs.
+- **New checks**: `primitive-structure`, `js-budget` (with `build.js_budget_bytes`), `js-replaceable`, `js-duplicate-lib` and `wasm-unused`. `js-duplicate-lib` can fail `--strict` builds that passed before.
+- The manifest has `js_bytes` for pages with local scripts, where it was `null`, and a new `wasm_bytes`.
+- Content hashes made only of digits, or of twelve or more letters, now get the one-year cache.
+
 ## 0.7.4 (2026-12-29)
 
 - **Stylesheet before head scripts**: `click build` writes the page stylesheet ahead of the first script in the head. A script that read layout before the stylesheet arrived made Safari fade links and panels in from the browser's default colors on slow first visits. When other styles follow that script, the stylesheet stays at the end of the head, so the cascade never changes.

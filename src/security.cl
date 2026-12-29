@@ -337,11 +337,11 @@ pub fn script_origin(token: &str) -> Option<String> {
 
 fn script_sources(cfg: &SiteConfig) -> Vec<String> {
     let mut sources: Vec<String> = Vec::new();
-    let mut wasm = cfg.wasm;
+    let mut wasm = cfg.wasm || !cfg.wasm_modules.is_empty();
     for token in cfg.csp_extra_script.split_whitespace() {
         if cfg.allow_unsafe_scripts && token.eq_ignore_ascii_case("'wasm-unsafe-eval'") { wasm = true; }
     }
-    if cfg.allow_unsafe_scripts || cfg.wasm { sources.push("'self'".to_string()); }
+    if cfg.allow_unsafe_scripts || cfg.own_scripts || !cfg.wasm_modules.is_empty() || cfg.wasm { sources.push("'self'".to_string()); }
     if wasm { sources.push("'wasm-unsafe-eval'".to_string()); }
     if cfg.turnstile { sources.push(TURNSTILE_ORIGIN.to_string()); }
     for token in cfg.csp_extra_script.split_whitespace() {
@@ -446,13 +446,23 @@ pub const REVALIDATE_CACHE: &str = "public, max-age=300, stale-while-revalidate=
 const MAX_HEADER_RULES: usize = 100;
 
 /// True when the last part of a file's name is a content hash: `style.3f2a9c1d04be.css`, `stage-3f2a9c1d.webp`.
-/// Eight or more hex digits with both a letter and a number, so a date or a word is never taken for one.
+/// Eight or more hex digits. One hash in 280 of twelve digits has no letter, so digits alone count unless they
+/// read as a date; letters alone count from twelve on, longer than any word made of a to f.
 pub fn is_content_hashed(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     let Some((stem, _)) = name.rsplit_once('.') else { return false; };
     let hash = stem.rsplit(|c| matches!(c, '.' | '-' | '_')).next().unwrap_or("");
-    hash.len() >= 8 && hash.bytes().all(|b| b.is_ascii_hexdigit())
-        && hash.bytes().any(|b| b.is_ascii_digit()) && hash.bytes().any(|b| b.is_ascii_alphabetic())
+    if hash.len() < 8 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) { return false; }
+    let digits = hash.bytes().filter(|b| b.is_ascii_digit()).count();
+    if digits == 0 { hash.len() >= 12 } else { digits < hash.len() || !is_date_stamp(hash) }
+}
+
+/// `20261228`, also with a time after it: `202612281530`, `20261228153000`.
+fn is_date_stamp(digits: &str) -> bool {
+    let part = |from: usize, to: usize| digits[from..to].parse::<u32>().unwrap_or(0);
+    if !matches!(digits.len(), 8 | 12 | 14) { return false; }
+    let clock = digits.len() == 8 || (part(8, 10) < 24 && part(10, 12) < 60);
+    (1970..2100).contains(&part(0, 4)) && (1..=12).contains(&part(4, 6)) && (1..=31).contains(&part(6, 8)) && clock
 }
 
 /// Cache policy for a `/_click/` or `/_astro/` URL, None for any other. Only a name that changes with its
@@ -1272,6 +1282,12 @@ pub fn allows_wasm_script(cfg: &SiteConfig, path: &str) -> bool {
     else { cfg.wasm_scripts.iter().any(|p| p == path) }
 }
 
+/// Click's own scripts load as one `type="module"` with the exact address that this build wrote.
+fn is_generated_script(attrs: &[(String, String)], cfg: &SiteConfig) -> bool {
+    let one = |name: &str| -> Option<&String> { let mut hits = attrs.iter().filter(|(k, _)| k == name).map(|(_, v)| v); let first = hits.next(); if hits.next().is_some() { None } else { first } };
+    one("type").map(|t| t == "module").unwrap_or(false) && one("src").map(|s| cfg.generated_scripts.contains(s)).unwrap_or(false)
+}
+
 /// `security.wasm` loads same-origin module scripts only: one `type="module"` and one plain root-relative `src`.
 fn is_local_module_script(attrs: &[(String, String)], cfg: &SiteConfig) -> bool {
     let types: Vec<&String> = attrs.iter().filter(|(k, _)| k == "type").map(|(_, v)| v).collect();
@@ -1318,6 +1334,8 @@ fn audit_scripts(route: &str, markup: &str, is_xml: bool, cfg: &SiteConfig) -> V
                     if json {
                         let clean = attrs.iter().all(|(k, v)| k == "id" || (k == "type" && v.trim().eq_ignore_ascii_case("application/ld+json")));
                         allowed = clean && serde_json::from_str::<serde_json::Value>(body).is_ok();
+                    } else if body.trim().is_empty() && is_generated_script(&attrs, cfg) {
+                        allowed = true;
                     } else if body.trim().is_empty() && !sources.is_empty() {
                         let mut count = 0;
                         for (k, v) in &attrs {

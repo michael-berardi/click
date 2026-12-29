@@ -4,8 +4,10 @@
 
 1. **Config & path validation** (`src/config.cl`): Parses `click.toml`, rejects unknown keys, unsafe `out_dir` paths, and CSP header injection characters.
 2. **Symlink-safe discovery** (`src/builder.cl`): Walks `src/` and `public/` using `symlink_metadata`, failing immediately on any symlink. Detects route collisions before compilation.
-3. **Parallel `.click` compilation** (`src/template.cl`): Compiles pages across CPU cores. Resolves frontmatter, JSON data, layouts, `<slot />`, `<Component />`, `{#each}`, `{#if}`, and built-in zero-JS primitives. Interpolated values are HTML-escaped and sealed so untrusted data can never execute in subsequent template passes.
+3. **Parallel `.click` compilation** (`src/template.cl`): Compiles pages across CPU cores. Resolves frontmatter, JSON data, layouts, `<slot />`, `<Component />`, `{#each}`, `{#if}`, and the built-in components (`src/primitives.cl`, see [PRIMITIVES.md](PRIMITIVES.md)). Interpolated values are HTML-escaped and sealed so untrusted data can never execute in subsequent template passes.
+   Children render before their parent, so `<ClickTab>` and `<ClickItem>` leave a marker that the parent replaces. After the layout, `primitives::finish` fills in tables of contents and filter counts, before the CSS purge reads the page. A marker that is left over is an error.
 4. **O(N) CSS & HTML minification** (`src/minify.cl`): Deduplicates and hoists `<style>` blocks in cascade order (global -> layout -> page/component), inlines critical CSS into `<head>` for single-roundtrip first paint, and minifies HTML while preserving raw-text and inline phrasing whitespace.
+   Modules of the `[wasm]` table are compiled before the pages (`src/wasm.cl`), so `<ClickWasm>` calls are checked against their exports.
 5. **Parallel multi-codec precompression** (`src/compress.cl`): Generates `.br` (Brotli-11), `.zst` (Zstd-19), and `.gz` (Gzip-9) sidecars cached by content SHA-256 in `.click-cache/`.
 6. **Atomic audit & publish** (`src/security.cl`, `src/builder.cl`): Tokenizes and audits every compiled HTML page and public `.html`/`.svg` asset. Builds into a staging directory and swaps into `dist/` only after all security and WCAG checks pass. Emits `sitemap.xml`, `robots.txt`, and Cloudflare Pages/Workers `_headers`.
 
@@ -22,11 +24,24 @@ Every build and check inspects the staged output and Worker source. `--strict` t
 | `turnstile-ready` | A script calls `turnstile.ready(`, which fails when `api.js` loads with `async` or `defer` |
 | `worker-redirect-error` | `src/worker.*`, `src/worker/`, `src/edge/`, `worker/`, `functions/`, or `_worker.js` sets `redirect: "error"` |
 | `forbid-ga` | `security.forbid_ga = true` and the output mentions Google Analytics or Tag Manager |
+| `primitive-structure` | Error. A built-in component lacks its label, repeats an id, stands outside its parent, or names something that is not there |
+| `js-budget` | A page loads more uncompressed JavaScript than `build.js_budget_bytes` (no limit by default) |
+| `js-duplicate-lib` | A client script contains `zod`, `tailwind-merge` or `framer-motion`, or two scripts contain the same library or 10 KiB of the same code |
+| `js-replaceable` | Note. A client script seems to build an accordion, tabs, a mobile menu or accessibility options that Click has without JavaScript |
+| `wasm-unused` | A module of the `[wasm]` table that no page or script loads |
 | `perf-iw10` | A page's compressed HTML is larger than `build.iw10_budget_bytes` (14,600 by default) |
 | `headers-shadow-immutable` | A wildcard `/_click/*` rule in `public/_headers` takes the one-year cache away from content-hashed files |
 | `asset-size` | An output file is 15 MiB or larger. Above 25 MiB (26,214,400 bytes), the most Cloudflare accepts per file, `--target cloudflare` fails even without `--strict`. From 10 MiB it is a note. On Workers, files excluded by `.assetsignore` do not count (see below). `--target aws` and `local` skip the check |
 
 The budget is checked on every target. Without sidecars (`--target cloudflare`, `precompress = false`) Click measures in memory: built-in Gzip first, then `gzip` and Brotli from `PATH` for pages above the budget. Brotli is measured whenever Gzip is above the budget, so the result matches a build with sidecars. `click build` prints the size and codec, and the manifest has them for each page as `transfer_bytes` and `transfer_codec`. `br_bytes`, `zst_bytes` and `gz_bytes` are `null` for a sidecar that was not written. The manifest is `click-manifest.json` in the output folder. With `--target cloudflare` it is left out of the upload; read `.click-cache/last-manifest.json` in the project, which every build writes. A page that cannot be measured gets a `perf-iw10-skipped` note.
+
+`js_bytes` and `wasm_bytes` in the manifest are the uncompressed scripts and modules of each page, found by following literal imports. They are `null` when a page loads a script from another site or by a computed address.
+
+### Script policy
+
+Without scripts there is no `script-src`. `persist` adds `'self'`, and a `[wasm]` table adds `'self' 'wasm-unsafe-eval'`. Neither turns on `security.wasm` or `allow_unsafe_scripts`: the build accepts only the exact files that Click wrote.
+
+### Files left out of the upload
 
 Cloudflare Workers reads `.assetsignore`; Cloudflare Pages does not. `asset-size` follows it only when `wrangler.json`, `wrangler.jsonc` or `wrangler.toml` in the project root has `assets` or `main` and no `pages_build_output_dir`. Patterns with `[...]`, `\` or `**` inside a name exclude nothing in this check, and a `!` line cancels the exclusions before it, so a file that may be uploaded is always reported. To exclude a file for certain, put its path on the last line.
 
@@ -39,7 +54,7 @@ Cloudflare Workers reads `.assetsignore`; Cloudflare Pages does not. `asset-size
 
 ### Cache policy
 
-Files under `/_click/` are immutable for a year only when the name ends in a content hash (`style.3f2a9c1d04be.css`: eight or more hex digits with a letter and a number). Other `/_click/` files get `public, max-age=300, stale-while-revalidate=86400`. `Cache-Control` rules in `public/_headers` override both, in Cloudflare `_headers`, the AWS manifest, and `click serve` (which reads the project's `public/_headers` at startup). `/*` is the base, narrower rules override it, and among those the last one wins. The merged `_headers` holds at most 100 rules; hashed files without room for a rule revalidate, and more than 100 site rules fail the build. The AWS manifest takes no other header from `public/_headers`.
+Files under `/_click/` are immutable for a year only when the name ends in a content hash (`style.3f2a9c1d04be.css`: eight or more hex digits; digits that read as a date do not count, and letters alone count from twelve on). Other `/_click/` files get `public, max-age=300, stale-while-revalidate=86400`. `Cache-Control` rules in `public/_headers` override both, in Cloudflare `_headers`, the AWS manifest, and `click serve` (which reads the project's `public/_headers` at startup). `/*` is the base, narrower rules override it, and among those the last one wins. The merged `_headers` holds at most 100 rules; hashed files without room for a rule revalidate, and more than 100 site rules fail the build. The AWS manifest takes no other header from `public/_headers`.
 
 ### Share images
 

@@ -11,11 +11,13 @@ mod port;
 mod port_render;
 mod port_reveal;
 mod port_shader;
+mod primitives;
 mod scaffold;
 mod security;
 mod server;
 mod template;
 mod update;
+mod wasm;
 
 fn print_help() {
     println!("click {} — Zero-JavaScript, Clack-native web framework", update::VERSION);
@@ -484,16 +486,7 @@ fn test_csrf_fail_closed_and_csp_on_all_responses() {
 
 #[test]
 fn test_template_injection_sealed_and_utf8_safe() {
-    let mut ctx = template::RenderContext {
-        project_dir: ".".to_string(),
-        src_dir: "src".to_string(),
-        components: std::collections::HashMap::new(),
-        layouts: std::collections::HashMap::new(),
-        collected_styles: Vec::new(),
-        style_hashes: Vec::new(),
-        undefined: Vec::new(),
-        watch_undefined: true,
-    };
+    let mut ctx = template::RenderContext::new(".", "src");
     let scope = serde_json::json!({
         "evil": "{@raw raw_xss}",
         "raw_xss": "<img onpointerdown=alert(1)>",
@@ -530,16 +523,7 @@ fn test_opus_signoff_blockers_fixed() {
     assert!(security::audit_markup_asset("/b.html", eq_trick, &cfg).iter().any(|f| f.rule == "no-inline-handlers"));
 
     // 3. UTF-8 multi-byte characters immediately after tags/directives do not panic
-    let mut ctx = template::RenderContext {
-        project_dir: ".".to_string(),
-        src_dir: "src".to_string(),
-        components: std::collections::HashMap::new(),
-        layouts: std::collections::HashMap::new(),
-        collected_styles: Vec::new(),
-        style_hashes: Vec::new(),
-        undefined: Vec::new(),
-        watch_undefined: true,
-    };
+    let mut ctx = template::RenderContext::new(".", "src");
     let scope = serde_json::json!({ "show": true });
     let r = template::render_template(&mut ctx, "Élan {#if show}ok{/if}é — end", &scope, "", 0).unwrap();
     assert!(template::unseal(r.as_str()).contains("Élan oké — end"));
@@ -2039,11 +2023,11 @@ fn test_v060_wasm_exact_paths_strict_and_script_reporting() {
     let rep = builder::build_site_ex(&dir, &strict).unwrap();
     assert_eq!(rep.total_js_bytes, 20);
     assert!(rep.findings.is_empty() && rep.script_summary().contains("WASM/module opt-in") && rep.script_summary().contains("20 B"));
-    assert_eq!(rep.pages[0].js_bytes, None);
+    assert_eq!((rep.pages[0].js_bytes, rep.pages[0].wasm_bytes), (Some(10), Some(0)));
     assert_eq!(server::load_route_table(&dir).unwrap().script_mode, rep.script_mode);
     let manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{}/dist/click-manifest.json", dir)).unwrap()).unwrap();
     assert_eq!(manifest["script_mode"].as_str(), Some(rep.script_mode));
-    assert!(manifest["pages"][0]["js_bytes"].is_null());
+    assert_eq!(manifest["pages"][0]["js_bytes"].as_u64(), Some(10));
     for file in ["app/unlisted.js", "app/unlisted.mjs"] {
         let path = format!("{}/public/{}", dir, file);
         put(&path, "export {};");
@@ -3632,4 +3616,328 @@ fn test_stylesheet_goes_before_the_first_head_script() {
     assert_eq!(at("<head><script src=\"/a.js\"></script><style>p{color:red}</style></head>"), "</head>");
     assert_eq!(at("<head><script></script><link rel=\"stylesheet\" href=\"/b.css\"></head>"), "</head>");
     assert_eq!(builder::stylesheet_position("<p>no head</p>"), 0);
+}
+
+/// Site with one page: `body` inside `<main>`, `toml` after the site address.
+fn primitive_site(name: &str, toml: &str, body: &str) -> String {
+    let dir = fresh_dir(name);
+    put(&format!("{}/click.toml", dir), &format!("site_url = \"https://site.test\"\n{}\n[build]\nprecompress = false\n", toml));
+    put(&format!("{}/src/pages/index.click", dir), &page_with("", body));
+    dir
+}
+
+/// HTML of the home page after a build that has to pass `--strict`.
+fn strict_html(dir: &str) -> String {
+    assert_eq!(strict_error(dir, "cloudflare"), "");
+    std::fs::read_to_string(format!("{}/dist/index.html", dir)).unwrap()
+}
+
+/// The markup without the inlined stylesheet, whose selectors repeat many of the names.
+fn markup(html: &str) -> String {
+    let (Some(a), Some(b)) = (html.find("<style>"), html.find("</style>")) else { return html.to_string(); };
+    format!("{}{}", &html[..a], &html[b + 8..])
+}
+
+const EVERY_PRIMITIVE: &str = "<ClickScrollProgress /><ClickTheme /><ClickMenu label=\"Menu\"><a href=\"/\">Home</a></ClickMenu><ClickToc label=\"Contents\" /><h2>Part one</h2><ClickTabs label=\"Plans\"><ClickTab label=\"A\"><p>First</p></ClickTab><ClickTab label=\"B\" open><p>Second</p></ClickTab></ClickTabs><ClickAccordion exclusive><ClickItem title=\"Q\" open>Answer</ClickItem><ClickItem title=\"R\">More</ClickItem></ClickAccordion><ClickDialog id=\"terms\" title=\"Terms\" trigger=\"Read\"><p>Body</p></ClickDialog><ClickDisclosure label=\"Details\">Text</ClickDisclosure><ClickFilter legend=\"Show\" options=\"all:All,web:Web\" target=\"work\" counts /><ul id=\"work\"><li data-filter=\"web\">W</li><li data-filter=\"print\">P</li></ul><ClickTip label=\"What is it?\">Text</ClickTip><ClickCarousel label=\"Cards\"><div>1</div></ClickCarousel><ClickField label=\"Mail\" hint=\"Hint\" error=\"Wrong\"><input type=\"email\" name=\"mail\"></ClickField><ClickA11yDialog />";
+
+#[test]
+fn test_v080_every_primitive_ships_without_javascript() {
+    let dir = primitive_site("click-v080-all", "", EVERY_PRIMITIVE);
+    let html = strict_html(&dir);
+    assert!(!html.contains("<script") && !html.contains("data-click-persist"), "{}", html);
+    assert!(!html.contains(|c: char| ('\u{1}'..='\u{5}').contains(&c)));
+    let headers = std::fs::read_to_string(format!("{}/dist/_headers", dir)).unwrap();
+    assert!(!headers.contains("script-src"), "{}", headers);
+    assert!(!std::path::Path::new(&format!("{}/dist/_click", dir)).exists());
+    let m = markup(&html);
+    // Tabs: labels, panels and radios without the `tab` role, whose arrow keys need a script
+    assert!(m.contains("role=\"group\" aria-label=\"Plans\"") && !m.contains("role=\"tab\""), "{}", m);
+    assert_eq!(m.matches("class=\"click-tab-r\"").count(), 2);
+    let second = m.split("class=\"click-tab-r\"").nth(2).unwrap().split('>').next().unwrap().to_string();
+    assert!(second.contains(" checked"), "{}", second);
+    let names: Vec<String> = m.split("<details").skip(1).filter(|d| d.starts_with(" class=\"click-item\" name=")).map(|d| d.split("name=\"").nth(1).unwrap().split('"').next().unwrap().to_string()).collect();
+    assert!(names.len() == 2 && names[0] == names[1], "{:?}", names);
+    assert!(m.contains("command=\"show-modal\" commandfor=\"terms\" popovertarget=\"terms\"") && m.contains("<dialog id=\"terms\" popover"), "{}", m);
+    // The links stay reachable without popovers, through a second copy
+    assert!(m.contains("<details class=\"click-item click-menu-f\"") && m.matches("<a href=\"/\">Home</a>").count() == 2, "{}", m);
+    assert!(m.contains("All (2)") && m.contains("Web (1)"), "{}", m);
+    assert!(m.contains("<h2 id=\"part-one\">Part one</h2>") && m.contains("<a href=\"#part-one\">Part one</a>"), "{}", m);
+    assert!(m.contains("aria-describedby=\"") && m.contains("aria-errormessage=\"") && m.contains("role=\"alert\">Wrong"), "{}", m);
+    for css in [".click-tab-r:checked+.click-tab-l+.click-tab-p{display:block}", "@media print", "@supports selector(:popover-open)", "forced-colors:active", "prefers-reduced-motion", ".click-toc a", ":focus-visible", "min-height:44px", ".click-field-c:user-invalid~.click-field-e"] {
+        assert!(html.contains(css), "{} missing", css);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v080_primitives_nest_loop_and_escape() {
+    let dir = primitive_site("click-v080-nest", "", "");
+    put(&format!("{}/src/data.json", dir), "{\"items\":[{\"t\":\"<b>&\\\"{x}\",\"b\":\"One\"},{\"t\":\"Two\",\"b\":\"<img src=x>\"}]}");
+    put(&format!("{}/src/components/Faq.click", dir), "<ClickAccordion><slot /></ClickAccordion>");
+    let page = page_with("", "<ClickTabs label=\"{title}\"><ClickTab label=\"Outer\"><ClickTabs label=\"Inner\"><ClickTab label=\"I1\">x</ClickTab><ClickTab label=\"I2\">y</ClickTab></ClickTabs></ClickTab>{#each items as it}<ClickTab label={it.t}>{it.b}</ClickTab>{/each}</ClickTabs><Faq>{#each items as it}<ClickItem title={it.t}>{it.b}</ClickItem>{/each}</Faq>");
+    put(&format!("{}/src/pages/index.click", dir), &format!("---\ntitle = \"A\"\ndata = \"src/data.json\"\n---\n{}", page));
+    let m = markup(&strict_html(&dir));
+    assert_eq!(m.matches("class=\"click-tabs\"").count(), 2, "{}", m);
+    assert_eq!(m.matches("class=\"click-tab-r\"").count(), 5);
+    assert_eq!(m.matches("<details").count(), 2);
+    assert!(m.matches("&lt;b&gt;&amp;&quot;{x}").count() == 2 && !m.contains("<b>") && !m.contains("<img"), "{}", m);
+    // A site component with the name of a newer built-in one keeps working
+    put(&format!("{}/src/components/ClickMenu.click", dir), "<p>own menu</p>");
+    put(&format!("{}/src/pages/index.click", dir), &page_with("", "<ClickMenu />"));
+    assert!(strict_html(&dir).contains("own menu"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v080_guard_primitive_structure() {
+    let dir = primitive_site("click-v080-structure", "", "");
+    for (body, message) in [
+        ("<ClickTab label=\"A\">x</ClickTab>", "<ClickTab> \"A\" has to be directly inside <ClickTabs>"),
+        ("<ClickItem title=\"A\">x</ClickItem>", "directly inside <ClickAccordion>"),
+        ("<ClickTabs label=\"T\"><ClickItem title=\"A\">x</ClickItem></ClickTabs>", "may contain only <ClickTab>"),
+        ("<ClickTabs label=\"T\"><p>stray</p><ClickTab label=\"A\">x</ClickTab></ClickTabs>", "may contain only <ClickTab>"),
+        ("<ClickTabs><ClickTab label=\"A\">x</ClickTab></ClickTabs>", "<ClickTabs> needs label="),
+        ("<ClickTabs label=\"T\"></ClickTabs>", "has no <ClickTab>"),
+        ("<ClickCarousel><p>x</p></ClickCarousel>", "<ClickCarousel> needs label="),
+        ("<ClickDialog title=\"T\" trigger=\"O\">x</ClickDialog>", "<ClickDialog> needs id="),
+        ("<ClickDialog id=\"a\" title=\"T\" trigger=\"O\">x</ClickDialog><ClickTabs id=\"a\" label=\"T\"><ClickTab label=\"A\">x</ClickTab></ClickTabs>", "id=\"a\" is used by another component"),
+        ("<ClickA11yDialog /><ClickA11yDialog />", "id=\"click-a11y-dialog\" is used by another"),
+        ("<ClickFilter legend=\"L\" options=\"all:All,a:A\" target=\"none\" />", "no element has id=\"none\""),
+        ("<ClickFilter legend=\"L\" options=\"all:All,a b:A\" target=\"w\" /><ul id=\"w\"><li data-filter=\"a\">x</li></ul>", "option \"a b\" must be unique"),
+        ("<ClickField label=\"L\"><p>x</p></ClickField>", "needs an <input>"),
+        ("<ClickScrollProgress scope=\"article\" target=\"a{}\" />", "must be a simple selector"),
+        ("<ClickWasm module=\"nope\" call=\"f(a)\"><output name=\"result\"></output></ClickWasm>", "is not in the [wasm] table"),
+    ] {
+        put(&format!("{}/src/pages/index.click", dir), &page_with("", body));
+        let error = builder::build_site(&dir, true).err().unwrap_or_default();
+        assert!(error.contains("[primitive-structure]") && error.contains(message), "{} gave: {}", body, error);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v080_a11y_dialog_options_persist_and_policy() {
+    let body = "<ClickA11yDialog title=\"Barrierefreiheit\" close=\"Schließen\" text=\"Größer\" text-lg=\"Sehr groß\" reset=\"Zurück\" statement-label=\"Erklärung\" />";
+    let dir = primitive_site("click-v080-a11y", "base_path = \"/app\"\ntrailing_slash = \"never\"", body);
+    let html = strict_html(&dir);
+    for part in ["Barrierefreiheit</h2>", ">Schließen</button>", "<span>Größer</span>", "<span>Sehr groß</span>", ">Zurück</button>", "<a href=\"/app/accessibility\">Erklärung</a>", "method=\"dialog\"", "{font-size:115%}", "{font-size:130%}"] {
+        assert!(html.contains(part), "{} missing in {}", part, html);
+    }
+    assert!(!html.contains("<script") && !html.contains("action=\"#\""));
+    for off in ["persist=\"false\"", "persist={nothing}"] {
+        put(&format!("{}/src/pages/index.click", dir), &page_with("", &format!("<ClickA11yDialog {} />", off)));
+        assert!(!strict_html(&dir).contains("<script"), "{}", off);
+    }
+    for on in ["persist", "persist=\"true\" storage-key=\"own\""] {
+        put(&format!("{}/src/pages/index.click", dir), &page_with("", &format!("<ClickTheme {} /><ClickA11yDialog {} />", on, on)));
+        let html = strict_html(&dir);
+        let src = format!("src=\"/app{}\"", primitives::persist_path());
+        assert_eq!(html.matches(src.as_str()).count(), 1, "{}", html);
+        assert!(html.contains(if on == "persist" { "data-click-persist=\"click-a11y\"" } else { "data-click-persist=\"own\"" }));
+    }
+    let headers = std::fs::read_to_string(format!("{}/dist/_headers", dir)).unwrap();
+    assert!(headers.contains("script-src 'self';") && !headers.contains("wasm-unsafe-eval"), "{}", headers);
+    assert_eq!(header_of(&headers, &format!("/app{}", primitives::persist_path())), security::IMMUTABLE_CACHE, "{}", headers);
+    let table = server::load_route_table(&dir).unwrap();
+    assert!(table.security_http.contains("script-src 'self';") && table.routes.contains_key(&primitives::persist_path()), "{}", table.security_http);
+    assert!(compress::native_gzip_compress(primitives::PERSIST_JS.as_bytes()).len() <= 700);
+    // The policy now allows same-origin scripts, but the audit still refuses every other one
+    put(&format!("{}/src/pages/two.click", dir), &page_with("", "<script type=\"module\" src=\"/app/_click/other.mjs\"></script>"));
+    assert!(strict_error(&dir, "").contains("[zero-js]"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v080_scroll_progress_scopes() {
+    let dir = primitive_site("click-v080-scroll", "", "<ClickScrollProgress />");
+    let html = strict_html(&dir);
+    assert!(html.contains("animation-timeline:scroll(root)") && html.contains("(prefers-reduced-motion:reduce){.click-scroll-progress{display:none}}"), "{}", html);
+    put(&format!("{}/src/pages/index.click", dir), &page_with("", "<ClickScrollProgress scope=\"article\" target=\"#story\" reduce-motion=\"keep\" /><div id=\"story\">x</div>"));
+    let html = strict_html(&dir);
+    assert!(html.contains("#story{view-timeline:--click-read block}") && !html.contains("scroll(root)") && !html.contains("prefers-reduced-motion"), "{}", html);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v080_toc_reads_the_finished_page() {
+    let dir = primitive_site("click-v080-toc", "", "");
+    put(&format!("{}/src/layouts/L.click", dir), "<!doctype html><html lang=\"en\"><head><title>T</title><meta name=\"description\" content=\"d\"></head><body><ClickToc label=\"Contents\" levels=\"2,3\" /><main><slot /><nav><h2>Hidden</h2></nav></main><h2>Outside</h2></body></html>");
+    put(&format!("{}/src/pages/index.click", dir), "---\nlayout = \"L\"\n---\n<h1>T</h1><h2>A &amp; <em>B</em></h2><h3 id=\"own\">Sub</h3><h2>A &amp; B</h2><h4>Deep</h4>");
+    let m = markup(&strict_html(&dir));
+    assert!(m.contains("<ol><li><a href=\"#a-b\">A &amp; B</a><ol><li><a href=\"#own\">Sub</a></li></ol></li><li><a href=\"#a-b-2\">A &amp; B</a></li></ol>"), "{}", m);
+    assert!(m.contains("<h2 id=\"a-b\">A &amp; <em>B</em></h2>") && m.contains("<h2>Hidden</h2>") && m.contains("<h4>Deep</h4>"), "{}", m);
+    // A layout may offer a table of contents to pages without headings
+    put(&format!("{}/src/pages/index.click", dir), "---\nlayout = \"L\"\n---\n<h1>T</h1>");
+    assert!(!markup(&strict_html(&dir)).contains("Contents"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v080_hashes_of_digits_are_hashes_and_dates_are_not() {
+    for (path, hashed) in [("_click/a.123456789012.mjs", true), ("_click/a.98765432.wasm", true), ("_click/a.abcdefabcdef.mjs", true), ("_click/a.20261228.mjs", false), ("_click/a-202612281530.mjs", false), ("_click/a.facadeed.mjs", false), ("_click/calc.mjs", false)] {
+        assert_eq!(security::is_content_hashed(path), hashed, "{}", path);
+    }
+}
+
+#[test]
+fn test_v080_wasm_table_is_validated() {
+    let dir = fresh_dir("click-v080-wasm-toml");
+    let cfg = config_of(&dir, "[wasm]\ncalc = \"src/client/calc.cl\"\ntiny = { src = \"src/client/tiny.clack\", mode = \"numeric\", alias = false } # small\n").unwrap();
+    assert_eq!(cfg.wasm_modules, vec![
+        config::WasmModule { name: "calc".to_string(), src: "src/client/calc.cl".to_string(), mode: "full".to_string(), alias: true },
+        config::WasmModule { name: "tiny".to_string(), src: "src/client/tiny.clack".to_string(), mode: "numeric".to_string(), alias: false },
+    ]);
+    for (line, message) in [
+        ("calc = \"../calc.cl\"", "unsafe or non-portable"), ("calc = \"/etc/calc.cl\"", "safe relative"), ("calc = \"src/calc.js\"", "must be a .cl"),
+        ("Calc = \"src/calc.cl\"", "lowercase"), ("click-wasm = \"src/calc.cl\"", "reserved"), ("calc = { mode = \"full\" }", "src is missing"),
+        ("calc = { src = \"a.cl\", mode = \"fast\" }", "mode must be"), ("calc = { src = \"a.cl\", speed = 1 }", "unknown key 'speed'"), ("calc = { src = \"a.cl\"", "must close"),
+    ] {
+        let error = config_of(&dir, &format!("[wasm]\n{}\n", line)).err().unwrap_or_default();
+        assert!(error.contains(message) && error.contains("click.toml:2"), "{} gave: {}", line, error);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+const CALC_CL: &str = "#[no_mangle]\npub extern \"C\" fn area(w: f64, h: f64) -> f64 { w * h }\n";
+const CALC_BODY: &str = "<ClickWasm module=\"calc\" call=\"area(w, h)\" digits=\"2\"><input name=\"w\" value=\"2\" aria-label=\"W\"><input name=\"h\" value=\"3\" aria-label=\"H\"><output name=\"result\"></output></ClickWasm>";
+
+fn click_files(dir: &str) -> Vec<String> {
+    let mut files: Vec<String> = std::fs::read_dir(format!("{}/dist/_click", dir).as_str()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    files.sort();
+    files
+}
+
+fn cached_modules(dir: &str) -> usize {
+    std::fs::read_dir(format!("{}/.click-cache/wasm", dir).as_str()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".wasm")).count()
+}
+
+#[test]
+fn test_v080_wasm_modules_compile_bind_and_cache() {
+    let dir = primitive_site("click-v080-wasm", "[wasm]\ncalc = { src = \"src/client/calc.cl\", mode = \"numeric\" }", CALC_BODY);
+    put(&format!("{}/src/client/calc.cl", dir), CALC_CL);
+    let html = strict_html(&dir);
+    let files = click_files(&dir);
+    let find = |start: &str, end: &str| files.iter().find(|f| f.starts_with(start) && f.ends_with(end) && security::is_content_hashed(f)).cloned().unwrap_or_default();
+    let (loader, module, binder) = (find("calc.", ".mjs"), find("calc.", ".wasm"), find("click-wasm.", ".mjs"));
+    assert!(files.len() == 4 && files.contains(&"calc.mjs".to_string()), "{:?}", files);
+    assert!(html.contains(&format!("data-click-wasm=\"/_click/{}\" data-call=\"area w h\" data-digits=\"2\"", loader)) && html.contains(&format!("<script type=\"module\" src=\"/_click/{}\"></script>", binder)), "{}", html);
+    let js = std::fs::read_to_string(format!("{}/dist/_click/{}", dir, loader)).unwrap();
+    assert!(js.len() < 300 && js.contains(&format!("./{}", module)) && js.contains("instantiateStreaming"), "{}", js);
+    assert_eq!(js, std::fs::read_to_string(format!("{}/dist/_click/calc.mjs", dir)).unwrap());
+    assert!(std::fs::read(format!("{}/dist/_click/{}", dir, module)).unwrap().starts_with(b"\0asm"));
+    assert!(wasm::BINDER_JS.contains(".textContent=") && !wasm::BINDER_JS.contains("innerHTML"));
+    let headers = std::fs::read_to_string(format!("{}/dist/_headers", dir)).unwrap();
+    assert!(headers.contains("script-src 'self' 'wasm-unsafe-eval';"), "{}", headers);
+    for (file, cache) in [(loader.as_str(), security::IMMUTABLE_CACHE), (module.as_str(), security::IMMUTABLE_CACHE), ("calc.mjs", security::REVALIDATE_CACHE)] {
+        assert_eq!(header_of(&headers, &format!("/_click/{}", file)), cache, "{}", file);
+    }
+    assert!(server::load_route_table(&dir).unwrap().security_https.contains("'wasm-unsafe-eval'"));
+    let manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{}/.click-cache/last-manifest.json", dir)).unwrap()).unwrap();
+    assert_eq!(manifest["pages"][0]["js_bytes"].as_u64(), Some((js.len() + wasm::BINDER_JS.len()) as u64));
+    assert_eq!(manifest["pages"][0]["wasm_bytes"].as_u64(), Some(std::fs::metadata(format!("{}/dist/_click/{}", dir, module).as_str()).unwrap().len()));
+
+    // The cache answers for unchanged sources; a sibling file is part of the source
+    assert_eq!(cached_modules(&dir), 1);
+    strict_html(&dir);
+    assert_eq!((cached_modules(&dir), click_files(&dir)), (1, files.clone()));
+    put(&format!("{}/src/client/extra.cl", dir), "pub fn unused() -> i64 { 1 }\n");
+    strict_html(&dir);
+    assert_eq!(cached_modules(&dir), 2);
+    let scratch = std::fs::read_dir(format!("{}/.click-cache/wasm", dir).as_str()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains("tmp")).count();
+    assert_eq!(scratch, 0);
+
+    // Full mode keeps Clack's own loader and may leave out the plain name
+    put(&format!("{}/click.toml", dir), "site_url = \"https://site.test\"\n[build]\nprecompress = false\n[wasm]\ncalc = { src = \"src/client/calc.cl\", alias = false }\n");
+    strict_html(&dir);
+    let files = click_files(&dir);
+    assert!(files.len() == 3 && !files.contains(&"calc.mjs".to_string()), "{:?}", files);
+    let loader = files.iter().find(|f| f.starts_with("calc.") && f.ends_with(".mjs")).cloned().unwrap();
+    let js = std::fs::read_to_string(format!("{}/dist/_click/{}", dir, loader)).unwrap();
+    assert!(js.contains(&format!("new URL(\"./{}\", import.meta.url)", files.iter().find(|f| f.ends_with(".wasm")).unwrap())) && !js.contains("./calc.wasm"), "{}", js);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v080_wasm_errors_name_their_cause() {
+    let dir = primitive_site("click-v080-wasm-errors", "[wasm]\ncalc = { src = \"src/client/calc.cl\", mode = \"numeric\" }", CALC_BODY);
+    let error = || builder::build_site(&dir, true).err().unwrap_or_default();
+    assert!(error().contains("[wasm] calc (src/client/calc.cl): the source file does not exist"));
+    put(&format!("{}/src/client/calc.cl", dir), CALC_CL);
+    let cfg = config::load_config_checked(&dir).unwrap();
+    let staging = format!("{}/staging", dir);
+    let missing = wasm::build_modules("clack-that-is-not-installed", &dir, &format!("{}/.click-cache", dir), &staging, &cfg).err().unwrap_or_default();
+    assert!(missing.contains("wasm-toolchain: cannot run 'clack-that-is-not-installed'") && missing.contains("calc (src/client/calc.cl)"), "{}", missing);
+    for (body, message) in [
+        (CALC_BODY.replace("area(w, h)", "area(w)"), "area() takes 2 values, the call has 1"),
+        (CALC_BODY.replace("area(w, h)", "size(w, h)"), "exports no size(); it has area"),
+        (CALC_BODY.replace("area(w, h)", "area(w, depth)"), "no input with name=\"depth\""),
+        (CALC_BODY.replace("area(w, h)", "area(w, h"), "must look like name(input, input)"),
+        (CALC_BODY.replace("name=\"result\"", "name=\"other\""), "needs an <output name=\"result\">"),
+    ] {
+        put(&format!("{}/src/pages/index.click", dir), &page_with("", &body));
+        assert!(error().contains(message), "{} gave: {}", body, error());
+    }
+    put(&format!("{}/src/pages/index.click", dir), &page_with("", CALC_BODY));
+    for (source, message) in [
+        ("#[no_mangle]\npub extern \"C\" fn area(w: f64, h: f64) -> f64 { nothing }\n", "wasm-compile: [wasm] calc"),
+        ("#[no_mangle]\npub extern \"C\" fn area(w: &str, h: f64) -> f64 { h }\n", "area() takes string"),
+        ("#[no_mangle]\npub extern \"C\" fn area(w: i64, h: f64) -> f64 { h }\n", "area() takes number | bigint"),
+        ("#[no_mangle]\npub extern \"C\" fn area(w: f64, h: f64) -> u32 { 4000000000 }\n", "area() returns an unsigned integer"),
+    ] {
+        put(&format!("{}/src/client/calc.cl", dir), source);
+        assert!(error().contains(message), "{} gave: {}", source, error());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v080_wasm_table_keeps_script_sites_working_and_reports_unused_modules() {
+    let dir = primitive_site("click-v080-wasm-js", "[wasm]\ncalc = \"src/client/calc.cl\"\n[security]\nallow_unsafe_scripts = true", "<script>document.title='x'</script>");
+    put(&format!("{}/src/client/calc.cl", dir), CALC_CL);
+    // An inline script would be an error under `security.wasm = true`; the table must not turn that on
+    let report = builder::build_site(&dir, true).unwrap();
+    assert!(has_rule(&report.findings, "wasm-unused"));
+    assert!(strict_error(&dir, "").contains("[wasm] calc (src/client/calc.cl) is compiled, but no page or script loads"));
+    put(&format!("{}/public/app.mjs", dir), "import { load } from '/_click/calc.mjs'; load();");
+    put(&format!("{}/src/pages/index.click", dir), &page_with("", "<script type=\"module\" src=\"/app.mjs\"></script>"));
+    let report = builder::build_site(&dir, true).unwrap();
+    assert!(!has_rule(&report.findings, "wasm-unused"));
+    assert!(report.pages[0].js_bytes.unwrap() > 4000 && report.pages[0].wasm_bytes.unwrap() > 1000);
+    put(&format!("{}/public/_click/calc.mjs", dir), "export {};");
+    assert!(builder::build_site(&dir, true).err().unwrap_or_default().contains("the public folder already has /_click/calc.mjs"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v080_guards_js_budget_replaceable_and_duplicates() {
+    let dir = primitive_site("click-v080-guards", "[security]\nallow_unsafe_scripts = true", "<script src=\"/a.js\"></script>");
+    let toml = |budget: &str| put(&format!("{}/click.toml", dir), &format!("site_url = \"https://site.test\"\n[build]\nprecompress = false\n{}\n[security]\nallow_unsafe_scripts = true\n", budget));
+    put(&format!("{}/public/a.js", dir), "import './b.js';");
+    put(&format!("{}/public/b.js", dir), &"x();".repeat(100));
+    toml("js_budget_bytes = 416");
+    let report = builder::build_site(&dir, true).unwrap();
+    assert_eq!((report.pages[0].js_bytes, has_rule(&report.findings, "js-budget")), (Some(416), false));
+    toml("js_budget_bytes = 415");
+    assert!(strict_error(&dir, "").contains("[js-budget] /: 416 B"));
+    assert!(config_of(&fresh_dir("click-v080-budget-toml"), "[build]\njs_budget_bytes = \"many\"\n").is_err());
+    toml("");
+    put(&format!("{}/public/a.js", dir), "document.querySelector('.menu-toggle').addEventListener('click',e=>e.target.setAttribute('aria-expanded','true'))");
+    let report = builder::build_site(&dir, true).unwrap();
+    let hint = report.findings.iter().find(|f| f.rule == "js-replaceable").unwrap();
+    assert!(hint.severity == "info" && hint.message.contains("/a.js") && hint.message.contains("<ClickMenu>"), "{}", hint.message);
+    assert_eq!(strict_error(&dir, ""), "");
+    assert!(guards::replaceable_parts("b.addEventListener('click',()=>panel.classList.toggle('faq-open'))")[0].contains("ClickAccordion"));
+    assert!(guards::replaceable_parts("t.onclick=()=>t.setAttribute('aria-selected',true);q('[role=tab]')")[0].contains("ClickTabs"));
+    assert!(guards::replaceable_parts("a11yBtn.addEventListener('click',()=>root.dataset.contrast='high')")[0].contains("ClickA11yDialog"));
+    assert!(guards::replaceable_parts("form.addEventListener('submit',send)").is_empty());
+
+    put(&format!("{}/public/a.js", dir), "class E extends Error{constructor(){this.name='ZodError'}}");
+    assert!(strict_error(&dir, "").contains("[js-duplicate-lib] /a.js: contains zod"));
+    let mut shared = String::new();
+    for i in 0..60 { shared.push_str(&format!("const v{}=[{}];", i, format!("{},", i).repeat(100))); }
+    put(&format!("{}/public/a.js", dir), &format!("one();{}", shared));
+    assert_eq!(strict_error(&dir, ""), "");
+    put(&format!("{}/public/b.js", dir), &format!("two();{}", shared));
+    assert!(strict_error(&dir, "").contains("/a.js and /b.js contain the same"), "{}", strict_error(&dir, ""));
+    let _ = std::fs::remove_dir_all(&dir);
 }

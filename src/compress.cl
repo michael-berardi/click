@@ -181,7 +181,7 @@ pub fn prune_cache(cache_dir: &str, max_entries: usize) {
     let mut files: Vec<(u64, String)> = Vec::new();
     for entry in rd.flatten() {
         let p = entry.path();
-        let is_codec_blob = p.file_name().and_then(|n| n.to_str()).map(|n| n.ends_with(".br") || n.ends_with(".zst") || n.ends_with(".gz")).unwrap_or(false);
+        let is_codec_blob = p.file_name().and_then(|n| n.to_str()).map(|n| [".br", ".zst", ".gz", ".wasm", ".mjs", ".mts"].iter().any(|ext| n.ends_with(*ext))).unwrap_or(false);
         if !is_codec_blob { continue; }
         if let Ok(meta) = entry.metadata() {
             if meta.is_file() {

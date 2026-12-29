@@ -184,8 +184,10 @@ fn nearest_not_found<'a>(tbl: &'a RouteTable, path: &str) -> &'a Arc<PrebuiltRou
 
 /// Load compiled routes without retaining large file contents or following symlinks.
 pub fn load_route_table(project_dir: &str) -> Result<RouteTable, String> {
-    let cfg = config::load_config_checked(project_dir)?;
+    let mut cfg = config::load_config_checked(project_dir)?;
     let dist_dir = format!("{}/{}", project_dir, cfg.out_dir);
+    // The build writes this script only for sites that use `persist`; the policy has to allow it then
+    cfg.own_scripts = fs::metadata(format!("{}{}", dist_dir, crate::primitives::persist_path())).is_ok();
     let mut files = Vec::new();
     collect_dist_files(&dist_dir, &mut files);
     let mut routes: HashMap<String, Arc<PrebuiltRoute>> = HashMap::new();
@@ -717,12 +719,14 @@ impl Drop for ConnGuard {
     }
 }
 
-fn dir_fingerprint(project_dir: &str, src: &str, public: &str) -> String {
+fn dir_fingerprint(project_dir: &str, cfg: &config::SiteConfig) -> String {
     let mut files = Vec::new();
-    collect_dist_files(&format!("{}/{}", project_dir, src), &mut files);
-    collect_dist_files(&format!("{}/{}", project_dir, public), &mut files);
+    collect_dist_files(&format!("{}/{}", project_dir, cfg.src_dir), &mut files);
+    collect_dist_files(&format!("{}/{}", project_dir, cfg.public_dir), &mut files);
+    for m in &cfg.wasm_modules { files.append(&mut crate::wasm::source_files(project_dir, &m.src)); }
     files.push(format!("{}/click.toml", project_dir));
     files.sort();
+    files.dedup();
     let mut acc = String::new();
     for f in files {
         if let Ok(meta) = fs::symlink_metadata(f.as_str()) {
@@ -734,16 +738,16 @@ fn dir_fingerprint(project_dir: &str, src: &str, public: &str) -> String {
 }
 
 fn watch(project_dir: &str, state: &ServerState, mut cfg: config::SiteConfig) {
-    let mut previous = dir_fingerprint(project_dir, &cfg.src_dir, &cfg.public_dir);
+    let mut previous = dir_fingerprint(project_dir, &cfg);
     loop {
         thread::sleep(Duration::from_millis(300));
-        let current = dir_fingerprint(project_dir, &cfg.src_dir, &cfg.public_dir);
+        let current = dir_fingerprint(project_dir, &cfg);
         if current == previous { continue; }
         previous = current;
         if let Ok(next) = config::load_config_checked(project_dir) {
-            if cfg.src_dir != next.src_dir || cfg.public_dir != next.public_dir {
+            if cfg.src_dir != next.src_dir || cfg.public_dir != next.public_dir || cfg.wasm_modules != next.wasm_modules {
                 cfg = next;
-                previous = dir_fingerprint(project_dir, &cfg.src_dir, &cfg.public_dir);
+                previous = dir_fingerprint(project_dir, &cfg);
             }
         }
         match builder::build_site(project_dir, false) {

@@ -425,7 +425,7 @@ fn wasm_csp_finding(rels: &[String], staging: &str, cfg: &SiteConfig, pages: &[(
     let mut wasm_pages: Vec<String> = Vec::new();
     for (rel, html) in pages {
         let scripts = security::live_scripts(html);
-        let mut loads = false;
+        let mut loads = html.contains(" data-click-wasm=\"");
         for (src, inline) in &scripts {
             let names_wasm = |js: &str| js.contains("WebAssembly") || js.contains(".wasm");
             if names_wasm(inline) { loads = true; }
@@ -527,6 +527,7 @@ pub fn run(project_dir: &str, staging: &str, cfg: &SiteConfig, manifest_csp: Opt
             }
         }
     }
+    findings.append(&mut client_script_findings(&rels, &prefix, cfg, &pages)?);
     if let Some(f) = wasm_csp_finding(&rels, staging, cfg, &pages, manifest_csp)? { findings.push(f); }
 
     for file in worker_files(project_dir, &mut findings) {
@@ -702,4 +703,214 @@ fn turnstile_message(place: &str) -> String {
 
 fn redirect_finding(place: &str) -> AuditFinding {
     warn("worker-redirect-error", format!("{}: redirect: \"error\" throws a TypeError in Cloudflare workerd; use redirect: \"manual\" and reject 3xx responses", place))
+}
+
+/// Local files that a script names in its imports, the WebAssembly files it names, and whether it loads
+/// anything that cannot be read from its text.
+struct ScriptDeps { imports: Vec<String>, wasm: Vec<String>, unknown: bool }
+
+fn script_deps(js: &str) -> ScriptDeps {
+    let b = js.as_bytes();
+    let mut deps = ScriptDeps { imports: Vec::new(), wasm: Vec::new(), unknown: false };
+    let quoted = |at: usize| -> Option<String> {
+        let q = *b.get(at)?;
+        if !matches!(q, b'"' | b'\'' | b'`') { return None; }
+        js[at + 1..].find(q as char).map(|end| js[at + 1..at + 1 + end].to_string())
+    };
+    for word in ["import", "from"] {
+        for at in word_offsets(js, word) {
+            if at > 0 && b[at - 1] == b'.' { continue; }
+            let mut i = skip_ws(b, at + word.len());
+            let call = word == "import" && b.get(i) == Some(&b'(');
+            if call { i = skip_ws(b, i + 1); }
+            match quoted(i) {
+                Some(spec) if spec.starts_with('.') || spec.starts_with('/') => { if !spec.contains("${") { deps.imports.push(spec); } else { deps.unknown = true; } }
+                // Prose may say `from "x"`; only an import can load something else
+                // (`node:` modules are for the same loader outside a browser)
+                Some(spec) => { if word == "import" && !spec.starts_with("node:") { deps.unknown = true; } }
+                None => { if call { deps.unknown = true; } }
+            }
+        }
+    }
+    for (at, _) in js.match_indices(".wasm") {
+        let end = at + 5;
+        if !matches!(b.get(end), Some(b'"') | Some(b'\'') | Some(b'`') | Some(b'?')) { continue; }
+        let Some(start) = js[..at].rfind(|c| matches!(c, '"' | '\'' | '`')) else { continue; };
+        deps.wasm.push(js[start + 1..end].to_string());
+    }
+    deps
+}
+
+/// Uncompressed JavaScript and WebAssembly of one page. None for scripts that only a browser can resolve.
+fn page_weight(staging: &str, cfg: &SiteConfig, rel: &str, html: &str, known: &mut HashMap<String, (usize, ScriptDeps)>) -> Result<(Option<usize>, Option<usize>), String> {
+    let (mut js, mut wasm, mut unknown) = (0usize, 0usize, false);
+    let mut queue: Vec<String> = Vec::new();
+    let mut wasm_files: Vec<String> = Vec::new();
+    let is_file = |f: &str| std::path::Path::new(&format!("{}/{}", staging, f)).is_file();
+    let mut note = |deps: &ScriptDeps, from: &str, queue: &mut Vec<String>, unknown: &mut bool| {
+        if deps.unknown { *unknown = true; }
+        for spec in &deps.imports {
+            match script_file(from, spec, cfg) { Some(f) if is_file(&f) => queue.push(f), _ => *unknown = true }
+        }
+        for spec in &deps.wasm {
+            // `new URL("x.wasm", import.meta.url)` starts at the script, `fetch("x.wasm")` at the page
+            let hit = [from, rel].iter().filter_map(|base| script_file(base, spec, cfg)).find(|f| is_file(f));
+            if let Some(f) = hit { if !wasm_files.contains(&f) { wasm_files.push(f); } }
+        }
+    };
+    for (src, inline) in security::live_scripts(html) {
+        if src.is_empty() {
+            js += inline.len();
+            note(&script_deps(&inline), rel, &mut queue, &mut unknown);
+            continue;
+        }
+        match script_file(rel, &src, cfg) { Some(f) if is_file(&f) => queue.push(f), _ => unknown = true }
+    }
+    if html.contains(" data-click-wasm=\"") {
+        for (_, attrs, _) in security::tokenize_open_tags(html, false) {
+            if let Some((_, src)) = attrs.iter().find(|(k, _)| k == "data-click-wasm") {
+                if let Some(f) = script_file(rel, src, cfg) { queue.push(f); }
+            }
+        }
+    }
+    let binder = crate::wasm::binder_path();
+    let mut seen: Vec<String> = Vec::new();
+    while let Some(file) = queue.pop() {
+        if seen.contains(&file) { continue; }
+        if !known.contains_key(&file) {
+            let text = read_lossy(&format!("{}/{}", staging, file))?;
+            // The binder loads only the modules named in `data-click-wasm`, which are in the queue already
+            let deps = if format!("/{}", file) == binder { ScriptDeps { imports: Vec::new(), wasm: Vec::new(), unknown: false } } else { script_deps(&text) };
+            known.insert(file.clone(), (text.len(), deps));
+        }
+        if let Some((bytes, deps)) = known.get(&file) {
+            js += *bytes;
+            note(deps, &file, &mut queue, &mut unknown);
+        }
+        seen.push(file);
+    }
+    for f in &wasm_files { wasm += std::fs::metadata(format!("{}/{}", staging, f)).map(|m| m.len() as usize).unwrap_or(0); }
+    Ok(if unknown { (None, None) } else { (Some(js), Some(wasm)) })
+}
+
+/// Fill in `js_bytes` and `wasm_bytes` of every page, and compare them with `build.js_budget_bytes`.
+pub fn weigh_pages(staging: &str, cfg: &SiteConfig, pages: &mut Vec<crate::builder::BuiltPage>) -> Result<Vec<AuditFinding>, String> {
+    let mut findings: Vec<AuditFinding> = Vec::new();
+    let mut known: HashMap<String, (usize, ScriptDeps)> = HashMap::new();
+    for page in pages.iter_mut() {
+        let html = read_lossy(&page.out_path)?;
+        if html.contains("<script") {
+            let rel = page.out_path.strip_prefix(staging).unwrap_or(&page.out_path).trim_start_matches('/').to_string();
+            let (js, wasm) = page_weight(staging, cfg, &rel, &html, &mut known)?;
+            page.js_bytes = js;
+            page.wasm_bytes = wasm;
+        }
+        let Some(budget) = cfg.js_budget_bytes else { continue; };
+        match page.js_bytes {
+            Some(n) if n > budget => findings.push(warn("js-budget", format!("{}: {} B of uncompressed JavaScript exceeds build.js_budget_bytes ({} B)", page.route, n, budget))),
+            Some(_) => {}
+            None => findings.push(AuditFinding { severity: "info".to_string(), rule: "js-budget".to_string(), message: format!("{}: loads scripts from another site or by a computed address, so build.js_budget_bytes was not checked", page.route) }),
+        }
+    }
+    Ok(findings)
+}
+
+/// Interface parts that a script builds by hand although Click has them without JavaScript.
+pub fn replaceable_parts(js: &str) -> Vec<&'static str> {
+    let low = js.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| low.contains(*w));
+    let toggles = has(&["aria-expanded", "classlist.toggle", "classlist.add", ".hidden="]) || has(&[".hidden ="]);
+    let listens = has(&["addeventlistener", "onclick"]);
+    let mut found: Vec<&'static str> = Vec::new();
+    if !listens { return found; }
+    if toggles && has(&["accordion", "faq-", "faq_", ".faq"]) { found.push("accordion (<ClickAccordion>)"); }
+    if has(&["role=\"tab\"", "role='tab'", "role=tab]", "aria-selected"]) && has(&["tabpanel", "tablist", "role=\"tab\"", "role='tab'", "role=tab]", "data-tab"]) { found.push("tabs (<ClickTabs>)"); }
+    if toggles && has(&["hamburger", "mobile-menu", "mobilemenu", "menu-toggle", "menutoggle", "nav-toggle", "navtoggle", "menu-btn", "menu-button", "burger"]) { found.push("mobile menu (<ClickMenu>)"); }
+    if has(&["a11y", "accessibility"]) && has(&["fontsize", "font-size", "contrast"]) && has(&["localstorage", "classlist", "dataset", "setattribute"]) { found.push("accessibility options (<ClickA11yDialog>)"); }
+    found
+}
+
+/// Names that survive minifying, because the library uses them as property names or texts. The first three
+/// are heavy for what a page needs from them; the others matter only when they ship twice.
+const LIBRARIES: [(&str, bool, &[&str]); 8] = [
+    ("zod", true, &["ZodError"]),
+    ("tailwind-merge", true, &["conflictingClassGroups"]),
+    ("framer-motion", true, &["framerAppearId", "data-framer-appear-id", "whileInView"]),
+    ("react-dom", false, &["__reactFiber$"]),
+    ("three.js", false, &["__THREE__"]),
+    ("gsap", false, &["GreenSock", "_gsap"]),
+    ("jquery", false, &["jQuery.fn.init", "jQuery requires a window"]),
+    ("lodash", false, &["__lodash_hash_undefined__"]),
+];
+
+/// Bytes in statements of 200 characters or more, by digest. Bundles that contain the same library share them.
+fn long_statements(js: &str) -> HashMap<String, usize> {
+    let mut found: HashMap<String, usize> = HashMap::new();
+    if js.len() < 8192 { return found; }
+    for part in js.split(|c| c == ';' || c == '\n') {
+        if part.len() >= 200 { found.insert(std::crypto::sha256::str(part)[..24].to_string(), part.len()); }
+    }
+    found
+}
+
+fn info(rule: &str, message: String) -> AuditFinding {
+    AuditFinding { severity: "info".to_string(), rule: rule.to_string(), message }
+}
+
+/// `js-replaceable`, `js-duplicate-lib` and `wasm-unused` over the scripts that browsers get.
+fn client_script_findings(rels: &[String], prefix: &str, cfg: &SiteConfig, pages: &[(String, String)]) -> Result<Vec<AuditFinding>, String> {
+    let mut findings: Vec<AuditFinding> = Vec::new();
+    let own = |rel: &str| cfg.generated_scripts.iter().any(|g| g.strip_prefix(cfg.base_path.as_str()).unwrap_or(g).trim_start_matches('/') == rel);
+    let mut scripts: Vec<(String, String)> = Vec::new();
+    for rel in rels {
+        if has_ext(rel, &["js", "mjs"]) && !own(rel) && rel != "_worker.js" && !rel.starts_with("_worker.js/") {
+            scripts.push((format!("/{}", rel), read_lossy(&format!("{}{}", prefix, rel))?));
+        }
+    }
+    for (rel, html) in pages {
+        for (_, inline) in security::live_scripts(html) { if !inline.trim().is_empty() { scripts.push((format!("/{} inline script", rel), inline)); } }
+    }
+    // The same inline script on every page is one finding
+    let mut reported: Vec<String> = Vec::new();
+    for (place, js) in &scripts {
+        let parts = replaceable_parts(js);
+        if parts.is_empty() { continue; }
+        let digest = std::crypto::sha256::str(js);
+        if reported.contains(&digest) { continue; }
+        reported.push(digest);
+        findings.push(info("js-replaceable", format!("{}: seems to build {} by hand; Click has this without JavaScript", place, parts.join(", "))));
+    }
+
+    let files: Vec<&(String, String)> = scripts.iter().filter(|(p, _)| !p.ends_with(" inline script")).collect();
+    let mut named: Vec<String> = Vec::new();
+    for (name, heavy, signs) in LIBRARIES {
+        let hits: Vec<String> = files.iter().filter(|(_, js)| signs.iter().any(|s| js.contains(*s))).map(|(p, _)| p.clone()).collect();
+        if hits.is_empty() || (!heavy && hits.len() < 2) { continue; }
+        for h in &hits { if hits.len() > 1 { named.push(h.clone()); } }
+        let place = format!("{}{}", hits.iter().take(4).cloned().collect::<Vec<String>>().join(", "), if hits.len() > 4 { format!(" and {} more", hits.len() - 4) } else { String::new() });
+        findings.push(warn("js-duplicate-lib", if hits.len() > 1 { format!("{} is in {} client scripts: {}. Load one shared copy", name, hits.len(), place) }
+            else { format!("{}: contains {}, a large library for browsers; do this work at build time or with a small function", place, name) }));
+    }
+    let statements: Vec<HashMap<String, usize>> = files.iter().map(|(_, js)| long_statements(js)).collect();
+    for i in 0..files.len() {
+        for j in i + 1..files.len() {
+            if statements[i].is_empty() || statements[j].is_empty() { continue; }
+            if named.contains(&files[i].0) && named.contains(&files[j].0) { continue; }
+            let shared: usize = statements[i].iter().filter(|(k, _)| statements[j].contains_key(*k)).map(|(_, n)| *n).sum();
+            if shared >= 10 * 1024 { findings.push(warn("js-duplicate-lib", format!("{} and {} contain the same {} B of code; move it into one shared file", files[i].0, files[j].0, shared))); }
+        }
+    }
+
+    for m in &cfg.wasm_modules {
+        let alias = format!("/{}.mjs", m.name);
+        let hashed = format!("/{}.", m.name);
+        let names = |text: &str| text.contains(alias.as_str()) || text.match_indices(hashed.as_str()).any(|(at, _)| {
+            let rest = &text[at + hashed.len()..];
+            rest.len() > 12 && rest.as_bytes()[..12].iter().all(|b| b.is_ascii_hexdigit()) && (rest[12..].starts_with(".mjs") || rest[12..].starts_with(".wasm"))
+        });
+        if !pages.iter().any(|(_, html)| names(html)) && !scripts.iter().any(|(_, js)| names(js)) {
+            findings.push(warn("wasm-unused", format!("[wasm] {} ({}) is compiled, but no page or script loads /_click/{}.mjs", m.name, m.src, m.name)));
+        }
+    }
+    Ok(findings)
 }

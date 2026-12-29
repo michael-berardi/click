@@ -11,6 +11,8 @@ use crate::compress;
 use crate::css_purge;
 use crate::minify;
 use crate::security;
+use crate::primitives;
+use crate::wasm::{self, BuiltWasm};
 use crate::template::{parse_click_doc, parse_markdown_doc, render_template, seal, unseal, ParsedDoc, RenderContext};
 
 #[derive(Clone)]
@@ -29,8 +31,10 @@ pub struct BuiltPage {
     /// Compressed HTML size checked against `iw10_budget_bytes`, also without sidecars. None when not measured.
     pub transfer: Option<compress::TransferSize>,
     pub css_bytes: usize,
-    /// Page-specific module transfer size is unknown without a browser's dependency graph.
+    /// Uncompressed JavaScript and WebAssembly that the page loads, following literal imports. None when it
+    /// loads something that only a browser can resolve.
     pub js_bytes: Option<usize>,
+    pub wasm_bytes: Option<usize>,
     pub etag: String,
     pub alternates: Vec<(String, String)>,
     pub lastmod: String,
@@ -55,6 +59,8 @@ pub fn script_mode(cfg: &SiteConfig) -> &'static str {
     if cfg.wasm { "WASM/module opt-in" }
     else if cfg.allow_unsafe_scripts { "JavaScript enabled" }
     else if cfg.turnstile || !cfg.csp_extra_script.is_empty() { "external scripts enabled" }
+    else if !cfg.wasm_modules.is_empty() { "Click WASM modules" }
+    else if cfg.own_scripts { "Click scripts only" }
     else { "Zero-JS" }
 }
 
@@ -103,7 +109,7 @@ fn check_no_symlink_path(path: &str) -> Result<(), String> {
     }
 }
 
-fn check_rel_ancestors_no_symlink(base: &str, rel: &str) -> Result<(), String> {
+pub fn check_rel_ancestors_no_symlink(base: &str, rel: &str) -> Result<(), String> {
     let mut cur = base.to_string();
     for seg in rel.split('/') {
         if seg.is_empty() { continue; }
@@ -575,6 +581,8 @@ fn copy_and_audit_public_assets(
 
 #[derive(Clone)]
 struct PageBuildResult {
+    persist: bool,
+    binder: bool,
     page: BuiltPage,
     findings: Vec<security::AuditFinding>,
     share_refs: Vec<String>,
@@ -695,6 +703,7 @@ fn compile_single_page(
     css_memo: &CssMemo,
     written_css_chunks: &Mutex<HashSet<String>>,
     script_refs: Option<&Arc<css_purge::ScriptRefs>>,
+    modules: &Arc<Vec<BuiltWasm>>,
     emit_sidecars: bool,
     use_br: bool,
     use_zst: bool,
@@ -709,16 +718,12 @@ fn compile_single_page(
         parse_click_doc(source.as_str())
     };
 
-    let mut ctx = RenderContext {
-        project_dir: project_dir.to_string(),
-        src_dir: src_dir.to_string(),
-        components: components.clone(),
-        layouts: layouts.clone(),
-        collected_styles: Vec::new(),
-        style_hashes: Vec::new(),
-        undefined: Vec::new(),
-        watch_undefined: true,
-    };
+    let mut ctx = RenderContext::new(project_dir, src_dir);
+    ctx.components = components.clone();
+    ctx.layouts = layouts.clone();
+    ctx.base_path = cfg.base_path.clone();
+    ctx.trailing_slash = cfg.trailing_slash.clone();
+    ctx.wasm = Arc::clone(modules);
 
     if let Some(style_list) = doc.frontmatter.get("styles") {
         for raw_name in style_list.split(',') {
@@ -825,6 +830,7 @@ fn compile_single_page(
         }
     }
 
+    final_html = primitives::finish(&mut ctx, final_html);
     final_html = apply_configured_forms(final_html.as_str(), route, cfg);
     let mut keep_classes: Vec<String> = Vec::new();
     if let Some(kc) = doc.frontmatter.get("css_keep") {
@@ -921,6 +927,9 @@ fn compile_single_page(
         compress::measure_transfer(out_path.as_str(), final_html.as_bytes(), cfg.iw10_budget_bytes, use_br, use_gz, cache_dir, fast_compress)
     };
     let mut findings = security::audit_html(route, final_html.as_str(), transfer.as_ref().map(|t| t.bytes).unwrap_or(0), cfg);
+    for problem in &ctx.problems {
+        findings.push(security::AuditFinding { severity: "error".to_string(), rule: "primitive-structure".to_string(), message: format!("{}: {}", route, problem) });
+    }
     if !ctx.undefined.is_empty() {
         let names: Vec<String> = ctx.undefined.iter().take(8).map(|n| format!("{{{}}}", n)).collect();
         findings.push(security::AuditFinding {
@@ -947,6 +956,8 @@ fn compile_single_page(
     let description = doc.frontmatter.get("description").cloned().unwrap_or_default();
 
     Ok(PageBuildResult {
+        persist: ctx.persist,
+        binder: ctx.binder,
         page: BuiltPage {
             route: route.to_string(),
             out_path,
@@ -961,7 +972,8 @@ fn compile_single_page(
             gz_ok: cset.gz_ok,
             transfer,
             css_bytes,
-            js_bytes: if script_mode(cfg) == "Zero-JS" { Some(0) } else { None },
+            js_bytes: Some(0),
+            wasm_bytes: Some(0),
             etag,
             alternates,
             lastmod,
@@ -1134,7 +1146,6 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
     let shared_css = Arc::new(StyleChunk::new(global_css.as_str()));
     let shared_style_map = Arc::new(style_map_raw);
     let css_memo = Arc::new(CssMemo::new());
-    let shared_cfg = Arc::new(cfg.clone());
     let written_css_chunks = Arc::new(Mutex::new(HashSet::<String>::new()));
 
     // Cloudflare Pages/Workers compresses at edge automatically -> skip redundant sidecars to stay 4x below 20k-file cap (M8, E10)
@@ -1155,7 +1166,7 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
         });
     }
 
-    let (assets_copied, total_js_bytes, custom_headers) = match copy_and_audit_public_assets(
+    let (assets_copied, mut total_js_bytes, custom_headers) = match copy_and_audit_public_assets(
         public_dir.as_str(),
         staging_dir.as_str(),
         &cfg,
@@ -1183,6 +1194,27 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
             return Err(format!("click.toml: preload_fonts lists '{}', but {}/{} does not exist", font, cfg.public_dir, rel));
         }
     }
+
+    // Scripts that Click writes itself are the only ones a page may load without a script setting
+    let modules = match wasm::build_modules(wasm::TOOL, project_dir, cache_dir.as_str(), staging_dir.as_str(), &cfg) {
+        Ok(v) => Arc::new(v),
+        Err(e) => { let _ = std::fs::remove_dir_all(staging_dir.as_str()); return Err(e); }
+    };
+    cfg.generated_scripts = vec![primitives::persist_path(), wasm::binder_path()];
+    for m in modules.iter() {
+        cfg.generated_scripts.push(m.loader.clone());
+        cfg.generated_scripts.extend(m.alias.iter().cloned());
+        total_js_bytes += std::fs::metadata(format!("{}{}", staging_dir, m.loader).as_str()).map(|f| f.len() as usize).unwrap_or(0);
+        if emit_sidecars {
+            let mut urls = vec![m.loader.clone(), m.wasm.clone()];
+            urls.extend(m.alias.iter().cloned());
+            for url in urls {
+                let _ = compress::precompress_file_ex(&format!("{}{}", staging_dir, url), use_br, use_zst, use_gz, cache_dir.as_str(), fast_compress);
+            }
+        }
+    }
+    for url in &mut cfg.generated_scripts { *url = format!("{}{}", cfg.base_path, url); }
+    let shared_cfg = Arc::new(cfg.clone());
 
     // Classes that local scripts add at runtime must survive the CSS purge
     let script_refs = match load_script_refs(staging_dir.as_str(), &cfg) {
@@ -1229,7 +1261,7 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
             results.push(compile_single_page(
                 project_dir, src_dir.as_str(), staging_dir.as_str(), cache_dir.as_str(),
                 &cfg, pf.as_str(), route.as_str(), components.as_ref(), layouts.as_ref(),
-                shared_css.as_ref(), shared_style_map.as_ref(), css_memo.as_ref(), written_css_chunks.as_ref(), script_refs.as_ref(),
+                shared_css.as_ref(), shared_style_map.as_ref(), css_memo.as_ref(), written_css_chunks.as_ref(), script_refs.as_ref(), &modules,
                 emit_sidecars, use_br, use_zst, use_gz, fast_compress,
             ));
         }
@@ -1254,6 +1286,7 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
             let memo_arc = Arc::clone(&css_memo);
             let wcss_arc = Arc::clone(&written_css_chunks);
             let refs_arc = script_refs.clone();
+            let mods_arc = Arc::clone(&modules);
             handles.push(thread::spawn(move || {
                 let mut local_res: Vec<Result<PageBuildResult, String>> = Vec::with_capacity(bucket.len());
                 for (pf, route) in bucket {
@@ -1261,7 +1294,7 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
                         p_dir.as_str(), s_dir.as_str(), st_dir.as_str(), c_dir.as_str(),
                         cfg_arc.as_ref(), pf.as_str(), route.as_str(),
                         comp_arc.as_ref(), lay_arc.as_ref(), css_arc.as_ref(),
-                        smap_arc.as_ref(), memo_arc.as_ref(), wcss_arc.as_ref(), refs_arc.as_ref(),
+                        smap_arc.as_ref(), memo_arc.as_ref(), wcss_arc.as_ref(), refs_arc.as_ref(), &mods_arc,
                         emit_sidecars, use_br, use_zst, use_gz, fast_compress,
                     ));
                 }
@@ -1279,6 +1312,7 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
     let mut built_pages: Vec<BuiltPage> = Vec::new();
     let mut total_raw_html: usize = 0;
     let mut total_br_html: usize = 0;
+    let (mut persist, mut binder) = (false, false);
 
     for r in results {
         match r {
@@ -1287,6 +1321,8 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
                 total_br_html += res.page.transfer.as_ref().map(|t| t.bytes).unwrap_or(res.page.raw_bytes);
                 all_findings.append(&mut res.findings);
                 share_refs.append(&mut res.share_refs);
+                persist = persist || res.persist;
+                binder = binder || res.binder;
                 built_pages.push(res.page);
             }
             Err(e) => {
@@ -1296,6 +1332,16 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
         }
     }
     built_pages.sort_by(|a, b| a.route.cmp(&b.route));
+
+    for (used, url, js) in [(persist, primitives::persist_path(), primitives::PERSIST_JS), (binder, wasm::binder_path(), wasm::BINDER_JS)] {
+        if !used { continue; }
+        let path = format!("{}{}", staging_dir, url);
+        ensure_parent(path.as_str())?;
+        std::fs::write(path.as_str(), js).map_err(|e| format!("write {}: {}", path, e))?;
+        if emit_sidecars { let _ = compress::precompress_file_ex(path.as_str(), use_br, use_zst, use_gz, cache_dir.as_str(), fast_compress); }
+        total_js_bytes += js.len();
+        cfg.own_scripts = true;
+    }
 
     let not_found_out = format!("{}/404.html", staging_dir);
     if std::fs::metadata(not_found_out.as_str()).is_err() {
@@ -1422,6 +1468,11 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
         Err(e) => { let _ = std::fs::remove_dir_all(staging_dir.as_str()); return Err(e); }
     }
 
+    match crate::guards::weigh_pages(staging_dir.as_str(), &cfg, &mut built_pages) {
+        Ok(mut found) => all_findings.append(&mut found),
+        Err(e) => { let _ = std::fs::remove_dir_all(staging_dir.as_str()); return Err(e); }
+    }
+
     // Emit AWS S3 + CloudFront deployment manifest when targeting AWS (M3, E10)
     if let Some(csp) = &manifest_csp {
         let site_cache = security::SiteCacheRules::new(site_headers, &cfg);
@@ -1478,6 +1529,7 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
             "transfer_codec": p.transfer.as_ref().map(|t| t.codec),
             "css_bytes": p.css_bytes,
             "js_bytes": p.js_bytes,
+            "wasm_bytes": p.wasm_bytes,
             "etag": p.etag
         }));
     }
@@ -1538,6 +1590,7 @@ pub fn build_site_ex(project_dir: &str, opts: &BuildOptions) -> Result<BuildRepo
     // Keep compression cache bounded so it never accumulates unbounded debris (L1)
     let cache_cap = std::cmp::max(4000usize, built_pages.len().saturating_mul(6));
     compress::prune_cache(cache_dir.as_str(), cache_cap);
+    compress::prune_cache(&format!("{}/wasm", cache_dir), wasm::CACHE_ENTRIES);
 
     if !opts.publish_output {
         let _ = std::fs::remove_dir_all(staging_dir.as_str());

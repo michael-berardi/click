@@ -2,8 +2,10 @@
 // Astro-like developer ergonomics (frontmatter, <Component />, named <slot />, scoped <style>,
 // {#each}, {#if}, native Markdown) compiled in Clack to 100% static, zero-JS, auto-escaped HTML.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use crate::security;
+use crate::wasm::BuiltWasm;
 
 #[derive(Clone)]
 pub struct ParsedDoc {
@@ -16,7 +18,7 @@ pub struct ParsedDoc {
 /// Parse a .click source file into frontmatter key-values, extracted <style> blocks, and HTML body.
 pub fn parse_click_doc(source: &str) -> ParsedDoc {
     let mut fm: HashMap<String, String> = HashMap::new();
-    let clean = source.replace('\u{1}', "").replace('\u{2}', "").replace("\r\n", "\n");
+    let clean = without_marks(source).replace("\r\n", "\n");
     let trimmed = clean.trim_start_matches('\u{feff}');
     let mut rest = trimmed;
 
@@ -46,7 +48,7 @@ pub fn parse_click_doc(source: &str) -> ParsedDoc {
 /// Parse a .md page (frontmatter + Markdown body rendered safely to HTML).
 pub fn parse_markdown_doc(source: &str) -> ParsedDoc {
     let mut fm: HashMap<String, String> = HashMap::new();
-    let clean = source.replace('\u{1}', "").replace('\u{2}', "").replace("\r\n", "\n");
+    let clean = without_marks(source).replace("\r\n", "\n");
     let trimmed = clean.trim_start_matches('\u{feff}');
     let mut rest = trimmed;
 
@@ -128,7 +130,7 @@ fn unquote_fm(s: &str) -> String {
     }
 }
 
-fn extract_tag_attr(open_tag: &str, attr_name: &str) -> Option<String> {
+pub fn extract_tag_attr(open_tag: &str, attr_name: &str) -> Option<String> {
     let lower = open_tag.to_ascii_lowercase();
     let needle = format!("{}=", attr_name.to_ascii_lowercase());
     let mut pos = 0usize;
@@ -434,9 +436,46 @@ pub struct RenderContext {
     pub undefined: Vec<String>,
     /// Layouts and components leave optional values out on purpose, so only the page's own text is watched.
     pub watch_undefined: bool,
+    pub base_path: String,
+    pub trailing_slash: String,
+    pub wasm: Arc<Vec<BuiltWasm>>,
+    /// Ids given to built-in components on this page, and the number of the last one that Click chose.
+    pub ids: HashSet<String>,
+    pub id_count: usize,
+    /// Mistakes in the use of built-in components; each fails the build.
+    pub problems: Vec<String>,
+    /// Elements that a `<ClickFilter>` filters.
+    pub filter_targets: Vec<String>,
+    /// The page needs Click's script for `persist`, or the one for `<ClickWasm>` with these links.
+    pub persist: bool,
+    pub binder: bool,
+    pub head_links: Vec<String>,
 }
 
 impl RenderContext {
+    pub fn new(project_dir: &str, src_dir: &str) -> RenderContext {
+        RenderContext {
+            project_dir: project_dir.to_string(),
+            src_dir: src_dir.to_string(),
+            components: HashMap::new(),
+            layouts: HashMap::new(),
+            collected_styles: Vec::new(),
+            style_hashes: Vec::new(),
+            undefined: Vec::new(),
+            watch_undefined: true,
+            base_path: String::new(),
+            trailing_slash: "always".to_string(),
+            wasm: Arc::new(Vec::new()),
+            ids: HashSet::new(),
+            id_count: 0,
+            problems: Vec::new(),
+            filter_targets: Vec::new(),
+            persist: false,
+            binder: false,
+            head_links: Vec::new(),
+        }
+    }
+
     pub fn add_style(&mut self, css: &str) {
         let trimmed = css.trim();
         if trimmed.is_empty() {
@@ -492,12 +531,13 @@ fn value_to_string(v: &serde_json::Value) -> String {
     }
 }
 
+/// Text without the control characters that Click uses for sealed values and component markers.
+fn without_marks(s: &str) -> String {
+    if s.contains(|c: char| ('\u{1}'..='\u{5}').contains(&c)) { s.replace(|c: char| ('\u{1}'..='\u{5}').contains(&c), "") } else { s.to_string() }
+}
+
 pub fn seal(s: &str) -> String {
-    let clean = if s.contains('\u{1}') || s.contains('\u{2}') {
-        s.replace('\u{1}', "").replace('\u{2}', "")
-    } else {
-        s.to_string()
-    };
+    let clean = without_marks(s);
     if !clean.contains('{') && !clean.contains('<') {
         return clean;
     }
@@ -778,7 +818,7 @@ fn extract_named_slots(children_html: &str) -> (String, HashMap<String, String>)
     (default_out, named)
 }
 
-fn find_gt_quoted(s: &str) -> Option<usize> {
+pub fn find_gt_quoted(s: &str) -> Option<usize> {
     let b = s.as_bytes();
     let mut i = 0usize;
     let mut q: u8 = 0;
@@ -796,7 +836,7 @@ fn find_gt_quoted(s: &str) -> Option<usize> {
     None
 }
 
-fn find_balanced_html_close(after: &str, tag_name: &str) -> Option<usize> {
+pub fn find_balanced_html_close(after: &str, tag_name: &str) -> Option<usize> {
     let lower = after.to_ascii_lowercase();
     let tlow = tag_name.to_ascii_lowercase();
     let open_p = format!("<{}", tlow);
@@ -918,29 +958,13 @@ fn expand_components(
 
                     let props = parse_component_props(attr_str.as_str(), scope);
 
-                    // Built-in Click Zero-JS Primitives
-                    if tag_name == "ClickScrollProgress" {
-                        ctx.add_style(SCROLL_PROGRESS_CSS);
-                        out.push_str("<div class=\"click-scroll-progress\" aria-hidden=\"true\"></div>");
-                        i += total_len;
-                        continue;
-                    }
-                    if tag_name == "ClickA11yDialog" {
-                        ctx.add_style(A11Y_DIALOG_CSS);
-                        out.push_str(A11Y_DIALOG_HTML);
-                        i += total_len;
-                        continue;
-                    }
-                    if tag_name == "ClickJsonLd" {
-                        if let Some(data_val) = props.get("data") {
-                            let raw_json = data_val.to_string();
-                            let safe = security::escape_json_ld(raw_json.as_str());
-                            out.push_str("<script type=\"application/ld+json\">");
-                            out.push_str(seal(safe.as_str()).as_str());
-                            out.push_str("</script>");
+                    // Built-in components. Newer names give way to a site component of the same name.
+                    if matches!(tag_name.as_str(), "ClickScrollProgress" | "ClickA11yDialog" | "ClickJsonLd") || !ctx.components.contains_key(&tag_name) {
+                        if let Some(html) = crate::primitives::render(ctx, &tag_name, &props, &rendered_children) {
+                            out.push_str(html.as_str());
+                            i += total_len;
+                            continue;
                         }
-                        i += total_len;
-                        continue;
                     }
 
                     // User component in src/components/<Name>.click
@@ -1466,59 +1490,3 @@ pub fn render_markdown(md: &str) -> String {
     close_lists(&mut in_ul, &mut in_ol, &mut out);
     out
 }
-
-// Built-in Click Zero-JS CSS Scroll Progress primitive (0 B JavaScript)
-const SCROLL_PROGRESS_CSS: &str = "
-.click-scroll-progress{position:fixed;top:0;left:0;right:0;height:2px;z-index:100;background:linear-gradient(90deg,#60a5fa,#a78bfa,#38bdf8);transform-origin:0 50%;transform:scaleX(0);pointer-events:none}
-@supports (animation-timeline: scroll()){
-  .click-scroll-progress{animation:click-scroll-grow linear both;animation-timeline:scroll(root)}
-  @keyframes click-scroll-grow{from{transform:scaleX(0)}to{transform:scaleX(1)}}
-}
-@media (prefers-reduced-motion:reduce){.click-scroll-progress{display:none}}
-";
-
-// Built-in Click Zero-JS WCAG 2.1 AA Accessibility Options Dialog (Popover API + pure CSS :has(), 0 B JavaScript!)
-// Includes @supports fallback for Safari <17 / Firefox <125 / Chrome <114, 44px touch targets, and Windows High Contrast.
-const A11Y_DIALOG_CSS: &str = "
-@supports not selector(:popover-open){[popover]{display:none!important}}
-.click-a11y-popover{position:fixed;inset:auto 1.25rem 1.25rem auto;margin:0;max-width:22rem;width:calc(100vw - 2.5rem);background:#0c1118;color:#f4f7fb;border:1px solid rgba(255,255,255,.16);border-radius:14px;padding:1.25rem;box-shadow:0 24px 64px rgba(0,0,0,.65);z-index:200}
-.click-a11y-popover::backdrop{background:rgba(0,0,0,.55)}
-.click-a11y-head{display:flex;align-items:center;justify-content:space-between;gap:1rem;margin-bottom:.85rem}
-.click-a11y-title{font-size:1rem;font-weight:600;margin:0;color:#fff}
-.click-a11y-close{background:rgba(255,255,255,.08);color:#fff;border:1px solid rgba(255,255,255,.16);border-radius:8px;padding:.5rem .85rem;min-height:44px;min-width:44px;font-size:.875rem;cursor:pointer}
-.click-a11y-close:hover,.click-a11y-close:focus-visible{background:rgba(255,255,255,.18);outline:2px solid #60a5fa;outline-offset:2px}
-.click-a11y-list{display:grid;gap:.6rem}
-.click-a11y-opt{display:flex;align-items:center;justify-content:space-between;gap:.75rem;padding:.65rem .75rem;min-height:44px;border-radius:10px;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.08);font-size:.9rem;cursor:pointer}
-.click-a11y-opt input{width:1.25rem;height:1.25rem;accent-color:#60a5fa}
-.click-a11y-foot{margin-top:.85rem;display:flex;align-items:center;justify-content:space-between;gap:.75rem;font-size:.85rem;color:rgba(244,247,251,.72)}
-.click-a11y-foot a{color:#93c5fd;text-decoration:underline;min-height:44px;display:inline-flex;align-items:center}
-.click-a11y-reset{background:none;border:none;color:#93c5fd;text-decoration:underline;cursor:pointer;font-size:.85rem;padding:.5rem .25rem;min-height:44px}
-@media (forced-colors:active){.click-a11y-popover,.click-a11y-opt,.click-a11y-close{border:2px solid CanvasText}.click-a11y-close:focus-visible,.click-a11y-reset:focus-visible{outline:2px solid Highlight}}
-@supports selector(:has(*)){
-  html:has(#click-a11y-text:checked){font-size:118%}
-  html:has(#click-a11y-contrast:checked){filter:contrast(1.22)}
-  html:has(#click-a11y-motion:checked) *,html:has(#click-a11y-motion:checked) *::before,html:has(#click-a11y-motion:checked) *::after{animation-duration:.001ms!important;animation-iteration-count:1!important;transition-duration:.001ms!important;scroll-behavior:auto!important}
-  html:has(#click-a11y-links:checked) a{text-decoration:underline!important;text-underline-offset:3px!important}
-  html:has(#click-a11y-spacing:checked) body{letter-spacing:.035em;word-spacing:.08em;line-height:1.8}
-}
-";
-
-const A11Y_DIALOG_HTML: &str = "
-<div id=\"click-a11y-dialog\" popover class=\"click-a11y-popover\" role=\"dialog\" aria-labelledby=\"click-a11y-heading\">
-  <div class=\"click-a11y-head\">
-    <h2 id=\"click-a11y-heading\" class=\"click-a11y-title\">Accessibility Options</h2>
-    <button type=\"button\" popovertarget=\"click-a11y-dialog\" popovertargetaction=\"hide\" class=\"click-a11y-close\">Close</button>
-  </div>
-  <form class=\"click-a11y-list\" action=\"#\" method=\"get\">
-    <label class=\"click-a11y-opt\"><span>Larger text</span><input type=\"checkbox\" id=\"click-a11y-text\"></label>
-    <label class=\"click-a11y-opt\"><span>High contrast</span><input type=\"checkbox\" id=\"click-a11y-contrast\"></label>
-    <label class=\"click-a11y-opt\"><span>Reduce motion</span><input type=\"checkbox\" id=\"click-a11y-motion\"></label>
-    <label class=\"click-a11y-opt\"><span>Underline all links</span><input type=\"checkbox\" id=\"click-a11y-links\"></label>
-    <label class=\"click-a11y-opt\"><span>Readable spacing</span><input type=\"checkbox\" id=\"click-a11y-spacing\"></label>
-    <div class=\"click-a11y-foot\">
-      <a href=\"/accessibility/\">Accessibility Statement</a>
-      <button type=\"reset\" class=\"click-a11y-reset\">Reset defaults</button>
-    </div>
-  </form>
-</div>
-";

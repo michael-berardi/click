@@ -3,6 +3,17 @@
 use std::collections::{HashMap, HashSet};
 use crate::security;
 
+/// One module of the `[wasm]` table, compiled from Clack to WebAssembly by `click build`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WasmModule {
+    pub name: String,
+    pub src: String,
+    /// "full" or "numeric".
+    pub mode: String,
+    /// Also write the loader as `/_click/<name>.mjs`, for scripts that import it by name.
+    pub alias: bool,
+}
+
 #[derive(Clone)]
 pub struct SiteConfig {
     pub name: String,
@@ -33,6 +44,13 @@ pub struct SiteConfig {
     pub minify: bool,
     pub precompress: bool,
     pub iw10_budget_bytes: usize,
+    /// Largest uncompressed JavaScript of one page; None means no limit.
+    pub js_budget_bytes: Option<usize>,
+    pub wasm_modules: Vec<WasmModule>,
+    /// Scripts that Click itself wrote in this build, as page URLs. Only the build and the server set it.
+    pub generated_scripts: Vec<String>,
+    /// The output loads one of Click's own scripts, so the policy needs `'self'`.
+    pub own_scripts: bool,
     pub csp_extra_img: String,
     pub csp_extra_font: String,
     pub csp_extra_style: String,
@@ -76,6 +94,10 @@ impl SiteConfig {
             minify: true,
             precompress: true,
             iw10_budget_bytes: 14600,
+            js_budget_bytes: None,
+            wasm_modules: Vec::new(),
+            generated_scripts: Vec::new(),
+            own_scripts: false,
             csp_extra_img: String::new(),
             csp_extra_font: String::new(),
             csp_extra_style: String::new(),
@@ -288,6 +310,41 @@ pub fn validate_rel_dir(label: &str, dir: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `calc = "src/client/calc.cl"` or `calc = { src = "src/client/calc.cl", mode = "numeric", alias = false }`.
+fn parse_wasm_module(name: &str, raw: &str) -> Result<WasmModule, String> {
+    let safe = name.len() <= 64 && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'));
+    if !safe { return Err(format!("[wasm] module name '{}' must be lowercase letters, digits, '-' or '_' and start with a letter", name)); }
+    if name == "style" || name.starts_with("click-") { return Err(format!("[wasm] module name '{}' is reserved for Click's own files", name)); }
+    let mut m = WasmModule { name: name.to_string(), src: String::new(), mode: "full".to_string(), alias: true };
+    let raw = raw.trim();
+    if let Some(inner) = raw.strip_prefix('{') {
+        let Some(inner) = inner.strip_suffix('}') else { return Err(format!("[wasm] {}: the table must close with '}}' on the same line", name)); };
+        let mut seen: Vec<String> = Vec::new();
+        for part in inner.split(',') {
+            if part.trim().is_empty() { continue; }
+            let Some((k, v)) = part.split_once('=') else { return Err(format!("[wasm] {}: '{}' is no key = value", name, part.trim())); };
+            let (k, v) = (k.trim().to_string(), unquote(v)?);
+            if seen.contains(&k) { return Err(format!("[wasm] {}: '{}' is there twice", name, k)); }
+            match k.as_str() {
+                "src" => m.src = v,
+                "mode" if v == "full" || v == "numeric" => m.mode = v,
+                "mode" => return Err(format!("[wasm] {}: mode must be \"full\" or \"numeric\", got '{}'", name, v)),
+                "alias" if v == "true" || v == "false" => m.alias = v == "true",
+                "alias" => return Err(format!("[wasm] {}: alias expects true or false, got '{}'", name, v)),
+                _ => return Err(format!("[wasm] {}: unknown key '{}' (src, mode, alias)", name, k)),
+            }
+            seen.push(k);
+        }
+    } else {
+        m.src = unquote(raw)?;
+    }
+    if m.src.is_empty() { return Err(format!("[wasm] {}: src is missing", name)); }
+    validate_rel_dir(&format!("wasm.{}", name), &m.src).map_err(|e| e.trim_start_matches("click.toml: ").to_string())?;
+    if !m.src.ends_with(".cl") && !m.src.ends_with(".clack") { return Err(format!("[wasm] {}: '{}' must be a .cl or .clack file", name, m.src)); }
+    Ok(m)
+}
+
 pub fn load_config_checked(project_dir: &str) -> Result<SiteConfig, String> {
     let mut cfg = SiteConfig::defaults();
     let path = format!("{}/click.toml", project_dir);
@@ -390,6 +447,15 @@ pub fn load_config_checked(project_dir: &str) -> Result<SiteConfig, String> {
             "build.iw10_budget_bytes" => {
                 cfg.iw10_budget_bytes = val.parse::<usize>()
                     .map_err(|_| format!("click.toml:{}: invalid integer for iw10_budget_bytes", ln + 1))?;
+            }
+            "build.js_budget_bytes" => {
+                cfg.js_budget_bytes = Some(val.parse::<usize>()
+                    .map_err(|_| format!("click.toml:{}: invalid integer for js_budget_bytes", ln + 1))?);
+            }
+            _ if section == "wasm" => {
+                let name = unquote(key).map_err(|e| format!("click.toml:{}: {}", ln + 1, e))?;
+                let module = parse_wasm_module(&name, &val_str).map_err(|e| format!("click.toml:{}: {}", ln + 1, e))?;
+                cfg.wasm_modules.push(module);
             }
             "build.sitemap" => cfg.generate_sitemap = parse_bool(val.as_str())?,
             "build.robots" => cfg.generate_robots = parse_bool(val.as_str())?,
