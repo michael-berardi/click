@@ -1,8 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.8.1 (2026-12-29)
 
 - **New warning `webkit-focusout-close`**: a menu that closes on `focusout` or `onBlur` with `!el.contains(e.relatedTarget)` loses clicks in Safari. Safari does not focus a clicked button or link, so `relatedTarget` is `null`, the menu closes on mousedown, and the click hits nothing. Write `if (e.relatedTarget && !el.contains(e.relatedTarget)) close()` and close on outside clicks with a `pointerdown` listener on the document. Minified and compiled React scripts are checked too. `--strict` builds fail on it.
+- Built pages are unchanged from 0.8.0. A site that passes the new check does not need a new deploy.
 
 ## 0.8.0 (2026-12-29)
 
