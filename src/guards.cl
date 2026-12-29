@@ -18,7 +18,7 @@ fn read_lossy(path: &str) -> Result<String, String> {
     std::fs::read(path).map(|b| String::from_utf8_lossy(&b).to_string()).map_err(|e| format!("read {}: {}", path, e))
 }
 
-fn is_ident(b: u8) -> bool {
+pub fn is_ident(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
 }
 
@@ -36,7 +36,12 @@ fn regex_can_start(out: &[u8]) -> bool {
 
 /// JavaScript or TypeScript without comments, regex bodies, and prose strings. Strings that are a single
 /// identifier stay, so `"redirect": "error"` is still readable. Line breaks are kept for line numbers.
-pub fn js_code(src: &str) -> String {
+pub fn js_code(src: &str) -> String { code_of(src, false) }
+
+/// `js_code` that also keeps strings such as "aria-expanded".
+pub fn js_code_with_dashes(src: &str) -> String { code_of(src, true) }
+
+fn code_of(src: &str, dashes: bool) -> String {
     let b = src.as_bytes();
     let n = b.len();
     let mut out: Vec<u8> = Vec::with_capacity(n);
@@ -98,14 +103,14 @@ pub fn js_code(src: &str) -> String {
             }
             let end = j.min(n);
             out.push(c);
-            if end - start <= 24 && b[start..end].iter().all(|x| is_ident(*x)) { out.extend_from_slice(&b[start..end]); }
+            if end - start <= 24 && b[start..end].iter().all(|x| is_ident(*x) || (dashes && *x == b'-')) { out.extend_from_slice(&b[start..end]); }
             if end < n && b[end] == c { out.push(c); i = end + 1; } else { i = end; }
             continue;
         }
         if c == b'`' {
             // `error` is the same value as "error"
             let mut j = i + 1;
-            while j < n && b[j] != b'$' && is_ident(b[j]) { j += 1; }
+            while j < n && b[j] != b'$' && (is_ident(b[j]) || (dashes && b[j] == b'-')) { j += 1; }
             if j < n && b[j] == b'`' && j - i <= 25 { out.extend_from_slice(&b[i..=j]); i = j + 1; continue; }
             in_template = true;
         }
@@ -142,7 +147,7 @@ fn word_offsets(code: &str, word: &str) -> Vec<usize> {
     found
 }
 
-fn line_of(code: &str, at: usize) -> usize {
+pub fn line_of(code: &str, at: usize) -> usize {
     code.as_bytes()[..at].iter().filter(|c| **c == b'\n').count() + 1
 }
 
@@ -503,6 +508,9 @@ pub fn run(project_dir: &str, staging: &str, cfg: &SiteConfig, manifest_csp: Opt
             if security::live_scripts(&html).iter().any(|(_, s)| turnstile_ready_line(s).is_some()) {
                 findings.push(warn("turnstile-ready", turnstile_message(&format!("/{} inline script", rel))));
             }
+            if security::live_scripts(&html).iter().any(|(_, s)| crate::focusout::unguarded_close_line(s).is_some()) {
+                findings.push(focusout_finding(&format!("/{} inline script", rel)));
+            }
             pages.push((rel.clone(), html));
         } else if has_ext(rel, &["js", "mjs"]) {
             let js = read_lossy(&path)?;
@@ -510,6 +518,7 @@ pub fn run(project_dir: &str, staging: &str, cfg: &SiteConfig, manifest_csp: Opt
             if let Some(line) = turnstile_ready_line(&js) {
                 findings.push(warn("turnstile-ready", turnstile_message(&format!("/{}:{}", rel, line))));
             }
+            if let Some(line) = crate::focusout::unguarded_close_line(&js) { findings.push(focusout_finding(&format!("/{}:{}", rel, line))); }
             if rel == "_worker.js" || rel.starts_with("_worker.js/") {
                 if let Some(line) = redirect_error_line(&js) { findings.push(redirect_finding(&format!("/{}:{}", rel, line))); }
             }
@@ -699,6 +708,10 @@ pub fn asset_sizes(project_dir: &str, staging: &str, deploy_target: &str) -> Res
 
 fn turnstile_message(place: &str) -> String {
     format!("{}: turnstile.ready() throws when api.js loads with async or defer (Turnstile error 3857); use ?onload=callback or the script's load event", place)
+}
+
+fn focusout_finding(place: &str) -> AuditFinding {
+    warn("webkit-focusout-close", format!("{}: a focusout or blur handler closes its menu when relatedTarget is null. Safari does not focus a clicked button or link, so mousedown closes the menu before the click arrives and the click is lost. Use if (e.relatedTarget && !el.contains(e.relatedTarget)) close(), and close on outside clicks with document.addEventListener(\"pointerdown\", e => {{ if (!el.contains(e.target)) close() }})", place))
 }
 
 fn redirect_finding(place: &str) -> AuditFinding {

@@ -33,6 +33,7 @@ Every build and check inspects the staged output and Worker source. `--strict` t
 | `undefined-value` | A page uses `{name}` and nothing defines it, so it renders as nothing. Write `{{name}}` for literal braces. Layouts and components may leave values out |
 | `not-found-canonical` | A `404.html` page declares a canonical URL, `hreflang` alternates or `og:url` |
 | `turnstile-ready` | A script calls `turnstile.ready(`, which fails when `api.js` loads with `async` or `defer` |
+| `webkit-focusout-close` | A `focusout` or `onBlur` handler closes its menu when `relatedTarget` is `null`. Safari sends that on mousedown for a clicked button or link, so the menu is gone before the click. A close inside `setTimeout`, and handlers that only pause or hold something, are not reported |
 | `worker-redirect-error` | `src/worker.*`, `src/worker/`, `src/edge/`, `worker/`, `functions/`, or `_worker.js` sets `redirect: "error"` |
 | `forbid-ga` | `security.forbid_ga = true` and the output mentions Google Analytics or Tag Manager |
 | `primitive-structure` | Error. A built-in component lacks its label, repeats an id, stands outside its parent, or names something that is not there |

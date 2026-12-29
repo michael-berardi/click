@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **New warning `webkit-focusout-close`**: a menu that closes on `focusout` or `onBlur` with `!el.contains(e.relatedTarget)` loses clicks in Safari. Safari does not focus a clicked button or link, so `relatedTarget` is `null`, the menu closes on mousedown, and the click hits nothing. Write `if (e.relatedTarget && !el.contains(e.relatedTarget)) close()` and close on outside clicks with a `pointerdown` listener on the document. Minified and compiled React scripts are checked too. `--strict` builds fail on it.
+
 ## 0.8.0 (2026-12-29)
 
 - **Components without JavaScript**: tabs, accordion, dialog, menu, disclosure, filter, tip, theme switch, carousel, table of contents and form field. See `docs/PRIMITIVES.md`.

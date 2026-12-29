@@ -5,6 +5,7 @@ mod builder;
 mod compress;
 mod config;
 mod css_purge;
+mod focusout;
 mod guards;
 mod minify;
 mod port;
@@ -4027,5 +4028,71 @@ fn test_v080_guards_js_budget_replaceable_and_duplicates() {
     assert_eq!(duplicate(), "");
     put(&format!("{}/public/b.js", dir), &format!("two();{}", shared));
     assert!(duplicate().starts_with("info /a.js and /b.js contain the same"), "{}", duplicate());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v081_guard_webkit_focusout_close() {
+    let hit = |js: &str| focusout::unguarded_close_line(js).is_some();
+    for bad in [
+        // As written
+        "const close = () => menu.removeAttribute('open');\nel.addEventListener('focusout', (e) => {\n  if (!el.contains(e.relatedTarget)) close();\n});",
+        "function toggle(open) { b.setAttribute(\"aria-expanded\", String(open)); }\nel.addEventListener(\"focusout\", function (event) { if (!el.contains(event.relatedTarget)) { toggle(false); } });",
+        "el.addEventListener('focusout', (e) => { const next = e.relatedTarget; if (!next || !el.contains(next)) closeMenu(); })",
+        "el.addEventListener('focusout', (e) => { const next = e.relatedTarget\n if (next && el.contains(next)) return\n closeMenu()\n})",
+        "el.addEventListener('focusout', ({ relatedTarget }) => { if (!el.contains(relatedTarget)) panel.hidden = true; })",
+        "el.addEventListener('focusout', ({ relatedTarget: to }) => { const inside = el.contains(to); if (!inside) panel.classList.remove('is-open'); })",
+        "el.addEventListener('focusout', (e) => { if (menu.open && !menu.contains(e.relatedTarget)) menu.open = false; })",
+        "el.addEventListener('focusout', (e) => { if (!(e.relatedTarget instanceof Node) || !el.contains(e.relatedTarget)) close(); })",
+        "el.addEventListener('focusout', (e) => { if (e.relatedTarget === null || !el.contains(e.relatedTarget)) close(); })",
+        "el.onfocusout = (e) => { if (!el.contains(e.relatedTarget)) close(); };",
+        "function onOut(e) { if (!el.contains(e.relatedTarget)) close(); }\nel.addEventListener('focusout', onOut);",
+        "$(el).on('focusout', '.menu', function (e) { if (!this.contains(e.relatedTarget)) hideMenu(); })",
+        "class M { onOut = (e) => { if (!this.el.contains(e.relatedTarget)) this.close(); }; go() { this.el.addEventListener('focusout', this.onOut); } }",
+        // Minified
+        "function k(e){b.setAttribute(\"aria-expanded\",String(e))}x.addEventListener(\"focusout\",e=>{x.contains(e.relatedTarget)||k(!1)});",
+        "let f=()=>t.removeAttribute(\"open\");e.addEventListener(\"focusout\",p=>{let g=p.relatedTarget;(!g||!e.contains(g))&&f()});",
+        "x.onfocusout=e=>{x.contains(e.relatedTarget)||(m.hidden=!0)};",
+        "x.addEventListener(`focusout`,e=>{!x.contains(e.relatedTarget)&&m.classList.remove(`open`)})",
+        "function k(e){b.setAttribute(`aria-expanded`,String(e))}x.addEventListener(`focusout`,e=>{x.contains(e.relatedTarget)||k(!1)});",
+        // React, compiled
+        "function M(){let[d,g]=useState(!1);return j(\"div\",{className:\"a\",onBlur:n=>{n.currentTarget.contains(n.relatedTarget)||g(!1)},children:d})}",
+        "function M(){const [open, setOpen] = useState(false);return j('div',{onBlur:(e)=>{ if (!e.currentTarget.contains(e.relatedTarget)) setOpen(false); }})}",
+        "function M(){let[a,r]=u(!1),o=(0,c.useCallback)(e=>{e.currentTarget.contains(e.relatedTarget)||r(!1)},[]);return j(\"div\",{onBlur:o})}",
+        "function M({onClose:t}){return j(\"div\",{onBlur:e=>{e.currentTarget.contains(e.relatedTarget)||t()}})}",
+    ] { assert!(hit(bad), "{}", bad); }
+    for ok in [
+        "el.addEventListener('focusout', (e) => { if (e.relatedTarget && !el.contains(e.relatedTarget)) close(); })",
+        "el.addEventListener('focusout', (e) => { const next = e.relatedTarget; if (next && !el.contains(next)) close(); })",
+        "el.addEventListener('focusout', (e) => { if (!e.relatedTarget) return; if (!el.contains(e.relatedTarget)) close(); })",
+        "el.addEventListener('focusout', (e) => { const next = e.relatedTarget\n if (!next) return\n if (!el.contains(next)) close()\n})",
+        "el.addEventListener('focusout', (e) => { if (e.relatedTarget === null) return; if (!el.contains(e.relatedTarget)) close(); })",
+        "el.addEventListener('focusout', (e) => { if (e.relatedTarget instanceof Node && !el.contains(e.relatedTarget)) close(); })",
+        "el.addEventListener('focusout', (e) => { if (menu.open && e.relatedTarget && !menu.contains(e.relatedTarget)) menu.open = false; })",
+        "el.addEventListener('focusout', (e) => { held = el.contains(e.relatedTarget); })",
+        "el.addEventListener('focusout', (e) => { if (!el.contains(e.relatedTarget)) { paused = false; resume(); } })",
+        "el.addEventListener('focusout', (e) => { if (!el.contains(e.relatedTarget)) setTimeout(close, 150); })",
+        "el.addEventListener('focusout', () => { setTimeout(() => { if (!el.contains(document.activeElement)) close(); }, 0); })",
+        "el.addEventListener('pointerout', (e) => { if (!el.contains(e.relatedTarget)) close(); }); el.addEventListener('focusout', () => save());",
+        "// el.addEventListener('focusout', (e) => { if (!el.contains(e.relatedTarget)) close(); })",
+        "function s(){c.removeAttribute(\"data-previewing\")}d.addEventListener(\"focusout\",e=>{let t=e.relatedTarget;t&&c.contains(t)||s()})",
+        "e?.addEventListener(\"focusout\",n=>{n.relatedTarget&&!e.contains(n.relatedTarget)&&t(!1)})",
+        "x.addEventListener(\"focusout\",r=>{(!(r.relatedTarget instanceof Node)||!x.contains(r.relatedTarget))&&setTimeout(n,150)})",
+        "a.addEventListener(\"focusout\",l=>{y=a.contains(l.relatedTarget)})",
+        "x.addEventListener(\"focusout\",e=>{!e.relatedTarget||x.contains(e.relatedTarget)||k(!1)})",
+        "function M(){let[d,g]=useState(!1);return j(\"div\",{onBlur:n=>{n.relatedTarget&&!n.currentTarget.contains(n.relatedTarget)&&g(!1)}})}",
+        "function M(){let[d,g]=useState(!1);return j(\"div\",{onBlur:()=>g(!1),onPointerOut:n=>{n.currentTarget.contains(n.relatedTarget)||g(!1)}})}",
+        "",
+        "focusout relatedTarget .contains ((({[",
+    ] { assert!(!hit(ok), "{}", ok); }
+    let dir = guard_site("click-v081-focusout", "allow_unsafe_scripts = true\n", "");
+    put(&format!("{}/public/menu.js", dir), "const close = () => m.removeAttribute('open');\n\nel.addEventListener('focusout', (e) => {\n  if (!el.contains(e.relatedTarget)) close();\n});\n");
+    let error = strict_error(&dir, "");
+    assert!(error.contains("[webkit-focusout-close] /menu.js:4") && error.contains("if (e.relatedTarget && !el.contains(e.relatedTarget)) close()") && error.contains("pointerdown"), "{}", error);
+    assert!(builder::build_site(&dir, true).unwrap().findings.iter().any(|f| f.rule == "webkit-focusout-close" && f.severity == "warn"));
+    put(&format!("{}/public/menu.js", dir), "el.addEventListener('focusout', (e) => { if (e.relatedTarget && !el.contains(e.relatedTarget)) close(); });\n");
+    assert_eq!(strict_error(&dir, ""), "");
+    put(&format!("{}/public/p.html", dir), &page_with("", "<script>x.addEventListener('focusout',e=>{x.contains(e.relatedTarget)||close()})</script>"));
+    assert!(strict_error(&dir, "").contains("[webkit-focusout-close] /p.html inline script"));
     let _ = std::fs::remove_dir_all(&dir);
 }
