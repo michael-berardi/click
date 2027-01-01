@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.3 (2027-01-01)
+
+- Rebuilt on Clack 0.10.13 (fixing borrowed-view use-after-free in `splitn`/`rsplitn` and view-returning calls). Updated the source-build Clack version note in README.md.
+
 ## 0.8.2 (2026-12-29)
 
 - Rebuilt on Clack 0.10.12. Updated the source-build Clack version note in README.md.
