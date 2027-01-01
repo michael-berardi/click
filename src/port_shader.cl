@@ -11,8 +11,32 @@
 //   5. True 30-frame forward crossfade loop (tail-to-head blend, zero reverse ping-pong) for single-scene canvases
 //   6. Full `prefers-reduced-motion: reduce` static fallback, symlink rejection, UTF-8 safety, and zero `<canvas>` residue.
 
+use std::io::Write;
 use std::process::Command;
 use crate::port_render;
+
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
+const O_NOFOLLOW_FLAG: i32 = 0x0100;
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "m68k")))]
+const O_NOFOLLOW_FLAG: i32 = 0o100000;
+#[cfg(all(target_os = "linux", not(any(target_arch = "aarch64", target_arch = "arm", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "m68k"))))]
+const O_NOFOLLOW_FLAG: i32 = 0o400000;
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly", target_os = "linux"))))]
+const O_NOFOLLOW_FLAG: i32 = 0;
+
+pub(crate) fn is_safe_tool_path(p: &str) -> bool {
+    if p.is_empty() || p.starts_with('-') || p.contains('\0') {
+        return false;
+    }
+    if p.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    #[cfg(unix)]
+    if !p.starts_with('/') || p.contains(':') {
+        return false;
+    }
+    true
+}
 
 #[derive(Clone)]
 pub struct ShaderBand {
@@ -349,11 +373,16 @@ pub fn strip_stage_canvas(html: &str, stage_cls: &str) -> String {
 }
 
 fn decode_png_rgb24(png_path: &str, w: usize, h: usize) -> Option<Vec<u8>> {
+    let clean_png = port_render::strip_windows_verbatim_prefix(png_path);
+    if !is_safe_tool_path(clean_png.as_str()) {
+        return None;
+    }
+    let in_uri = format!("file:{}", clean_png);
     let mut cmd = Command::new("ffmpeg");
     let scale = format!("scale={}:{}:flags=bilinear", w, h);
     cmd.args([
         "-v", "error",
-        "-i", png_path,
+        "-i", in_uri.as_str(),
         "-vf", scale.as_str(),
         "-f", "rawvideo",
         "-pix_fmt", "rgb24",
@@ -371,9 +400,16 @@ fn decode_png_rgb24(png_path: &str, w: usize, h: usize) -> Option<Vec<u8>> {
 }
 
 fn encode_raw_to_png(raw: &[u8], pix_fmt: &str, w: usize, h: usize, tmp_raw: &str, out_png: &str) -> bool {
-    if std::fs::write(tmp_raw, raw).is_err() {
+    let clean_raw = port_render::strip_windows_verbatim_prefix(tmp_raw);
+    let clean_png = port_render::strip_windows_verbatim_prefix(out_png);
+    if !is_safe_tool_path(clean_raw.as_str()) || !is_safe_tool_path(clean_png.as_str()) {
         return false;
     }
+    if std::fs::write(clean_raw.as_str(), raw).is_err() {
+        return false;
+    }
+    let in_uri = format!("file:{}", clean_raw);
+    let out_uri = format!("file:{}", clean_png);
     let size_arg = format!("{}x{}", w, h);
     let mut cmd = Command::new("ffmpeg");
     cmd.args([
@@ -381,9 +417,9 @@ fn encode_raw_to_png(raw: &[u8], pix_fmt: &str, w: usize, h: usize, tmp_raw: &st
         "-f", "rawvideo",
         "-pix_fmt", pix_fmt,
         "-s", size_arg.as_str(),
-        "-i", tmp_raw,
+        "-i", in_uri.as_str(),
         "-frames:v", "1",
-        out_png,
+        out_uri.as_str(),
     ]);
     let ok = port_render::run_cmd_timeout(cmd, 15).map(|o| o.status.success()).unwrap_or(false);
     let _ = std::fs::remove_file(tmp_raw);
@@ -1000,7 +1036,16 @@ fn publish_stage_media(tmp_file: &str, out_dir: &str, ext: &str) -> Option<Strin
     if check_no_symlink_ancestors(out_dir, rel.as_str()).is_err() {
         return None;
     }
-    std::fs::write(&format!("{}/{}", out_dir, rel), &bytes).ok()?;
+    let dest = format!("{}/{}", out_dir.trim_end_matches('/'), rel);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(O_NOFOLLOW_FLAG);
+    }
+    let mut f = opts.open(dest.as_str()).ok()?;
+    f.write_all(&bytes).ok()?;
     Some(format!("/_click/{}", name))
 }
 
@@ -1030,35 +1075,149 @@ fn prune_stale_stage_media(stage_dir: &str, keep: &[String]) {
     }
 }
 
-/// Folders that may hold a global `playwright`: every NODE_PATH entry (split with the platform's
-/// separator), then the usual global npm folders of macOS, Linux, and Windows.
-fn node_module_dirs() -> Vec<String> {
+fn is_under_shared_tmp(canon: &str) -> bool {
+    let low = port_render::strip_windows_verbatim_prefix(canon);
+    if low == "/tmp" || low.starts_with("/tmp/")
+        || low == "/private/tmp" || low.starts_with("/private/tmp/")
+        || low == "/var/tmp" || low.starts_with("/var/tmp/")
+        || low == "/private/var/tmp" || low.starts_with("/private/var/tmp/")
+    {
+        return true;
+    }
+    if let Ok(td) = std::fs::canonicalize(std::env::temp_dir()) {
+        let tds = port_render::strip_windows_verbatim_prefix(td.to_string_lossy().as_ref());
+        let td_trim = tds.trim_end_matches('/');
+        if !td_trim.is_empty() && (low == td_trim || low.starts_with(&format!("{}/", td_trim))) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Accept a `node_modules` folder only if it exists, is not under `/tmp` or `$TMPDIR`,
+/// is not a symlink, and is not world-writable on Unix (RT-04).
+fn is_safe_node_module_dir(dir: &str) -> Option<String> {
+    if dir.is_empty() || dir.contains('\0') {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(dir).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if (meta.permissions().mode() & 0o002) != 0 {
+            return None;
+        }
+    }
+    let canon = port_render::strip_windows_verbatim_prefix(std::fs::canonicalize(dir).ok()?.to_string_lossy().as_ref());
+    if is_under_shared_tmp(canon.as_str()) {
+        return None;
+    }
+    Some(canon)
+}
+
+/// Folders that may hold a trusted `playwright`: filtered `NODE_PATH` entries plus trusted user/system npm roots.
+/// Rejects `/tmp`, `$TMPDIR`, symlinks, and world-writable directories (RT-04).
+pub(crate) fn node_module_dirs() -> Vec<String> {
     let mut dirs: Vec<String> = Vec::new();
+    let mut raw_candidates: Vec<String> = Vec::new();
     if let Ok(np) = std::env::var("NODE_PATH") {
         for p in std::env::split_paths(np.as_str()) {
             let d = p.to_string_lossy().to_string();
-            if !d.is_empty() { dirs.push(d); }
+            if !d.is_empty() { raw_candidates.push(d); }
         }
     }
-    let mut candidates: Vec<String> = Vec::new();
     for var in ["HOME", "USERPROFILE"] {
         if let Ok(home) = std::env::var(var) {
-            candidates.push(format!("{}/dev/node_modules", home));
-            candidates.push(format!("{}/node_modules", home));
+            raw_candidates.push(format!("{}/dev/node_modules", home));
+            raw_candidates.push(format!("{}/node_modules", home));
         }
     }
     if let Ok(appdata) = std::env::var("APPDATA") {
-        candidates.push(format!("{}/npm/node_modules", appdata));
+        raw_candidates.push(format!("{}/npm/node_modules", appdata));
     }
     for fixed in ["/opt/homebrew/lib/node_modules", "/usr/local/lib/node_modules", "/usr/lib/node_modules"] {
-        candidates.push(fixed.to_string());
+        raw_candidates.push(fixed.to_string());
     }
-    for c in candidates {
-        if std::path::Path::new(c.as_str()).is_dir() && !dirs.contains(&c) {
-            dirs.push(c);
+    for c in raw_candidates {
+        if let Some(safe) = is_safe_node_module_dir(c.as_str()) {
+            if !dirs.contains(&safe) {
+                dirs.push(safe);
+            }
         }
     }
     dirs
+}
+
+/// Validate a browser binary path (including `CHROME_PATH`): must be an absolute regular executable
+/// not inside `/tmp` and not writable by group or others on Unix (RT-04).
+fn validate_chrome_binary(path: &str) -> Option<String> {
+    if path.is_empty() || path.contains('\0') {
+        return None;
+    }
+    let p = std::path::Path::new(path);
+    if !p.is_absolute() {
+        return None;
+    }
+    let canon = std::fs::canonicalize(p).ok()?;
+    let canon_str = port_render::strip_windows_verbatim_prefix(canon.to_string_lossy().as_ref());
+    if is_under_shared_tmp(canon_str.as_str()) {
+        return None;
+    }
+    let meta = std::fs::metadata(&canon).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        if (mode & 0o111) == 0 || (mode & 0o022) != 0 {
+            return None;
+        }
+    }
+    Some(canon_str)
+}
+
+pub(crate) fn find_safe_chrome_bin() -> String {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Ok(env_bin) = std::env::var("CHROME_PATH") {
+        if !env_bin.trim().is_empty() {
+            candidates.push(env_bin.trim().to_string());
+        }
+    }
+    for fixed in [
+        "/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "/usr/bin/google-chrome",
+        "/usr/bin/google-chrome-stable",
+        "/usr/bin/microsoft-edge",
+        "/snap/bin/chromium",
+    ] {
+        candidates.push(fixed.to_string());
+    }
+    #[cfg(windows)]
+    {
+        for var in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+            if let Ok(r) = std::env::var(var) {
+                candidates.push(format!("{}\\Google\\Chrome\\Application\\chrome.exe", r));
+                candidates.push(format!("{}\\Chromium\\Application\\chrome.exe", r));
+                candidates.push(format!("{}\\Microsoft\\Edge\\Application\\msedge.exe", r));
+            }
+        }
+    }
+    for c in candidates {
+        if let Some(valid) = validate_chrome_binary(c.as_str()) {
+            return valid;
+        }
+    }
+    String::new()
 }
 
 /// Quote a string as a JavaScript literal.
@@ -1067,8 +1226,19 @@ fn js_string(s: &str) -> String {
 }
 
 fn run_stage_probe(js_path: &str, phase: &str, timeout_secs: u64) -> bool {
+    let clean_js = port_render::strip_windows_verbatim_prefix(js_path);
+    if !is_safe_tool_path(clean_js.as_str()) {
+        return false;
+    }
     let mut cmd = Command::new("node");
-    cmd.arg(js_path).arg(phase);
+    cmd.env_remove("NODE_PATH")
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("ALL_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .env_remove("all_proxy");
+    cmd.arg("--").arg(clean_js.as_str()).arg(phase);
     port_render::run_cmd_timeout(cmd, timeout_secs).map(|o| o.status.success()).unwrap_or(false)
 }
 
@@ -1091,6 +1261,17 @@ pub fn capture_and_adapt_shader_stage(url: &str, out_dir: &str, stage_cls: &str)
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return None;
     }
+    let allowed_origin = crate::port::origin_of(url);
+    if allowed_origin.is_empty() {
+        return None;
+    }
+    let (lookup_host, _port, pinned_ip) = crate::port::check_url_for_browser(url, allowed_origin.as_str()).ok()?;
+    let pinned_ip_rule = match pinned_ip {
+        std::net::IpAddr::V4(v4) => v4.to_string(),
+        std::net::IpAddr::V6(v6) => format!("[{}]", v6),
+    };
+    let resolver_rules = format!("MAP {} {}, MAP * ~NOTFOUND", lookup_host, pinned_ip_rule);
+
     if check_no_symlink_ancestors(out_dir, "public/_click").is_err() {
         return None;
     }
@@ -1103,51 +1284,83 @@ pub fn capture_and_adapt_shader_stage(url: &str, out_dir: &str, stage_cls: &str)
     // Removed again on every return path when `scratch` goes out of scope
     let scratch = port_render::create_scratch_dir("click-shader")?;
     let tmp_dir = scratch.path.clone();
+    if !is_safe_tool_path(tmp_dir.as_str()) {
+        return None;
+    }
 
     // Offscreen sandboxed Chromium GPU WebGL2 probe targeting the exact detected fixed stage class!
-    // Phase `probe` takes the few frames that classify the stage; phase `loop` runs only for single-scene
-    // canvases and takes the 30 loop frames, so a scroll-reactive stage never pays for them.
+    // Resolves playwright strictly from vetted non-world-writable directories (NEVER bare require from temp dir),
+    // pins DNS via --host-resolver-rules, and blocks off-origin/non-http(s) requests & redirects (RT-02, RT-04).
     let module_dirs = serde_json::to_string(&node_module_dirs()).unwrap_or_else(|_| "[]".to_string());
+    let safe_chrome = find_safe_chrome_bin();
     let node_script = format!(
-        "const fs=require('fs'),path=require('path');\n\
+        "const fs=require('fs'),os=require('os'),path=require('path');\n\
 const outDir = {};\n\
 const moduleDirs = {};\n\
 const wantedCls = {};\n\
+const allowedOrigin = {};\n\
+const resolverRules = {};\n\
+const safeChromeBin = {};\n\
 const phase = process.argv[2] || 'probe';\n\
+const tmpReal = (() => {{ try {{ return fs.realpathSync(os.tmpdir()); }} catch {{ return os.tmpdir(); }} }})();\n\
+const inSharedTmp = (p) => {{\n\
+  const r = (() => {{ try {{ return fs.realpathSync(p); }} catch {{ return path.resolve(p); }} }})();\n\
+  return r === '/tmp' || r.startsWith('/tmp/') || r === '/private/tmp' || r.startsWith('/private/tmp/') || r === '/var/tmp' || r.startsWith('/var/tmp/') || r === tmpReal || r.startsWith(tmpReal + path.sep);\n\
+}};\n\
 let pw;\n\
 const pwNames = ['playwright', 'playwright-core'];\n\
-for (const p of [...pwNames, ...moduleDirs.flatMap(d => pwNames.map(n => path.join(d, n)))]) {{ try {{ pw=require(p); break; }} catch {{}} }}\n\
+for (const d of moduleDirs) {{\n\
+  if (!d || !path.isAbsolute(d) || inSharedTmp(d)) continue;\n\
+  for (const n of pwNames) {{\n\
+    const cand = path.join(d, n);\n\
+    try {{\n\
+      const resolved = require.resolve(cand);\n\
+      if (inSharedTmp(resolved)) continue;\n\
+      pw = require(resolved);\n\
+      break;\n\
+    }} catch {{}}\n\
+  }}\n\
+  if (pw) break;\n\
+}}\n\
 if (!pw) process.exit(2);\n\
-const env = process.env;\n\
-const winRoots = [env.ProgramFiles, env['ProgramFiles(x86)'], env.LOCALAPPDATA, 'C:\\\\Program Files', 'C:\\\\Program Files (x86)'].filter(Boolean);\n\
-const winBins = process.platform === 'win32' ? [\n\
-  ...winRoots.map(r => path.join(r, 'Google', 'Chrome', 'Application', 'chrome.exe')),\n\
-  ...winRoots.map(r => path.join(r, 'Chromium', 'Application', 'chrome.exe')),\n\
-  ...winRoots.map(r => path.join(r, 'Microsoft', 'Edge', 'Application', 'msedge.exe'))\n\
-] : [];\n\
-const chromeBins = [env.CHROME_PATH, '/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/Applications/Chromium.app/Contents/MacOS/Chromium', '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge', '/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/microsoft-edge', '/snap/bin/chromium', ...winBins].filter(x => x && fs.existsSync(x));\n\
 const angleArg = process.platform === 'darwin' ? '--use-angle=metal' : (process.platform === 'win32' ? '--use-angle=d3d11' : '--use-angle=swiftshader');\n\
-(async()=>{{ const launchOpts = {{headless:true,chromiumSandbox:true,args:['--use-gl=angle',angleArg,'--enable-webgl','--ignore-gpu-blocklist']}}; if (chromeBins[0]) launchOpts.executablePath = chromeBins[0];\n\
+(async()=>{{ const launchOpts = {{headless:true,chromiumSandbox:true,args:['--use-gl=angle',angleArg,'--enable-webgl','--ignore-gpu-blocklist','--proxy-server=direct://','--host-resolver-rules=' + resolverRules]}}; if (safeChromeBin && fs.existsSync(safeChromeBin)) launchOpts.executablePath = safeChromeBin;\n\
 const b=await pw.chromium.launch(launchOpts);\n\
 const ctx=await b.newContext({{viewport:{{width:1280,height:720}},deviceScaleFactor:1,userAgent:'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'}});\n\
+await ctx.route('**/*', async (route) => {{\n\
+  const req = route.request();\n\
+  let u;\n\
+  try {{ u = new URL(req.url()); }} catch {{ return route.abort('blockedbyclient'); }}\n\
+  const isNav = req.isNavigationRequest();\n\
+  if (!isNav && (u.protocol === 'blob:' || (u.protocol === 'data:' && /^data:(image\\/(png|jpeg|webp|avif|gif)|font\\/)/i.test(req.url())))) {{\n\
+    return route.continue();\n\
+  }}\n\
+  if ((u.protocol !== 'http:' && u.protocol !== 'https:') || u.username || u.password || u.origin.toLowerCase() !== allowedOrigin) {{\n\
+    return route.abort('blockedbyclient');\n\
+  }}\n\
+  return route.continue();\n\
+}});\n\
 const page=await ctx.newPage();\n\
 const shot = name => page.screenshot({{path:path.join(outDir,name),type:'png'}});\n\
 await page.goto({},{{waitUntil:'networkidle',timeout:30000}});\n\
+try {{ const finalU = new URL(page.url()); if ((finalU.protocol !== 'http:' && finalU.protocol !== 'https:') || finalU.origin.toLowerCase() !== allowedOrigin) {{ await b.close(); process.exit(4); }} }} catch {{ await b.close(); process.exit(4); }}\n\
 await page.waitForTimeout(2400);\n\
 const stageInfo = await page.evaluate((cls) => {{\n\
+  const qsa = (s) => Array.prototype.slice.call(Document.prototype.querySelectorAll.call(document, s));\n\
   let target = null;\n\
   if (cls) {{\n\
-    target = Array.from(document.querySelectorAll('body *')).find(el => el.classList && el.classList.contains(cls));\n\
+    target = qsa('body *').find(el => el.classList && DOMTokenList.prototype.contains.call(el.classList, cls));\n\
   }}\n\
   if (!target) {{\n\
-    target = Array.from(document.querySelectorAll('body div[aria-hidden=\"true\"]')).find(d => {{\n\
+    target = qsa('body div[aria-hidden=\"true\"]').find(d => {{\n\
       const cs = getComputedStyle(d);\n\
-      return cs.position === 'fixed' && d.querySelector('canvas');\n\
+      return cs.position === 'fixed' && Element.prototype.querySelector.call(d, 'canvas');\n\
     }});\n\
   }}\n\
-  if (!target || !target.querySelector('canvas')) return null;\n\
-  target.setAttribute('data-click-cap-stage','1');\n\
-  return {{ maxScroll: Math.max(0, document.documentElement.scrollHeight - window.innerHeight) }};\n\
+  if (!target || !Element.prototype.querySelector.call(target, 'canvas')) return null;\n\
+  Element.prototype.setAttribute.call(target, 'data-click-cap-stage','1');\n\
+  const mh = Number(document.documentElement.scrollHeight) - Number(window.innerHeight);\n\
+  return {{ maxScroll: Number.isFinite(mh) && mh > 0 ? mh : 0 }};\n\
 }}, wantedCls);\n\
 if (!stageInfo) {{ await b.close(); process.exit(3); }}\n\
 await page.addStyleTag({{content:'body > *:not(:has([data-click-cap-stage])):not([data-click-cap-stage]){{visibility:hidden!important;pointer-events:none!important}} [data-click-cap-stage]{{visibility:visible!important;z-index:99999!important}}'}});\n\
@@ -1186,7 +1399,13 @@ await page.evaluate(() => window.scrollTo(0, 0));\n\
 await page.waitForTimeout(900);\n\
 await shot('b_check0.png');\n\
 await b.close(); }})().catch(e=>{{console.error(e);process.exit(1);}});\n",
-        js_string(tmp_dir.as_str()), module_dirs, js_string(stage_cls), js_string(url)
+        js_string(tmp_dir.as_str()),
+        module_dirs,
+        js_string(stage_cls),
+        js_string(allowed_origin.as_str()),
+        js_string(resolver_rules.as_str()),
+        js_string(safe_chrome.as_str()),
+        js_string(url)
     );
 
     let js_path = format!("{}/probe.js", tmp_dir);
@@ -1352,4 +1571,25 @@ await b.close(); }})().catch(e=>{{console.error(e);process.exit(1);}});\n",
         mode: "forward-loop".to_string(),
         assets_written,
     })
+}
+
+
+#[test]
+fn test_rt02_rt04_rt14_shader_hardening() {
+    // RT-02: capture_and_adapt_shader_stage must reject metadata, non-http, and userinfo URLs before launching Playwright
+    assert!(capture_and_adapt_shader_stage("http://169.254.169.254/latest/meta-data/", "/tmp", "").is_none());
+    assert!(capture_and_adapt_shader_stage("file:///etc/passwd", "/tmp", "").is_none());
+    assert!(capture_and_adapt_shader_stage("https://user:pass@example.com/", "/tmp", "").is_none());
+
+    // RT-04: /tmp node_modules and /tmp browser binaries must be rejected
+    assert!(is_safe_node_module_dir("/tmp").is_none());
+    assert!(validate_chrome_binary("/tmp/evil-chrome").is_none());
+    assert!(validate_chrome_binary("relative/chrome").is_none());
+
+    // RT-14: tool paths starting with `-` or containing FFmpeg protocol `:` must be rejected
+    assert!(!is_safe_tool_path("-e"));
+    assert!(!is_safe_tool_path("http://127.0.0.1:8080/x.png"));
+    assert!(!is_safe_tool_path("concat:/etc/passwd"));
+    #[cfg(unix)]
+    assert!(is_safe_tool_path("/var/folders/safe/frame.png"));
 }

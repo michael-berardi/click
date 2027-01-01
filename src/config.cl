@@ -242,8 +242,85 @@ fn strip_inline_comment(s: &str) -> String {
 }
 
 pub fn validate_csp_token(label: &str, val: &str) -> Result<(), String> {
-    if val.contains(';') || val.contains('\r') || val.contains('\n') || val.contains('\0') {
-        return Err(format!("click.toml: {} must not contain ';', CR, LF, or NUL", label));
+    if val.bytes().any(|b| !(0x20..0x7f).contains(&b) || matches!(b, b';' | b',' | b'"' | b'[' | b']')) {
+        return Err(format!("click.toml: {} must be one string of space-separated sources without ';', ',', quotes, brackets or control characters", label));
+    }
+    Ok(())
+}
+
+fn is_valid_subdomain_wildcard(low: &str) -> bool {
+    let Some(rest) = low.strip_prefix("https://*.").or_else(|| low.strip_prefix("http://*.")) else {
+        return false;
+    };
+    if rest.contains('*') { return false; }
+    let end = rest.find('/').unwrap_or(rest.len());
+    let auth = &rest[..end];
+    let (host, port_opt) = match auth.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (auth, None),
+    };
+    if let Some(port) = port_opt {
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().is_err() {
+            return false;
+        }
+    }
+    if !host.contains('.') || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return false;
+    }
+    host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+}
+
+fn is_valid_site_url(url: &str) -> bool {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '\\')) {
+        return false;
+    }
+    let Some(origin) = extract_origin(url) else { return false; };
+    let Some((_, auth)) = origin.split_once("://") else { return false; };
+    let mut host = auth;
+    if !auth.ends_with(']') {
+        if let Some((h, port)) = auth.rsplit_once(':') {
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().is_err() {
+                return false;
+            }
+            host = h;
+        }
+    }
+    if host.is_empty() { return false; }
+    if host.starts_with('[') {
+        return host.ends_with(']') && host[1..host.len() - 1].parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    if host.contains(':') || host.contains('[') || host.contains(']') {
+        return false;
+    }
+    host.chars().all(|c| {
+        if c.is_ascii() {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')
+        } else {
+            !c.is_control() && !c.is_whitespace()
+        }
+    })
+}
+
+/// Reject bare wildcards, bare schemes (`https:`, `http:`, `data:`, etc.), and unsafe schemes in
+/// `csp_extra_form_action`, while allowing explicit subdomain wildcards like `https://*.stripe.com`.
+pub fn validate_form_action_sources(val: &str) -> Result<(), String> {
+    for token in val.split_whitespace() {
+        let low = token.to_ascii_lowercase();
+        if low.ends_with(':') {
+            return Err(format!("click.toml: security.csp_extra_form_action token '{}' must not be a bare scheme", token));
+        }
+        if low.contains('*') {
+            if !is_valid_subdomain_wildcard(&low) {
+                return Err(format!("click.toml: security.csp_extra_form_action token '{}' must not be a bare or broad wildcard (use e.g. https://*.example.com)", token));
+            }
+            continue;
+        }
+        if matches!(low.as_str(), "'unsafe-inline'" | "'unsafe-eval'" | "'unsafe-hashes'" | "unsafe-inline" | "unsafe-eval") {
+            return Err(format!("click.toml: security.csp_extra_form_action token '{}' is not allowed", token));
+        }
+        if low.contains(':') && !low.starts_with("https://") && !low.starts_with("http://") {
+            return Err(format!("click.toml: security.csp_extra_form_action token '{}' must use https:// or http://", token));
+        }
     }
     Ok(())
 }
@@ -359,6 +436,7 @@ pub fn load_config_checked(project_dir: &str) -> Result<SiteConfig, String> {
     };
     let text = strip_bom(raw_text.as_str());
     let mut section = String::new();
+    let mut zero_js = false;
     let mut seen_keys: HashSet<String> = HashSet::new();
     for (ln, raw_line) in text.lines().enumerate() {
         let line = raw_line.trim();
@@ -408,8 +486,17 @@ pub fn load_config_checked(project_dir: &str) -> Result<SiteConfig, String> {
         match full_key.as_str() {
             "site.name" | "name" => cfg.name = val,
             "site.url" | "site_url" | "url" => {
-                cfg.site_url = val.trim_end_matches('/').to_string();
-                cfg.site_url_explicit = true;
+                let cleaned = val.trim_end_matches('/').to_string();
+                if cleaned.is_empty() {
+                    cfg.site_url.clear();
+                    cfg.site_url_explicit = false;
+                } else {
+                    if !is_valid_site_url(&cleaned) {
+                        return Err(format!("click.toml:{}: site_url must be a valid http:// or https:// address", ln + 1));
+                    }
+                    cfg.site_url = cleaned;
+                    cfg.site_url_explicit = true;
+                }
             }
             "site.lang" | "default_lang" => cfg.default_lang = val,
             "site.base_path" | "base_path" => {
@@ -417,7 +504,10 @@ pub fn load_config_checked(project_dir: &str) -> Result<SiteConfig, String> {
                 if !bp.is_empty() && !bp.starts_with('/') {
                     return Err(format!("click.toml:{}: base_path '{}' must start with '/'", ln + 1, val));
                 }
-                if bp.contains("..") || bp.contains('\\') || bp.contains('\0') {
+                if bp.contains("..") || bp.contains("//")
+                    || !bp.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~'))
+                    || bp.split('/').filter(|seg| !seg.is_empty()).any(|seg| !is_safe_path_segment(seg))
+                {
                     return Err(format!("click.toml:{}: invalid base_path '{}'", ln + 1, val));
                 }
                 cfg.base_path = bp;
@@ -467,7 +557,7 @@ pub fn load_config_checked(project_dir: &str) -> Result<SiteConfig, String> {
                 }
                 cfg.trailing_slash = val;
             }
-            "security.zero_js" => cfg.allow_unsafe_scripts = !parse_bool(val.as_str())?,
+            "security.zero_js" => { zero_js = parse_bool(val.as_str())?; cfg.allow_unsafe_scripts = !zero_js; }
             "security.allow_unsafe_scripts" => cfg.allow_unsafe_scripts = parse_bool(val.as_str())?,
             "security.turnstile" => cfg.turnstile = parse_bool(val.as_str())?,
             "security.wasm" => cfg.wasm = parse_bool(val.as_str())?,
@@ -486,10 +576,9 @@ pub fn load_config_checked(project_dir: &str) -> Result<SiteConfig, String> {
             "security.csp_extra_media" => { validate_csp_token("csp_extra_media", val.as_str())?; cfg.csp_extra_media = val; }
             "security.csp_extra_frame" => { validate_csp_token("csp_extra_frame", val.as_str())?; cfg.csp_extra_frame = val; }
             "security.csp_extra_script" => { validate_csp_token("csp_extra_script", val.as_str())?; cfg.csp_extra_script = val; }
-            "security.csp_extra_form_action" => { validate_csp_token("csp_extra_form_action", val.as_str())?; cfg.csp_extra_form_action = val; }
+            "security.csp_extra_form_action" => { validate_csp_token("csp_extra_form_action", val.as_str())?; validate_form_action_sources(val.as_str())?; cfg.csp_extra_form_action = val; }
             _ if section == "forms" => {
-                let vlow = val.trim().to_ascii_lowercase();
-                if vlow.starts_with("javascript:") || vlow.starts_with("data:") || vlow.starts_with("vbscript:") || val.contains('\r') || val.contains('\n') || val.contains('"') || val.contains('\'') || val.contains('<') {
+                if !security::is_safe_url(&val) || val.bytes().any(|b| b < 0x20 || b == 0x7f || matches!(b, b'"' | b'\'' | b'<')) {
                     return Err(format!("click.toml:{}: unsafe form action '{}'", ln + 1, val));
                 }
                 let clean_k = unquote(key).map_err(|e| format!("click.toml:{}: {}", ln + 1, e))?;
@@ -499,6 +588,9 @@ pub fn load_config_checked(project_dir: &str) -> Result<SiteConfig, String> {
         }
     }
     validate_script_sources(&cfg)?;
+    if zero_js && cfg.allow_unsafe_scripts {
+        return Err("click.toml: security.zero_js = true and security.allow_unsafe_scripts = true contradict each other".to_string());
+    }
     validate_rel_dir("build.src_dir", cfg.src_dir.as_str())?;
     validate_rel_dir("build.public_dir", cfg.public_dir.as_str())?;
     validate_rel_dir("build.out_dir", cfg.out_dir.as_str())?;
@@ -515,4 +607,36 @@ pub fn load_config_checked(project_dir: &str) -> Result<SiteConfig, String> {
 
 pub fn load_config(project_dir: &str) -> SiteConfig {
     load_config_checked(project_dir).unwrap_or_else(|_| SiteConfig::defaults())
+}
+
+#[test]
+fn test_config_site_url_idn_empty_and_form_action_subdomains() {
+    let base = std::env::temp_dir().join(format!("click-cfg-idn-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let bs = base.to_string_lossy().to_string();
+
+    std::fs::write(base.join("click.toml"), "site_url = \"\"\n").unwrap();
+    let c1 = load_config_checked(&bs).unwrap();
+    assert_eq!(c1.site_url, "");
+    assert!(!c1.site_url_explicit);
+
+    std::fs::write(base.join("click.toml"), "site_url = \"https://münchen.de:8443/\"\n").unwrap();
+    let c2 = load_config_checked(&bs).unwrap();
+    assert_eq!(c2.site_url, "https://münchen.de:8443");
+    assert!(c2.site_url_explicit);
+
+    std::fs::write(base.join("click.toml"), "site_url = \"javascript:alert(1)\"\n").unwrap();
+    assert!(load_config_checked(&bs).is_err());
+    std::fs::write(base.join("click.toml"), "site_url = \"https://a.example/<x>\"\n").unwrap();
+    assert!(load_config_checked(&bs).is_err());
+    let _ = std::fs::remove_dir_all(&base);
+
+    assert!(validate_form_action_sources("https://*.stripe.com https://checkout.example.com").is_ok());
+    assert!(validate_form_action_sources("*").is_err());
+    assert!(validate_form_action_sources("https:").is_err());
+    assert!(validate_form_action_sources("data:").is_err());
+    assert!(validate_form_action_sources("javascript:alert(1)").is_err());
+    assert!(validate_form_action_sources("https://*.com").is_err());
+    assert!(validate_form_action_sources("*.stripe.com").is_err());
 }

@@ -31,19 +31,29 @@ struct Rule {
     decls: Vec<(String, String)>,
 }
 
+/// Hard budgets protecting `walk` against exponential CSS nesting and `&` expansion DoS bombs.
+const MAX_WALK_DEPTH: usize = 32;
+const MAX_WALK_RULES: usize = 50_000;
+const MAX_WALK_VISITS: usize = 50_000;
+const MAX_SELECTOR_LEN: usize = 512;
+
 /// Flatten a stylesheet (nesting included) into one entry per selector.
-fn walk(css: &str, parent: &str, context: &[String], depth: usize, out: &mut Vec<Rule>) {
-    if depth > 12 { return; }
+fn walk(css: &str, parent: &str, context: &[String], depth: usize, visits: &mut usize, out: &mut Vec<Rule>) {
+    if depth > MAX_WALK_DEPTH || out.len() >= MAX_WALK_RULES || *visits >= MAX_WALK_VISITS { return; }
+    *visits += 1;
     let b = css.as_bytes();
     let mut decls: Vec<(String, String)> = Vec::new();
     let mut add = |text: &str| {
-        if let Some((k, v)) = text.split_once(':') { decls.push((k.trim().to_ascii_lowercase(), v.trim().to_string())); }
+        if decls.len() < 1024 {
+            if let Some((k, v)) = text.split_once(':') { decls.push((k.trim().to_ascii_lowercase(), v.trim().to_string())); }
+        }
     };
     let mut start = 0usize;
     let mut i = 0usize;
     let mut quote = 0u8;
     let mut paren = 0usize;
     while i < b.len() {
+        if out.len() >= MAX_WALK_RULES || *visits >= MAX_WALK_VISITS { return; }
         let c = b[i];
         if quote != 0 {
             if c == b'\\' { i += 1; } else if c == quote { quote = 0; }
@@ -62,15 +72,30 @@ fn walk(css: &str, parent: &str, context: &[String], depth: usize, out: &mut Vec
             if lower.starts_with("@media") || lower.starts_with("@supports") || lower.starts_with("@container") {
                 let mut inner = context.to_vec();
                 inner.push(prelude.to_string());
-                walk(body, parent, &inner, depth + 1, out);
+                walk(body, parent, &inner, depth + 1, visits, out);
             } else if lower.starts_with("@layer") {
-                walk(body, parent, context, depth + 1, out);
+                walk(body, parent, context, depth + 1, visits, out);
             } else if !prelude.starts_with('@') {
                 for sel in split_selectors(prelude) {
-                    let full = if parent.is_empty() { sel.to_string() }
-                        else if sel.contains('&') { sel.replace('&', parent) }
-                        else { format!("{} {}", parent, sel) };
-                    walk(body, &normalize(&full), context, depth + 1, out);
+                    if out.len() >= MAX_WALK_RULES || *visits >= MAX_WALK_VISITS { break; }
+                    if parent.len() > MAX_SELECTOR_LEN || sel.len() > MAX_SELECTOR_LEN { continue; }
+                    let full = if parent.is_empty() {
+                        sel.to_string()
+                    } else if sel.contains('&') {
+                        let amp_count = sel.matches('&').count();
+                        if amp_count.saturating_mul(parent.len()).saturating_add(sel.len()) > MAX_SELECTOR_LEN {
+                            continue;
+                        }
+                        sel.replace('&', parent)
+                    } else {
+                        if parent.len().saturating_add(1).saturating_add(sel.len()) > MAX_SELECTOR_LEN {
+                            continue;
+                        }
+                        format!("{} {}", parent, sel)
+                    };
+                    let norm = normalize(&full);
+                    if norm.len() > MAX_SELECTOR_LEN { continue; }
+                    walk(body, &norm, context, depth + 1, visits, out);
                 }
             }
             i = close;
@@ -78,7 +103,7 @@ fn walk(css: &str, parent: &str, context: &[String], depth: usize, out: &mut Vec
         }
         i += 1;
     }
-    if !parent.is_empty() {
+    if !parent.is_empty() && out.len() < MAX_WALK_RULES {
         if start < css.len() { add(&css[start..]); }
         if !decls.is_empty() { out.push(Rule { context: context.to_vec(), selector: parent.to_string(), decls }); }
     }
@@ -125,9 +150,13 @@ fn without_state(sel: &str) -> Option<String> {
             i = e;
             continue;
         }
-        let ch = sel[i..].chars().next().unwrap_or(' ');
-        out.push(ch);
-        i += ch.len_utf8();
+        let sb = sel.as_bytes()[i];
+        if sb < 0x80 { out.push(sb as char); i += 1; } else {
+            let step = if (sb & 0xE0) == 0xC0 { 2 } else if (sb & 0xF0) == 0xE0 { 3 } else if (sb & 0xF8) == 0xF0 { 4 } else { 1 };
+            let end = (i + step).min(sel.len());
+            out.push_str(&sel[i..end]);
+            i = end;
+        }
     }
     let rest = normalize(&out).trim_start_matches(|c| matches!(c, ' ' | '>' | '+' | '~')).to_string();
     if found && !rest.is_empty() { Some(rest) } else { None }
@@ -321,7 +350,8 @@ fn aos_css(rules: &[Rule]) -> String {
 /// CSS that settles script-driven reveals of `css`, to be placed after it. `marked` says that the pages use `data-reveal`.
 pub fn reveal_css(css: &str, marked: bool) -> String {
     let mut rules: Vec<Rule> = Vec::new();
-    walk(&strip_css_comments(css), "", &[], 0, &mut rules);
+    let mut visits: usize = 0;
+    walk(&strip_css_comments(css), "", &[], 0, &mut visits, &mut rules);
 
     let mut shown: Vec<(String, usize)> = Vec::new();
     let mut layered: Vec<String> = vec!["[class*=\"z-\"]".to_string(), "[style*=\"z-index\"]".to_string()];
@@ -447,11 +477,30 @@ pub fn reveal_css(css: &str, marked: bool) -> String {
 }
 
 /// Give an attribute a new value, or remove it when `new` is empty.
+/// Escapes quotes, Click `{` syntax, `</` sequences, and strips control chars to prevent post-sanitization breakout.
 fn set_attr(tag: &str, name: &str, new: &str) -> String {
-    let Some((start, value, value_end, end)) = attr_span(tag, name) else { return tag.to_string(); };
+    let Some((start, _value, value_end, end)) = attr_span(tag, name) else { return tag.to_string(); };
     if new.is_empty() { return format!("{}{}", &tag[..start], &tag[end..]); }
-    let q = if value_end == end { "\"" } else { &tag[value_end..end] };
-    format!("{}{}={}{}{}{}", &tag[..start], &tag[start..start + name.len()], q, new, q, &tag[end..])
+    let raw_q = if value_end == end { "\"" } else { &tag[value_end..end] };
+    let q = if raw_q == "'" { "'" } else { "\"" };
+    let mut safe = String::with_capacity(new.len());
+    for ch in new.chars() {
+        let code = ch as u32;
+        if code < 0x20 || code == 0x7f {
+            continue;
+        }
+        if q == "\"" && ch == '"' {
+            safe.push_str("&quot;");
+        } else if q == "'" && ch == '\'' {
+            safe.push_str("&#39;");
+        } else if ch == '{' {
+            safe.push_str("&#123;");
+        } else {
+            safe.push(ch);
+        }
+    }
+    let safe = safe.replace("</", "&lt;/");
+    format!("{}{}={}{}{}{}", &tag[..start], &tag[start..start + name.len()], q, safe, q, &tag[end..])
 }
 
 /// Declarations of a `style` value as written. A `;` inside quotes, `url(data:...)`, or an entity ends none.
@@ -568,4 +617,24 @@ pub fn settle_hidden_markup(html: &str) -> String {
     }
     out.push_str(&html[copied..]);
     out
+}
+
+
+#[test]
+fn test_rt05f_and_rt12_reveal_hardening() {
+    // RT-05f: unquoted style with embedded quote(s) must not break out into event handler
+    let input = "<div style=opacity:0;transform:scale(0);--a:\"onmouseover=alert(1);--b:\" id=x>hi</div>";
+    let settled = settle_hidden_markup(input);
+    assert!(!settled.contains("style=\"--a:\"onmouseover"), "quote breakout survived: {}", settled);
+    assert!(settled.contains("&quot;onmouseover=alert(1)"), "expected escaped quote: {}", settled);
+    let direct = set_attr("<div style=opacity:0;--a:\"onmouseover=alert(1) id=x>", "style", "--a:\"onmouseover=alert(1)");
+    assert_eq!(direct, "<div style=\"--a:&quot;onmouseover=alert(1)\" id=x>");
+
+    // RT-12: exponential nesting bomb & `&` expansion bomb must terminate rapidly with bounded output
+    let nest_bomb = "a,b,c,d{a,b,c,d{a,b,c,d{a,b,c,d{a,b,c,d{a,b,c,d{a,b,c,d{a,b,c,d{a,b,c,d{a,b,c,d{a,b,c,d{a,b,c,d{opacity:0}}}}}}}}}}}}";
+    let amp_bomb = ".x{&&&&{&&&&{&&&&{&&&&{&&&&{&&&&{&&&&{&&&&{&&&&{&&&&{&&&&{&&&&{opacity:0}}}}}}}}}}}}}";
+    let t0 = std::time::Instant::now();
+    let _ = reveal_css(nest_bomb, false);
+    let _ = reveal_css(amp_bomb, false);
+    assert!(t0.elapsed().as_secs() < 5, "CSS nesting bomb took too long: {:?}", t0.elapsed());
 }

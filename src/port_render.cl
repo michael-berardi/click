@@ -99,23 +99,147 @@ impl Drop for ScratchDir {
     }
 }
 
-/// Create a new folder under the system temp directory. An existing path (or symlink) is never reused.
-pub fn create_scratch_dir(prefix: &str) -> Option<ScratchDir> {
-    let base = std::env::temp_dir().to_string_lossy().replace('\\', "/");
-    let root = base.trim_end_matches('/').to_string();
-    for attempt in 0..16u32 {
+fn random_hex_16(attempt: u32) -> String {
+    let mut raw = [0u8; 16];
+    let mut got_os = false;
+    #[cfg(unix)]
+    {
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            if std::io::Read::read_exact(&mut f, &mut raw).is_ok() {
+                got_os = true;
+            }
+        }
+    }
+    if !got_os {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let path = format!("{}/{}-{}-{}-{}", root, prefix, std::process::id(), nanos, attempt);
-        if std::fs::create_dir(path.as_str()).is_ok() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(path.as_str(), std::fs::Permissions::from_mode(0o700));
+        let seed = format!("{}:{}:{}", std::process::id(), nanos, attempt);
+        let h = std::crypto::sha256::str(seed.as_str());
+        return h.chars().take(16).collect();
+    }
+    let mut out = String::with_capacity(32);
+    for b in raw.iter().take(8) {
+        out.push_str(&format!("{:02x}", b));
+    }
+    out
+}
+
+fn create_dir_private_atomic(path: &str) -> bool {
+    let mut db = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        db.mode(0o700);
+    }
+    db.create(path).is_ok()
+}
+
+/// Strip Windows verbatim extended-length prefixes (`\\?\` / `//?/`) after `canonicalize()`
+/// so paths work cleanly in `create_dir`, `file:` URIs, and `node` arguments on Windows.
+pub fn strip_windows_verbatim_prefix(path: &str) -> String {
+    let norm = path.replace('\\', "/");
+    if let Some(rest) = norm.strip_prefix("//?/UNC/").or_else(|| norm.strip_prefix("//?/unc/")) {
+        return format!("//{}", rest);
+    }
+    if let Some(rest) = norm.strip_prefix("//?/") {
+        return rest.to_string();
+    }
+    norm
+}
+
+fn ensure_private_base_dir(dir: &str) -> Option<String> {
+    let norm = strip_windows_verbatim_prefix(dir);
+    let trimmed = norm.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    // Create missing ancestors one by one, refusing symlinks at the final private directory
+    if let Ok(meta) = std::fs::symlink_metadata(trimmed) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return None;
+        }
+    } else {
+        if let Some((parent, _)) = trimmed.rsplit_once('/') {
+            if !parent.is_empty() {
+                let _ = std::fs::create_dir_all(parent);
             }
-            return Some(ScratchDir { path });
+        }
+        if !create_dir_private_atomic(trimmed) {
+            if let Ok(meta) = std::fs::symlink_metadata(trimmed) {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return None;
+                }
+            } else {
+                return None;
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(trimmed, std::fs::Permissions::from_mode(0o700));
+    }
+    let canon = strip_windows_verbatim_prefix(std::fs::canonicalize(trimmed).ok()?.to_string_lossy().as_ref());
+    let canon = canon.trim_end_matches('/').to_string();
+    if canon.is_empty() || canon.starts_with('-') {
+        return None;
+    }
+    #[cfg(unix)]
+    if canon.contains(':') {
+        return None;
+    }
+    Some(canon)
+}
+
+/// Create a private `0700` temporary folder under user cache (never directly under `/tmp` where
+/// `/tmp/node_modules` walk-up or sibling snooping could occur). An existing path (or symlink) is never reused (RT-04, RT-14).
+pub fn create_scratch_dir(prefix: &str) -> Option<ScratchDir> {
+    let safe_prefix: String = prefix
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let safe_prefix = if safe_prefix.is_empty() { "click-tmp".to_string() } else { safe_prefix };
+
+    let mut base_candidates: Vec<String> = Vec::new();
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        let t = strip_windows_verbatim_prefix(xdg.trim());
+        let t = t.trim_end_matches('/');
+        if !t.is_empty() {
+            base_candidates.push(format!("{}/click/scratch", t));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let t = strip_windows_verbatim_prefix(home.trim());
+        let t = t.trim_end_matches('/');
+        if !t.is_empty() {
+            base_candidates.push(format!("{}/.cache/click/scratch", t));
+        }
+    }
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        let t = strip_windows_verbatim_prefix(local_app.trim());
+        let t = t.trim_end_matches('/');
+        if !t.is_empty() {
+            base_candidates.push(format!("{}/click/scratch", t));
+        }
+    }
+    if let Ok(canon_tmp) = std::fs::canonicalize(std::env::temp_dir()) {
+        let tmp_str = strip_windows_verbatim_prefix(canon_tmp.to_string_lossy().as_ref());
+        let tmp_trim = tmp_str.trim_end_matches('/');
+        if !tmp_trim.is_empty() && !tmp_trim.starts_with('-') {
+            base_candidates.push(format!("{}/click-private-{}", tmp_trim, std::process::id()));
+        }
+    }
+
+    for base in base_candidates {
+        let Some(root) = ensure_private_base_dir(base.as_str()) else { continue; };
+        for attempt in 0..16u32 {
+            let rnd = random_hex_16(attempt);
+            let path = format!("{}/{}-{}-{}", root, safe_prefix, std::process::id(), rnd);
+            if create_dir_private_atomic(path.as_str()) {
+                return Some(ScratchDir { path });
+            }
         }
     }
     None
@@ -203,11 +327,62 @@ pub fn has_clackium() -> bool {
     run_cmd_timeout(cmd, 5).map(|o| o.status.success()).unwrap_or(false)
 }
 
-/// Extract marquee speed (px/s) from any referenced same-origin marquee script (NO redirects, size-capped, UTF-8 safe).
+/// True when `node` and a vetted Playwright installation are available for DNS-pinned remote rendering.
+pub fn has_playwright() -> bool {
+    let dirs = crate::port_shader::node_module_dirs();
+    let has_pw_pkg = dirs.iter().any(|d| {
+        std::path::Path::new(&format!("{}/playwright/package.json", d)).is_file()
+            || std::path::Path::new(&format!("{}/playwright-core/package.json", d)).is_file()
+    });
+    if !has_pw_pkg {
+        return false;
+    }
+    let mut cmd = Command::new("node");
+    cmd.arg("--version");
+    run_cmd_timeout(cmd, 5).map(|o| o.status.success()).unwrap_or(false)
+}
+
+/// True when a safe renderer is available for `origin`:
+/// - Remote (non-loopback) origins strictly require DNS-pinned/route-filtered Playwright (never unpinned `clackium eval`).
+/// - Local loopback origins may use Playwright or `clackium`.
+pub fn has_renderer_for_origin(origin: &str) -> bool {
+    let clean_origin = crate::port::origin_of(origin);
+    if clean_origin.is_empty() {
+        return false;
+    }
+    let probe_url = format!("{}/", clean_origin);
+    let Ok((_, _, pinned_ip)) = crate::port::check_url_for_browser(probe_url.as_str(), clean_origin.as_str()) else {
+        return false;
+    };
+    if pinned_ip.is_loopback() {
+        has_playwright() || has_clackium()
+    } else {
+        has_playwright()
+    }
+}
+
+/// Extract marquee speed (px/s) from any referenced same-origin marquee script (DNS-pinned, no proxy, bounded, max 3 fetches) (RT-01, RT-14).
 pub fn measure_marquee_speed_from_js(origin: &str, raw_html: &str) -> f64 {
+    let clean_origin = crate::port::origin_of(origin);
+    if clean_origin.is_empty() {
+        return 0.0;
+    }
+    let Ok((lookup_host, port, pinned_ip)) = crate::port::check_url_for_browser(
+        format!("{}/", clean_origin).as_str(),
+        clean_origin.as_str(),
+    ) else {
+        return 0.0;
+    };
+    let pin_opt = crate::port::curl_resolve_arg(lookup_host.as_str(), port, pinned_ip);
+
     let low = raw_html.to_ascii_lowercase();
     let mut pos = 0usize;
+    let mut tried: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut fetches = 0usize;
     while let Some(rel) = low[pos..].find("marquee") {
+        if fetches >= 3 {
+            break;
+        }
         let abs = pos + rel;
         let lo = floor_char_boundary(raw_html, abs.saturating_sub(120));
         let hi = ceil_char_boundary(raw_html, (abs + 120).min(raw_html.len()));
@@ -216,19 +391,28 @@ pub fn measure_marquee_speed_from_js(origin: &str, raw_html: &str) -> f64 {
             let before = &slice[..js_pos + 3];
             if let Some(slash) = before.rfind(|c: char| c == '"' || c == '\'' || c == '(') {
                 let candidate = &before[slash + 1..];
-                if candidate.starts_with('/') && !candidate.starts_with("//") && !candidate.contains("..") {
-                    let url = format!("{}{}", origin.trim_end_matches('/'), candidate);
+                if candidate.starts_with('/')
+                    && !candidate.starts_with("//")
+                    && !candidate.contains("..")
+                    && !candidate.chars().any(|c| c.is_whitespace() || (c as u32) < 0x20 || c as u32 == 0x7f)
+                    && tried.insert(candidate.to_string())
+                {
+                    fetches += 1;
+                    let url = format!("{}{}", clean_origin, candidate);
                     let mut cmd = Command::new("curl");
                     cmd.args([
                         "-q", "--globoff", "-fsS",
+                        "--noproxy", "*",
                         "--max-redirs", "0",
                         "--max-filesize", "2097152",
                         "--max-time", "5",
                         "--proto", "=http,https",
-                        "--",
-                        url.as_str(),
                     ]);
-                    if let Some(out) = run_cmd_timeout(cmd, 8) {
+                    if let Some(ref pin) = pin_opt {
+                        cmd.args(["--resolve", pin.as_str()]);
+                    }
+                    cmd.args(["--", url.as_str()]);
+                    if let Some(out) = run_cmd_bounded(cmd, 8, 2_097_152) {
                         if out.status.success() {
                             let js = String::from_utf8_lossy(&out.stdout);
                             if let Some(sp) = parse_marquee_cruise_speed(js.as_ref()) {
@@ -276,16 +460,266 @@ fn parse_marquee_cruise_speed(js: &str) -> Option<f64> {
     None
 }
 
-fn run_clackium_eval(url: &str, mobile: bool, script: &str) -> Option<String> {
+/// Build a realm-hardened probe script that captures untouched intrinsics from a clean same-origin
+/// iframe, verifies the post-navigation `location.origin` matches `expected_origin` (blocking redirects to
+/// private/metadata/off-origin hosts or non-http(s) schemes), and serializes with clean `JSON.stringify` (RT-02).
+fn wrap_probe_with_realm_guard(expected_origin: &str, body_js: &str) -> String {
+    let origin_lit = serde_json::to_string(&expected_origin.to_ascii_lowercase()).unwrap_or_else(|_| "\"\"".to_string());
+    format!(
+        r#"(async () => {{
+  const __expectedOrigin = {origin};
+  let __cleanStringify = JSON.stringify;
+  let __cleanURL = URL;
+  try {{
+    const __ifr = document.createElement("iframe");
+    __ifr.setAttribute("aria-hidden", "true");
+    __ifr.style.cssText = "display:none!important;width:0;height:0;border:0";
+    (document.documentElement || document.body).appendChild(__ifr);
+    try {{
+      if (__ifr.contentWindow && __ifr.contentWindow.JSON && __ifr.contentWindow.JSON.stringify) {{
+        __cleanStringify = __ifr.contentWindow.JSON.stringify;
+      }}
+      if (__ifr.contentWindow && __ifr.contentWindow.URL) {{
+        __cleanURL = __ifr.contentWindow.URL;
+      }}
+    }} finally {{
+      __ifr.remove();
+    }}
+  }} catch (_) {{}}
+  let __finalOrigin = "";
+  try {{
+    const __u = new __cleanURL(String(window.location.href || ""));
+    if (__u.protocol !== "http:" && __u.protocol !== "https:") return "";
+    __finalOrigin = String(__u.origin || "").toLowerCase();
+  }} catch (_) {{
+    return "";
+  }}
+  if (!__finalOrigin || (__expectedOrigin && __finalOrigin !== __expectedOrigin)) {{
+    return "";
+  }}
+  const __res = await ({body});
+  if (!__res || typeof __res !== "object") return "";
+  __res.final_origin = __finalOrigin;
+  return __cleanStringify(__res);
+}})()"#,
+        origin = origin_lit,
+        body = body_js
+    )
+}
+
+fn js_lit(s: &str) -> String {
+    serde_json::to_string(&s.to_string()).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+/// Build a sandboxed Playwright probe script with DNS pinning (`--host-resolver-rules`),
+/// off-origin request & redirect blocking (`ctx.route`), and pre-script realm protection (`ctx.addInitScript`).
+fn build_playwright_probe_script(
+    url: &str,
+    expected_origin: &str,
+    resolver_rules: &str,
+    module_dirs: &[String],
+    safe_chrome_bin: &str,
+    mobile: bool,
+    body_js: &str,
+) -> String {
+    let mod_json = serde_json::to_string(module_dirs).unwrap_or_else(|_| "[]".to_string());
+    let allowed_lit = js_lit(expected_origin.to_ascii_lowercase().as_str());
+    let ctx_opts = if mobile {
+        "{viewport:{width:390,height:844},deviceScaleFactor:2,isMobile:true,hasTouch:true}"
+    } else {
+        "{viewport:{width:1440,height:900},deviceScaleFactor:1}"
+    };
+    format!(
+        "const fs=require('fs'),os=require('os'),path=require('path');\n\
+const targetUrl = {target_url};\n\
+const allowedOrigin = {allowed_origin};\n\
+const resolverRules = {resolver_rules};\n\
+const moduleDirs = {module_dirs};\n\
+const safeChromeBin = {safe_chrome};\n\
+const tmpReal = (() => {{ try {{ return fs.realpathSync(os.tmpdir()); }} catch {{ return os.tmpdir(); }} }})();\n\
+const inSharedTmp = (p) => {{\n\
+  const r = (() => {{ try {{ return fs.realpathSync(p); }} catch {{ return path.resolve(p); }} }})();\n\
+  return r === '/tmp' || r.startsWith('/tmp/') || r === '/private/tmp' || r.startsWith('/private/tmp/') || r === '/var/tmp' || r.startsWith('/var/tmp/') || r === tmpReal || r.startsWith(tmpReal + path.sep);\n\
+}};\n\
+let pw;\n\
+for (const d of moduleDirs) {{\n\
+  if (!d || !path.isAbsolute(d) || inSharedTmp(d)) continue;\n\
+  for (const n of ['playwright', 'playwright-core']) {{\n\
+    const cand = path.join(d, n);\n\
+    try {{\n\
+      const resolved = require.resolve(cand);\n\
+      if (inSharedTmp(resolved)) continue;\n\
+      pw = require(resolved);\n\
+      break;\n\
+    }} catch {{}}\n\
+  }}\n\
+  if (pw) break;\n\
+}}\n\
+if (!pw) process.exit(2);\n\
+(async () => {{\n\
+  const launchOpts = {{headless:true,chromiumSandbox:true,args:['--proxy-server=direct://','--host-resolver-rules=' + resolverRules]}};\n\
+  if (safeChromeBin && fs.existsSync(safeChromeBin)) launchOpts.executablePath = safeChromeBin;\n\
+  const b = await pw.chromium.launch(launchOpts);\n\
+  try {{\n\
+    const ctx = await b.newContext({ctx_opts});\n\
+    await ctx.route('**/*', async (route) => {{\n\
+      const req = route.request();\n\
+      let u;\n\
+      try {{ u = new URL(req.url()); }} catch {{ return route.abort('blockedbyclient'); }}\n\
+      const isNav = req.isNavigationRequest();\n\
+      if (!isNav && (u.protocol === 'blob:' || (u.protocol === 'data:' && /^data:(image\\/(png|jpeg|webp|avif|gif)|font\\/)/i.test(req.url())))) {{\n\
+        return route.continue();\n\
+      }}\n\
+      if ((u.protocol !== 'http:' && u.protocol !== 'https:') || u.username || u.password || u.origin.toLowerCase() !== allowedOrigin) {{\n\
+        return route.abort('blockedbyclient');\n\
+      }}\n\
+      return route.continue();\n\
+    }});\n\
+    await ctx.addInitScript(() => {{\n\
+      try {{\n\
+        const guard = Object.freeze({{\n\
+          stringify: JSON.stringify,\n\
+          URL: URL,\n\
+          hrefDesc: Object.getOwnPropertyDescriptor(Location.prototype, 'href'),\n\
+          originDesc: Object.getOwnPropertyDescriptor(Location.prototype, 'origin'),\n\
+        }});\n\
+        Object.defineProperty(globalThis, '__clickRealmGuard', {{\n\
+          value: guard,\n\
+          writable: false,\n\
+          configurable: false,\n\
+          enumerable: false,\n\
+        }});\n\
+      }} catch (_) {{}}\n\
+    }});\n\
+    const page = await ctx.newPage();\n\
+    try {{\n\
+      await page.goto(targetUrl, {{waitUntil:'networkidle',timeout:22000}});\n\
+    }} catch (_) {{\n\
+      await page.goto(targetUrl, {{waitUntil:'load',timeout:15000}});\n\
+    }}\n\
+    let finalOrigin = '';\n\
+    try {{\n\
+      const finalU = new URL(page.url());\n\
+      if ((finalU.protocol !== 'http:' && finalU.protocol !== 'https:') || finalU.origin.toLowerCase() !== allowedOrigin) {{\n\
+        process.exitCode = 4;\n\
+        return;\n\
+      }}\n\
+      finalOrigin = finalU.origin.toLowerCase();\n\
+    }} catch {{\n\
+      process.exitCode = 4;\n\
+      return;\n\
+    }}\n\
+    const res = await page.evaluate(async (expectedOrigin) => {{\n\
+      const g = globalThis.__clickRealmGuard;\n\
+      if (g && g.hrefDesc && g.hrefDesc.get && g.URL) {{\n\
+        try {{\n\
+          const u = new g.URL(String(g.hrefDesc.get.call(window.location) || ''));\n\
+          if ((u.protocol !== 'http:' && u.protocol !== 'https:') || String(u.origin || '').toLowerCase() !== expectedOrigin) {{\n\
+            return null;\n\
+          }}\n\
+        }} catch (_) {{ return null; }}\n\
+      }}\n\
+      return await ({body_js});\n\
+    }}, allowedOrigin);\n\
+    if (!res || typeof res !== 'object') {{\n\
+      process.exitCode = 3;\n\
+      return;\n\
+    }}\n\
+    res.final_origin = finalOrigin;\n\
+    process.stdout.write(JSON.stringify(res));\n\
+  }} finally {{\n\
+    await b.close();\n\
+  }}\n\
+}})().catch((e) => {{ console.error(e); process.exit(1); }});\n",
+        target_url = js_lit(url),
+        allowed_origin = allowed_lit,
+        resolver_rules = js_lit(resolver_rules),
+        module_dirs = mod_json,
+        safe_chrome = js_lit(safe_chrome_bin),
+        ctx_opts = ctx_opts,
+        body_js = body_js,
+    )
+}
+
+fn run_playwright_eval(
+    url: &str,
+    expected_origin: &str,
+    lookup_host: &str,
+    pinned_ip: std::net::IpAddr,
+    mobile: bool,
+    body_js: &str,
+) -> Option<String> {
+    let module_dirs = crate::port_shader::node_module_dirs();
+    if module_dirs.is_empty() {
+        return None;
+    }
+    let pinned_ip_rule = match pinned_ip {
+        std::net::IpAddr::V4(v4) => v4.to_string(),
+        std::net::IpAddr::V6(v6) => format!("[{}]", v6),
+    };
+    let resolver_rules = format!("MAP {} {}, MAP * ~NOTFOUND", lookup_host, pinned_ip_rule);
+    let safe_chrome = crate::port_shader::find_safe_chrome_bin();
+    let script = build_playwright_probe_script(
+        url,
+        expected_origin,
+        resolver_rules.as_str(),
+        &module_dirs,
+        safe_chrome.as_str(),
+        mobile,
+        body_js,
+    );
+    let scratch = create_scratch_dir("click-render")?;
+    let js_path = strip_windows_verbatim_prefix(&format!("{}/render_probe.js", scratch.path));
+    if !crate::port_shader::is_safe_tool_path(js_path.as_str()) {
+        return None;
+    }
+    std::fs::write(js_path.as_str(), script.as_bytes()).ok()?;
+    let mut cmd = Command::new("node");
+    cmd.env_remove("NODE_PATH")
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("ALL_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .env_remove("all_proxy");
+    cmd.arg("--").arg(js_path.as_str());
+    let out = run_cmd_bounded(cmd, 40, 16 * 1024 * 1024)?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if text.is_empty() { None } else { Some(text) }
+}
+
+fn run_clackium_eval(url: &str, expected_origin: &str, mobile: bool, body_js: &str) -> Option<String> {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return None;
+    }
+    let (lookup_host, _port, pinned_ip) = crate::port::check_url_for_browser(url, expected_origin).ok()?;
+    // Prefer DNS-pinned, route-filtered Playwright with `addInitScript` realm protection for all targets.
+    if let Some(res) = run_playwright_eval(url, expected_origin, lookup_host.as_str(), pinned_ip, mobile, body_js) {
+        return Some(res);
+    }
+    // NEVER invoke unpinned `clackium eval` for remote (non-loopback) URLs (RT-02 SSRF defense).
+    if !pinned_ip.is_loopback() {
+        return None;
+    }
+    let wrapped = wrap_probe_with_realm_guard(expected_origin, body_js);
     let mut cmd = Command::new("clackium");
+    cmd.env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("ALL_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .env_remove("all_proxy");
     cmd.arg("eval").arg(url);
     if mobile {
         cmd.arg("--mobile");
     } else {
         cmd.arg("--wide");
     }
-    cmd.arg("--script").arg(script);
-    let out = run_cmd_timeout(cmd, 30)?;
+    cmd.arg("--script").arg(wrapped.as_str());
+    let out = run_cmd_bounded(cmd, 30, 16 * 1024 * 1024)?;
     if !out.status.success() {
         return None;
     }
@@ -576,7 +1010,7 @@ const DESKTOP_PROBE_JS: &str = r##"
     }
   });
 
-  return JSON.stringify({
+  return ({
     html_class: document.documentElement.className || "",
     html_theme: document.documentElement.getAttribute("data-theme") || "",
     body_html: document.body.innerHTML,
@@ -642,7 +1076,7 @@ const MOBILE_PROBE_JS: &str = r##"
       drawerHtml = drawer.outerHTML;
     }
   }
-  return JSON.stringify({
+  return ({
     mq_stride_mobile: mqStrideMobile,
     mobile_drawer_html: drawerHtml,
     mobile_drawer_id: drawerId,
@@ -652,14 +1086,51 @@ const MOBILE_PROBE_JS: &str = r##"
 })()
 "##;
 
+fn sanitize_probe_css_value(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !matches!(*c, '{' | '}' | ';' | '<' | '>' | '\\' | '"' | '\'') && (*c as u32) >= 0x20 && (*c as u32) != 0x7f)
+        .take(256)
+        .collect();
+    let low = cleaned.to_ascii_lowercase();
+    if low.contains("url(") || low.contains("@import") || low.contains("expression(") || low.contains("javascript:") {
+        return String::new();
+    }
+    cleaned.trim().to_string()
+}
+
+fn sanitize_probe_class_token(raw: &str) -> String {
+    let tok: String = raw
+        .chars()
+        .filter(|c| {
+            let code = *c as u32;
+            code > 0x20 && code != 0x7f && !matches!(*c, ',' | '"' | '\'' | '\\' | '{' | '}' | '<' | '>' | ';')
+        })
+        .take(128)
+        .collect();
+    if tok.contains("---") { String::new() } else { tok }
+}
+
 pub fn capture_rendered_page(url: &str, origin: &str, raw_html: &str, capture_mobile: bool) -> RenderedCapture {
     let mut cap = RenderedCapture::default();
-    let Some(desk_json) = run_clackium_eval(url, false, DESKTOP_PROBE_JS) else {
+    let expected_origin = if origin.is_empty() {
+        crate::port::origin_of(url)
+    } else {
+        crate::port::origin_of(origin)
+    };
+    if expected_origin.is_empty() {
+        return cap;
+    }
+    let Some(desk_json) = run_clackium_eval(url, expected_origin.as_str(), false, DESKTOP_PROBE_JS) else {
         return cap;
     };
     let Ok(v) = serde_json::from_str::<serde_json::Value>(desk_json.as_str()) else {
         return cap;
     };
+    let final_origin = v.get("final_origin").and_then(|x| x.as_str()).unwrap_or("");
+    if !final_origin.eq_ignore_ascii_case(expected_origin.as_str()) {
+        return cap;
+    }
     cap.ok = true;
     cap.html_class = v.get("html_class").and_then(|x| x.as_str()).unwrap_or("").to_string();
     cap.html_theme = v.get("html_theme").and_then(|x| x.as_str()).unwrap_or("").to_string();
@@ -667,40 +1138,43 @@ pub fn capture_rendered_page(url: &str, origin: &str, raw_html: &str, capture_mo
     cap.mq_stride_desktop = v.get("mq_stride_desktop").and_then(|x| x.as_f64()).unwrap_or(0.0);
     cap.mq_pause_label = v.get("mq_pause_label").and_then(|x| x.as_str()).unwrap_or("").to_string();
     if cap.mq_stride_desktop > 0.0 {
-        let js_speed = measure_marquee_speed_from_js(origin, raw_html);
+        let js_speed = measure_marquee_speed_from_js(expected_origin.as_str(), raw_html);
         cap.mq_speed_px_s = if js_speed > 0.0 { js_speed } else { 18.0 };
     }
     if let Some(arr) = v.get("tab_states").and_then(|x| x.as_array()) {
-        for item in arr {
+        for item in arr.iter().take(64) {
             cap.tab_states.push(CapturedTabState {
                 label: item.get("label").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                 panel_html: item.get("panel_html").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                 figure_html: item.get("figure_html").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                 figure_class: item.get("figure_class").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-                transition: item.get("transition").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                transition: sanitize_probe_css_value(item.get("transition").and_then(|x| x.as_str()).unwrap_or("")),
             });
         }
     }
-    cap.tab_active_color = v.get("tab_active_color").and_then(|x| x.as_str()).unwrap_or("").to_string();
-    cap.tab_active_bg = v.get("tab_active_bg").and_then(|x| x.as_str()).unwrap_or("").to_string();
-    cap.tab_active_underline = v.get("tab_active_underline").and_then(|x| x.as_str()).unwrap_or("").to_string();
-    cap.scrolled_nav_selector = v.get("scrolled_nav_selector").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    cap.tab_active_color = sanitize_probe_css_value(v.get("tab_active_color").and_then(|x| x.as_str()).unwrap_or(""));
+    cap.tab_active_bg = sanitize_probe_css_value(v.get("tab_active_bg").and_then(|x| x.as_str()).unwrap_or(""));
+    cap.tab_active_underline = sanitize_probe_css_value(v.get("tab_active_underline").and_then(|x| x.as_str()).unwrap_or(""));
+    cap.scrolled_nav_selector = sanitize_probe_css_value(v.get("scrolled_nav_selector").and_then(|x| x.as_str()).unwrap_or(""));
     if let Some(arr) = v.get("scrolled_nav_added").and_then(|x| x.as_array()) {
-        for item in arr {
-            if let Some(s) = item.as_str() {
-                cap.scrolled_nav_added.push(s.to_string());
+        for item in arr.iter().take(64) {
+            if let Some(raw_tok) = item.as_str() {
+                let clean = sanitize_probe_class_token(raw_tok);
+                if !clean.is_empty() && !cap.scrolled_nav_added.contains(&clean) {
+                    cap.scrolled_nav_added.push(clean);
+                }
             }
         }
     }
-    cap.scrolled_nav_bg = v.get("scrolled_nav_bg").and_then(|x| x.as_str()).unwrap_or("").to_string();
-    cap.scrolled_nav_backdrop = v.get("scrolled_nav_backdrop").and_then(|x| x.as_str()).unwrap_or("").to_string();
-    cap.scrolled_cta_selector = v.get("scrolled_cta_selector").and_then(|x| x.as_str()).unwrap_or("").to_string();
-    cap.scrolled_cta_bg = v.get("scrolled_cta_bg").and_then(|x| x.as_str()).unwrap_or("").to_string();
-    cap.scrolled_cta_border = v.get("scrolled_cta_border").and_then(|x| x.as_str()).unwrap_or("").to_string();
-    cap.scrolled_cta_shadow = v.get("scrolled_cta_shadow").and_then(|x| x.as_str()).unwrap_or("").to_string();
-    cap.scrolled_cta_color = v.get("scrolled_cta_color").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    cap.scrolled_nav_bg = sanitize_probe_css_value(v.get("scrolled_nav_bg").and_then(|x| x.as_str()).unwrap_or(""));
+    cap.scrolled_nav_backdrop = sanitize_probe_css_value(v.get("scrolled_nav_backdrop").and_then(|x| x.as_str()).unwrap_or(""));
+    cap.scrolled_cta_selector = sanitize_probe_css_value(v.get("scrolled_cta_selector").and_then(|x| x.as_str()).unwrap_or(""));
+    cap.scrolled_cta_bg = sanitize_probe_css_value(v.get("scrolled_cta_bg").and_then(|x| x.as_str()).unwrap_or(""));
+    cap.scrolled_cta_border = sanitize_probe_css_value(v.get("scrolled_cta_border").and_then(|x| x.as_str()).unwrap_or(""));
+    cap.scrolled_cta_shadow = sanitize_probe_css_value(v.get("scrolled_cta_shadow").and_then(|x| x.as_str()).unwrap_or(""));
+    cap.scrolled_cta_color = sanitize_probe_css_value(v.get("scrolled_cta_color").and_then(|x| x.as_str()).unwrap_or(""));
     if let Some(arr) = v.get("accordions").and_then(|x| x.as_array()) {
-        for item in arr {
+        for item in arr.iter().take(128) {
             cap.accordions.push(CapturedAccordion {
                 controls_id: item.get("controls_id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                 panel_html: item.get("panel_html").and_then(|x| x.as_str()).unwrap_or("").to_string(),
@@ -708,12 +1182,17 @@ pub fn capture_rendered_page(url: &str, origin: &str, raw_html: &str, capture_mo
         }
     }
     if let Some(arr) = v.get("scroll_to_buttons").and_then(|x| x.as_array()) {
-        for item in arr {
+        for item in arr.iter().take(64) {
             if let Some(pair) = item.as_array() {
                 if pair.len() == 2 {
                     let t = pair[0].as_str().unwrap_or("").to_string();
-                    let h = pair[1].as_str().unwrap_or("").to_string();
-                    if !t.is_empty() && !h.is_empty() {
+                    let h = pair[1].as_str().unwrap_or("").trim().to_string();
+                    if !t.is_empty()
+                        && h.starts_with('#')
+                        && h.len() > 1
+                        && !h.chars().any(|c| c.is_whitespace() || (c as u32) < 0x20 || c as u32 == 0x7f)
+                        && crate::security::is_safe_url(h.as_str())
+                    {
                         cap.scroll_to_buttons.push((t, h));
                     }
                 }
@@ -721,30 +1200,81 @@ pub fn capture_rendered_page(url: &str, origin: &str, raw_html: &str, capture_mo
         }
     }
     if let Some(arr) = v.get("preset_states").and_then(|x| x.as_array()) {
-        for item in arr {
+        for item in arr.iter().take(64) {
             cap.preset_states.push(CapturedPreset {
                 label: item.get("label").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                 output_html: item.get("output_html").and_then(|x| x.as_str()).unwrap_or("").to_string(),
             });
         }
     }
-    cap.preset_output_selector = v.get("preset_output_selector").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    cap.preset_output_selector = sanitize_probe_css_value(v.get("preset_output_selector").and_then(|x| x.as_str()).unwrap_or(""));
     cap.turnstile_min_h = v.get("turnstile_min_h").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
     cap.has_canvas_stage = v.get("has_canvas_stage").and_then(|x| x.as_bool()).unwrap_or(false);
-    cap.canvas_stage_class = v.get("canvas_stage_class").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    cap.canvas_stage_class = sanitize_probe_class_token(v.get("canvas_stage_class").and_then(|x| x.as_str()).unwrap_or(""));
     cap.copy_buttons = v.get("copy_buttons").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
     cap.controlled_inputs = v.get("controlled_inputs").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
 
     if capture_mobile {
-        if let Some(mob_json) = run_clackium_eval(url, true, MOBILE_PROBE_JS) {
+        if let Some(mob_json) = run_clackium_eval(url, expected_origin.as_str(), true, MOBILE_PROBE_JS) {
             if let Ok(mv) = serde_json::from_str::<serde_json::Value>(mob_json.as_str()) {
-                cap.mq_stride_mobile = mv.get("mq_stride_mobile").and_then(|x| x.as_f64()).unwrap_or(0.0);
-                cap.mobile_drawer_html = mv.get("mobile_drawer_html").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                cap.mobile_drawer_id = mv.get("mobile_drawer_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                cap.mobile_toggle_label = mv.get("mobile_toggle_label").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                cap.mobile_close_label = mv.get("mobile_close_label").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let mob_origin = mv.get("final_origin").and_then(|x| x.as_str()).unwrap_or("");
+                if mob_origin.eq_ignore_ascii_case(expected_origin.as_str()) {
+                    cap.mq_stride_mobile = mv.get("mq_stride_mobile").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                    cap.mobile_drawer_html = mv.get("mobile_drawer_html").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    cap.mobile_drawer_id = mv.get("mobile_drawer_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    cap.mobile_toggle_label = mv.get("mobile_toggle_label").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    cap.mobile_close_label = mv.get("mobile_close_label").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                }
             }
         }
     }
     cap
+}
+
+
+#[test]
+fn test_rt04_and_rt02_render_hardening() {
+    let sc = create_scratch_dir("rt04-test").expect("scratch dir");
+    assert!(std::path::Path::new(sc.path.as_str()).is_dir());
+    assert!(!sc.path.starts_with('-'));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::symlink_metadata(sc.path.as_str()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "scratch dir must be 0700, got {:o}", mode);
+        assert!(!sc.path.starts_with("/tmp/rt04-test"), "must never create directly under /tmp: {}", sc.path);
+    }
+    let p = sc.path.clone();
+    drop(sc);
+    assert!(!std::path::Path::new(p.as_str()).exists());
+
+    // RT-02: capture_rendered_page must reject forbidden metadata / non-http URLs before spawning browser
+    let cap = capture_rendered_page("http://169.254.169.254/latest/meta-data/", "http://169.254.169.254", "", false);
+    assert!(!cap.ok);
+    let cap2 = capture_rendered_page("file:///etc/passwd", "file://", "", false);
+    assert!(!cap2.ok);
+}
+
+#[test]
+fn test_review_render_windows_verbatim_and_playwright_guard() {
+    assert_eq!(strip_windows_verbatim_prefix(r"\\?\C:\Users\dev\click"), "C:/Users/dev/click");
+    assert_eq!(strip_windows_verbatim_prefix("//?/C:/Users/dev/click"), "C:/Users/dev/click");
+    assert_eq!(strip_windows_verbatim_prefix(r"\\?\UNC\srv\share\dir"), "//srv/share/dir");
+    assert_eq!(strip_windows_verbatim_prefix("/var/folders/a/b"), "/var/folders/a/b");
+
+    let script = build_playwright_probe_script(
+        "https://example.com/",
+        "https://example.com",
+        "MAP example.com 93.184.216.34, MAP * ~NOTFOUND",
+        &["/opt/node_modules".to_string()],
+        "",
+        false,
+        "(() => ({ ok: true }))()",
+    );
+    assert!(script.contains("--host-resolver-rules="));
+    assert!(script.contains("--proxy-server=direct://"));
+    assert!(script.contains("chromiumSandbox:true"));
+    assert!(script.contains("ctx.route('**/*'"));
+    assert!(script.contains("ctx.addInitScript("));
+    assert!(script.contains("__clickRealmGuard"));
 }

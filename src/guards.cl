@@ -1,7 +1,7 @@
 // Release guards over the staged output and the project's Worker source.
 // `click build` and `click check` print findings; `--strict` fails on warnings but not advisory notes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use crate::config::SiteConfig;
 use crate::security::{self, AuditFinding};
 
@@ -10,12 +10,116 @@ fn warn(rule: &str, message: String) -> AuditFinding {
 }
 
 fn has_ext(path: &str, exts: &[&str]) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
-    name.rsplit_once('.').map(|(_, ext)| exts.contains(&ext)).unwrap_or(false)
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.rsplit_once('.').map(|(_, ext)| exts.iter().any(|e| ext.eq_ignore_ascii_case(e))).unwrap_or(false)
 }
 
 fn read_lossy(path: &str) -> Result<String, String> {
     std::fs::read(path).map(|b| String::from_utf8_lossy(&b).to_string()).map_err(|e| format!("read {}: {}", path, e))
+}
+
+/// Zero-allocation ASCII case-insensitive byte search (`needle` must be lowercase ASCII).
+fn find_ascii_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let m = needle.len();
+    if m == 0 { return Some(0); }
+    if haystack.len() < m { return None; }
+    let first = needle[0];
+    let last = haystack.len() - m;
+    let mut i = 0usize;
+    while i <= last {
+        if haystack[i].to_ascii_lowercase() == first {
+            let mut k = 1usize;
+            while k < m && haystack[i + k].to_ascii_lowercase() == needle[k] { k += 1; }
+            if k == m { return Some(i); }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn contains_gtag_call_ci(haystack: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while pos < haystack.len() {
+        let Some(rel) = find_ascii_ci(&haystack[pos..], b"gtag(") else { return false; };
+        let at = pos + rel;
+        if at == 0 || !is_ident(haystack[at - 1]) { return true; }
+        pos = at + 5;
+    }
+    false
+}
+
+/// Decode JavaScript `\uXXXX`, `\u{H...}`, `\xXX`, and line-continuation escapes so obfuscated
+/// analytics tokens cannot bypass `forbid_ga`.
+fn decode_js_escapes(src: &str) -> String {
+    if !src.contains('\\') { return src.to_string(); }
+    let b = src.as_bytes();
+    let n = b.len();
+    let mut out = String::with_capacity(n);
+    let mut i = 0usize;
+    while i < n {
+        if b[i] == b'\\' && i + 1 < n {
+            match b[i + 1] {
+                b'x' if i + 3 < n => {
+                    if let Ok(hex_s) = std::str::from_utf8(&b[i + 2..i + 4]) {
+                        if hex_s.bytes().all(|c| c.is_ascii_hexdigit()) {
+                            if let Ok(val) = u8::from_str_radix(hex_s, 16) {
+                                out.push(val as char);
+                                i += 4;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                b'u' if i + 2 < n && b[i + 2] == b'{' => {
+                    let mut j = i + 3;
+                    while j < n && b[j].is_ascii_hexdigit() && j - (i + 3) <= 6 { j += 1; }
+                    if j > i + 3 && j < n && b[j] == b'}' {
+                        if let Ok(hex_s) = std::str::from_utf8(&b[i + 3..j]) {
+                            if let Ok(code) = u32::from_str_radix(hex_s, 16) {
+                                if let Some(ch) = char::from_u32(code) {
+                                    out.push(ch);
+                                    i = j + 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                b'u' if i + 5 < n => {
+                    if let Ok(hex_s) = std::str::from_utf8(&b[i + 2..i + 6]) {
+                        if hex_s.bytes().all(|c| c.is_ascii_hexdigit()) {
+                            if let Ok(code) = u32::from_str_radix(hex_s, 16) {
+                                if let Some(ch) = char::from_u32(code) {
+                                    out.push(ch);
+                                    i += 6;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                b'\n' => {
+                    i += 2;
+                    continue;
+                }
+                b'\r' if i + 2 < n && b[i + 2] == b'\n' => {
+                    i += 3;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if b[i] < 0x80 {
+            out.push(b[i] as char);
+            i += 1;
+        } else {
+            let step = if (b[i] & 0xE0) == 0xC0 { 2 } else if (b[i] & 0xF0) == 0xE0 { 3 } else if (b[i] & 0xF8) == 0xF0 { 4 } else { 1 };
+            let end = (i + step).min(n);
+            out.push_str(&src[i..end]);
+            i = end;
+        }
+    }
+    out
 }
 
 pub fn is_ident(b: u8) -> bool {
@@ -48,6 +152,9 @@ fn code_of(src: &str, dashes: bool) -> String {
     let mut depth = 0usize;
     let mut templates: Vec<usize> = Vec::new();
     let mut in_template = false;
+    // Linear-time guard against O(n^2) unterminated regex/class scans (e.g. `/[/[/[...`).
+    let mut no_rbracket_until = 0usize;
+    let mut failed_regex_budget = n.min(262144).max(8192);
     let mut i = 0usize;
     while i < n {
         let c = b[i];
@@ -79,20 +186,35 @@ fn code_of(src: &str, dashes: bool) -> String {
             i += 2;
             continue;
         }
-        if c == b'/' && regex_can_start(&out) {
+        if c == b'/' && failed_regex_budget > 0 && regex_can_start(&out) {
             let mut j = i + 1;
             let mut class = false;
-            while j < n && b[j] != b'\n' && (class || b[j] != b'/') {
-                if b[j] == b'\\' { j += 1; }
-                else if b[j] == b'[' { class = true; }
-                else if b[j] == b']' { class = false; }
+            let mut aborted = false;
+            let limit = (i + 1).saturating_add(failed_regex_budget).min(n);
+            while j < limit && b[j] != b'\n' && b[j] != b'\r' && (class || b[j] != b'/') {
+                if b[j] == b'\\' {
+                    j += 2;
+                    continue;
+                } else if b[j] == b'[' {
+                    if j < no_rbracket_until {
+                        aborted = true;
+                        break;
+                    }
+                    class = true;
+                } else if b[j] == b']' {
+                    class = false;
+                }
                 j += 1;
             }
-            if j < n && b[j] == b'/' {
+            if !aborted && !class && j < n && b[j] == b'/' {
                 out.extend_from_slice(b"``");
                 i = j + 1;
                 continue;
             }
+            if !aborted && class && (j >= n || b[j] == b'\n' || b[j] == b'\r') {
+                no_rbracket_until = no_rbracket_until.max(j);
+            }
+            failed_regex_budget = failed_regex_budget.saturating_sub(j.saturating_sub(i));
         }
         if c == b'"' || c == b'\'' {
             let start = i + 1;
@@ -337,16 +459,25 @@ pub fn redirect_error_line(src: &str) -> Option<usize> {
     None
 }
 
-/// Whether script code calls `gtag(`, with any spacing.
+/// Whether script code calls `gtag(` (or `window["gtag"](`), with any spacing.
 fn calls_gtag(src: &str) -> bool {
-    if !src.contains("gtag") { return false; }
+    if find_ascii_ci(src.as_bytes(), b"gtag").is_none() { return false; }
     let code = js_code(src);
     let b = code.as_bytes();
-    word_offsets(&code, "gtag").into_iter().any(|at| {
+    for at in word_offsets(&code, "gtag") {
         let mut i = skip_ws(b, at + 4);
+        if i < b.len() && matches!(b[i], b'"' | b'\'' | b'`') {
+            i = skip_ws(b, i + 1);
+            if i < b.len() && b[i] == b']' {
+                i = skip_ws(b, i + 1);
+            } else {
+                continue;
+            }
+        }
         if b[i..].starts_with(b"?.") { i = skip_ws(b, i + 2); }
-        i < b.len() && b[i] == b'('
-    })
+        if i < b.len() && b[i] == b'(' { return true; }
+    }
+    false
 }
 
 /// `id` values used more than once in one document, in first-seen order. `<template>` content is a separate
@@ -373,11 +504,11 @@ pub fn not_found_signals(html: &str) -> Vec<&'static str> {
     let mut found: Vec<&'static str> = Vec::new();
     for (i, (tag, attrs, _)) in tags.iter().enumerate() {
         if inert[i] { continue; }
-        let get = |name: &str| attrs.iter().find(|(k, _)| k == name).map(|(_, v)| v.trim().to_ascii_lowercase()).unwrap_or_default();
+        let get = |name: &str| attrs.iter().find(|(k, _)| k == name).map(|(_, v)| v.trim()).unwrap_or("");
         let signal = match tag.as_str() {
-            "link" if get("rel") == "canonical" => "canonical",
-            "link" if get("rel") == "alternate" && !get("hreflang").is_empty() => "hreflang",
-            "meta" if get("property") == "og:url" => "og:url",
+            "link" if get("rel").eq_ignore_ascii_case("canonical") => "canonical",
+            "link" if get("rel").eq_ignore_ascii_case("alternate") && !get("hreflang").is_empty() => "hreflang",
+            "meta" if get("property").eq_ignore_ascii_case("og:url") => "og:url",
             _ => continue,
         };
         if !found.contains(&signal) { found.push(signal); }
@@ -386,12 +517,14 @@ pub fn not_found_signals(html: &str) -> Vec<&'static str> {
 }
 
 fn csp_allows_wasm(policy: &str) -> bool {
-    let directive = |name: &str| -> Option<Vec<String>> {
-        policy.split(';').map(|d| d.split_whitespace().map(|t| t.to_ascii_lowercase()).collect::<Vec<String>>())
-            .find(|d| d.first().map(|f| f == name).unwrap_or(false))
+    let find_dir = |name: &str| -> Option<&str> {
+        policy.split(';').find(|d| {
+            d.split_whitespace().next().map(|f| f.eq_ignore_ascii_case(name)).unwrap_or(false)
+        })
     };
-    directive("script-src").or_else(|| directive("default-src"))
-        .map(|d| d.iter().any(|t| t == "'wasm-unsafe-eval'" || t == "'unsafe-eval'")).unwrap_or(false)
+    find_dir("script-src").or_else(|| find_dir("default-src"))
+        .map(|d| d.split_whitespace().skip(1).any(|t| t.eq_ignore_ascii_case("'wasm-unsafe-eval'") || t.eq_ignore_ascii_case("'unsafe-eval'")))
+        .unwrap_or(false)
 }
 
 /// URL path a staged file is served at.
@@ -476,6 +609,47 @@ fn worker_files(project_dir: &str, findings: &mut Vec<AuditFinding>) -> Vec<Stri
     files
 }
 
+fn check_forbid_ga(rel: &str, path: &str, cached_text: Option<&str>) -> Result<Option<&'static str>, String> {
+    if has_ext(rel, &["wasm"]) {
+        let bytes = std::fs::read(path).map_err(|e| format!("read {}: {}", path, e))?;
+        if find_ascii_ci(&bytes, b"googletagmanager").is_some() { return Ok(Some("googletagmanager")); }
+        if find_ascii_ci(&bytes, b"google-analytics").is_some() { return Ok(Some("google-analytics")); }
+        if contains_gtag_call_ci(&bytes) { return Ok(Some("gtag(")); }
+        return Ok(None);
+    }
+    let owned_raw;
+    let source = match cached_text {
+        Some(t) => t,
+        None => {
+            owned_raw = read_lossy(path)?;
+            owned_raw.as_str()
+        }
+    };
+    let is_markup = has_ext(rel, &["html", "htm", "svg", "xml"]);
+    let is_script = has_ext(rel, &["js", "mjs"]);
+    let owned_html;
+    let after_html = if is_markup && source.contains('&') {
+        owned_html = security::decode_html_entities(source);
+        owned_html.as_str()
+    } else {
+        source
+    };
+    let owned_js;
+    let decoded = if after_html.contains('\\') {
+        owned_js = decode_js_escapes(after_html);
+        owned_js.as_str()
+    } else {
+        after_html
+    };
+    let bytes = decoded.as_bytes();
+    if find_ascii_ci(bytes, b"googletagmanager").is_some() { return Ok(Some("googletagmanager")); }
+    if find_ascii_ci(bytes, b"google-analytics").is_some() { return Ok(Some("google-analytics")); }
+    let gtag = contains_gtag_call_ci(bytes)
+        || (is_script && calls_gtag(decoded))
+        || (has_ext(rel, &["html", "htm"]) && security::inline_scripts(decoded).iter().any(|s| calls_gtag(s)));
+    if gtag { Ok(Some("gtag(")) } else { Ok(None) }
+}
+
 /// Run every guard on `staging` (the output about to be published) and the Worker source in `project_dir`.
 /// `manifest_csp`: see `wasm_csp_finding`.
 pub fn run(project_dir: &str, staging: &str, cfg: &SiteConfig, manifest_csp: Option<&str>) -> Result<Vec<AuditFinding>, String> {
@@ -490,6 +664,7 @@ pub fn run(project_dir: &str, staging: &str, cfg: &SiteConfig, manifest_csp: Opt
     let mut pages: Vec<(String, String)> = Vec::new();
     for rel in &rels {
         let path = format!("{}{}", prefix, rel);
+        let mut cached_text: Option<String> = None;
         if has_ext(rel, &["html", "htm"]) {
             let html = read_lossy(&path)?;
             payments.note(&html);
@@ -505,13 +680,20 @@ pub fn run(project_dir: &str, staging: &str, cfg: &SiteConfig, manifest_csp: Opt
                 let more = if dups.len() > 8 { format!(" and {} more", dups.len() - 8) } else { String::new() };
                 findings.push(warn("duplicate-id", format!("/{}: {}{}", rel, list.join(", "), more)));
             }
-            if security::live_scripts(&html).iter().any(|(_, s)| turnstile_ready_line(s).is_some()) {
+            let scripts = security::live_scripts(&html);
+            if scripts.iter().any(|(_, s)| turnstile_ready_line(s).is_some()) {
                 findings.push(warn("turnstile-ready", turnstile_message(&format!("/{} inline script", rel))));
             }
-            if security::live_scripts(&html).iter().any(|(_, s)| crate::focusout::unguarded_close_line(s).is_some()) {
+            if scripts.iter().any(|(_, s)| crate::focusout::unguarded_close_line(s).is_some()) {
                 findings.push(focusout_finding(&format!("/{} inline script", rel)));
             }
+            if cfg.forbid_ga {
+                if let Some(token) = check_forbid_ga(rel, &path, Some(&html))? {
+                    findings.push(warn("forbid-ga", format!("/{}: contains '{}' while security.forbid_ga = true", rel, token)));
+                }
+            }
             pages.push((rel.clone(), html));
+            continue;
         } else if has_ext(rel, &["js", "mjs"]) {
             let js = read_lossy(&path)?;
             payments.note(&js);
@@ -522,16 +704,10 @@ pub fn run(project_dir: &str, staging: &str, cfg: &SiteConfig, manifest_csp: Opt
             if rel == "_worker.js" || rel.starts_with("_worker.js/") {
                 if let Some(line) = redirect_error_line(&js) { findings.push(redirect_finding(&format!("/{}:{}", rel, line))); }
             }
+            cached_text = Some(js);
         }
-        if cfg.forbid_ga && (rel == "_headers" || has_ext(rel, &["html", "htm", "js", "mjs", "css", "json", "xml", "svg", "txt", "webmanifest", "wasm"])) {
-            let source = read_lossy(&path)?;
-            let text = source.to_ascii_lowercase();
-            let gtag = text.match_indices("gtag(").any(|(at, _)| at == 0 || !is_ident(text.as_bytes()[at - 1]))
-                || (has_ext(rel, &["js", "mjs"]) && calls_gtag(&source))
-                || (has_ext(rel, &["html", "htm"]) && security::inline_scripts(&source).iter().any(|s| calls_gtag(s)));
-            let hit = ["googletagmanager", "google-analytics"].iter().find(|t| text.contains(**t)).copied()
-                .or(if gtag { Some("gtag(") } else { None });
-            if let Some(token) = hit {
+        if cfg.forbid_ga && (rel == "_headers" || has_ext(rel, &["js", "mjs", "css", "json", "xml", "svg", "txt", "webmanifest", "wasm"])) {
+            if let Some(token) = check_forbid_ga(rel, &path, cached_text.as_deref())? {
                 findings.push(warn("forbid-ga", format!("/{}: contains '{}' while security.forbid_ga = true", rel, token)));
             }
         }
@@ -569,22 +745,83 @@ pub fn asset_size_finding(rel: &str, bytes: u64, deploy_target: &str) -> Option<
 }
 
 /// `*` and `?` stay within one path segment, `**` does not.
+/// Iterative O(P * S) matcher: zero-alloc two-pointer when there is no `**`,
+/// and exact two-row NFA DP when `**` is present (never exponential).
 fn glob_matches(p: &[u8], s: &[u8]) -> bool {
-    match p.first() {
-        None => s.is_empty(),
-        Some(b'*') if p.starts_with(b"**/") && glob_matches(&p[3..], s) => true,
-        Some(b'*') => {
-            let deep = p.starts_with(b"**");
-            let rest = if deep { &p[2..] } else { &p[1..] };
-            for k in 0..=s.len() {
-                if glob_matches(rest, &s[k..]) { return true; }
-                if k < s.len() && s[k] == b'/' && !deep { return false; }
+    let has_deep = p.len() >= 2 && p.windows(2).any(|w| w == b"**");
+    if !has_deep {
+        let (mut pi, mut si) = (0usize, 0usize);
+        let (mut star_p, mut star_s) = (usize::MAX, 0usize);
+        while si < s.len() {
+            if pi < p.len() && ((p[pi] == b'?' && s[si] != b'/') || p[pi] == s[si]) {
+                pi += 1;
+                si += 1;
+            } else if pi < p.len() && p[pi] == b'*' {
+                star_p = pi;
+                star_s = si;
+                pi += 1;
+            } else if star_p != usize::MAX && s[star_s] != b'/' {
+                star_s += 1;
+                si = star_s;
+                pi = star_p + 1;
+            } else {
+                return false;
             }
-            false
         }
-        Some(b'?') => !s.is_empty() && s[0] != b'/' && glob_matches(&p[1..], &s[1..]),
-        Some(c) => s.first() == Some(c) && glob_matches(&p[1..], &s[1..]),
+        while pi < p.len() && p[pi] == b'*' { pi += 1; }
+        return pi == p.len();
     }
+
+    let m = s.len();
+    let mut dp = vec![false; m + 1];
+    let mut next = vec![false; m + 1];
+    dp[0] = true;
+    let mut pi = 0usize;
+    while pi < p.len() {
+        for v in next.iter_mut() { *v = false; }
+        if p[pi..].starts_with(b"**/") {
+            let mut seen = false;
+            for j in 0..=m {
+                if dp[j] {
+                    next[j] = true;
+                    seen = true;
+                }
+                if seen && j > 0 && s[j - 1] == b'/' {
+                    next[j] = true;
+                }
+            }
+            pi += 3;
+        } else if p[pi..].starts_with(b"**") {
+            let mut seen = false;
+            for j in 0..=m {
+                if dp[j] { seen = true; }
+                next[j] = seen;
+            }
+            pi += 2;
+        } else if p[pi] == b'*' {
+            let mut seen = false;
+            for j in 0..=m {
+                if dp[j] { seen = true; }
+                next[j] = seen;
+                if j < m && s[j] == b'/' { seen = false; }
+            }
+            pi += 1;
+        } else if p[pi] == b'?' {
+            for j in 0..m {
+                if dp[j] && s[j] != b'/' { next[j + 1] = true; }
+            }
+            pi += 1;
+        } else {
+            let c = p[pi];
+            for j in 0..m {
+                if dp[j] && s[j] == c { next[j + 1] = true; }
+            }
+            pi += 1;
+        }
+        std::mem::swap(&mut dp, &mut next);
+        if !dp.iter().any(|x| *x) { return false; }
+    }
+    dp[m]
 }
 
 /// JSON with comments and trailing commas, as wrangler reads it, turned into plain JSON.
@@ -787,9 +1024,9 @@ fn page_weight(staging: &str, cfg: &SiteConfig, rel: &str, html: &str, known: &m
         }
     }
     let binder = crate::wasm::binder_path();
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     while let Some(file) = queue.pop() {
-        if seen.contains(&file) { continue; }
+        if !seen.insert(file.clone()) { continue; }
         if !known.contains_key(&file) {
             let text = read_lossy(&format!("{}/{}", staging, file))?;
             // The binder loads only the modules named in `data-click-wasm`, which are in the queue already
@@ -800,7 +1037,6 @@ fn page_weight(staging: &str, cfg: &SiteConfig, rel: &str, html: &str, known: &m
             js += *bytes;
             note(deps, &file, &mut queue, &mut unknown);
         }
-        seen.push(file);
     }
     for f in &wasm_files { wasm += std::fs::metadata(format!("{}/{}", staging, f)).map(|m| m.len() as usize).unwrap_or(0); }
     Ok(if unknown { (None, None) } else { (Some(js), Some(wasm)) })
@@ -830,12 +1066,11 @@ pub fn weigh_pages(staging: &str, cfg: &SiteConfig, pages: &mut Vec<crate::build
 
 /// Interface parts that a script builds by hand although Click has them without JavaScript.
 pub fn replaceable_parts(js: &str) -> Vec<&'static str> {
-    let low = js.to_ascii_lowercase();
-    let has = |words: &[&str]| words.iter().any(|w| low.contains(*w));
-    let toggles = has(&["aria-expanded", "classlist.toggle", "classlist.add", ".hidden="]) || has(&[".hidden ="]);
-    let listens = has(&["addeventlistener", "onclick"]);
+    let jb = js.as_bytes();
+    let has = |words: &[&str]| words.iter().any(|w| find_ascii_ci(jb, w.as_bytes()).is_some());
     let mut found: Vec<&'static str> = Vec::new();
-    if !listens { return found; }
+    if !has(&["addeventlistener", "onclick"]) { return found; }
+    let toggles = has(&["aria-expanded", "classlist.toggle", "classlist.add", ".hidden=", ".hidden ="]);
     if toggles && has(&["accordion", "faq-", "faq_", ".faq"]) { found.push("accordion (<ClickAccordion>)"); }
     if has(&["role=\"tab\"", "role='tab'", "role=tab]", "aria-selected"]) && has(&["tabpanel", "tablist", "role=\"tab\"", "role='tab'", "role=tab]", "data-tab"]) { found.push("tabs (<ClickTabs>)"); }
     if toggles && has(&["hamburger", "mobile-menu", "mobilemenu", "menu-toggle", "menutoggle", "nav-toggle", "navtoggle", "menu-btn", "menu-button", "burger"]) { found.push("mobile menu (<ClickMenu>)"); }
@@ -884,22 +1119,21 @@ fn client_script_findings(rels: &[String], prefix: &str, cfg: &SiteConfig, pages
         for (_, inline) in security::live_scripts(html) { if !inline.trim().is_empty() { scripts.push((format!("/{} inline script", rel), inline)); } }
     }
     // The same inline script on every page is one finding
-    let mut reported: Vec<String> = Vec::new();
+    let mut reported: HashSet<String> = HashSet::new();
     for (place, js) in &scripts {
         let parts = replaceable_parts(js);
         if parts.is_empty() { continue; }
         let digest = std::crypto::sha256::str(js);
-        if reported.contains(&digest) { continue; }
-        reported.push(digest);
+        if !reported.insert(digest) { continue; }
         findings.push(info("js-replaceable", format!("{}: seems to build {} by hand; Click has this without JavaScript", place, parts.join(", "))));
     }
 
     let files: Vec<&(String, String)> = scripts.iter().filter(|(p, _)| !p.ends_with(" inline script")).collect();
-    let mut named: Vec<String> = Vec::new();
+    let mut named: HashSet<String> = HashSet::new();
     for (name, heavy, signs) in LIBRARIES {
         let hits: Vec<String> = files.iter().filter(|(_, js)| signs.iter().any(|s| js.contains(*s))).map(|(p, _)| p.clone()).collect();
         if hits.is_empty() || (!heavy && hits.len() < 2) { continue; }
-        for h in &hits { if hits.len() > 1 { named.push(h.clone()); } }
+        for h in &hits { if hits.len() > 1 { named.insert(h.clone()); } }
         let place = format!("{}{}", hits.iter().take(4).cloned().collect::<Vec<String>>().join(", "), if hits.len() > 4 { format!(" and {} more", hits.len() - 4) } else { String::new() });
         findings.push(info("js-duplicate-lib", if hits.len() > 1 { format!("{} is in {} client scripts: {}. Load one shared copy", name, hits.len(), place) }
             else { format!("{}: contains {}, a large library for browsers; do this work at build time or with a small function", place, name) }));

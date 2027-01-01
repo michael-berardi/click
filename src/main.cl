@@ -35,93 +35,141 @@ fn print_help() {
     println!("  click --version                                Print version");
 }
 
-fn parse_flag_str(args: &[String], flag: &str, default: &str) -> String {
-    let mut i: usize = 0;
-    while i < args.len() {
-        if args[i] == flag && i + 1 < args.len() {
-            return args[i + 1].clone();
-        }
-        i += 1;
-    }
-    default.to_string()
+struct ParsedCli {
+    positionals: Vec<String>,
+    bools: std::collections::HashSet<String>,
+    values: std::collections::HashMap<String, Vec<String>>,
 }
 
-/// The `--target` of `build` and `check`, lowercase, or "" when absent. `--target aws` and `--target=aws` both work.
-fn parse_target(args: &[String]) -> Result<String, String> {
-    let mut target = String::new();
-    let mut i: usize = 0;
-    while i < args.len() {
-        let value = if args[i] == "--target" { i += 1; args.get(i).cloned().unwrap_or_default() }
-            else if let Some(v) = args[i].strip_prefix("--target=") { v.to_string() }
-            else { i += 1; continue; };
-        i += 1;
-        let low = value.to_ascii_lowercase();
-        if value.is_empty() || value.starts_with('-') { return Err("missing value for --target (all, cloudflare, aws, local)".to_string()); }
-        if !matches!(low.as_str(), "all" | "cloudflare" | "aws" | "local") {
-            return Err(format!("unknown --target '{}'; use one of: all, cloudflare, aws, local", value));
-        }
-        target = low;
+impl ParsedCli {
+    fn has(&self, flag: &str) -> bool {
+        self.bools.contains(flag)
     }
-    Ok(target)
-}
 
-fn parse_flag_all(args: &[String], flag: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let mut i: usize = 0;
-    while i < args.len() {
-        if args[i] == flag && i + 1 < args.len() {
-            for item in args[i + 1].split(",") {
-                let t = item.trim();
-                if !t.is_empty() {
-                    out.push(t.to_string());
+    fn last(&self, flag: &str) -> Option<&str> {
+        self.values.get(flag).and_then(|v| v.last()).map(|s| s.as_str())
+    }
+
+    fn all_csv(&self, flag: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        if let Some(vals) = self.values.get(flag) {
+            for raw in vals {
+                for item in raw.split(',') {
+                    let t = item.trim();
+                    if !t.is_empty() {
+                        out.push(t.to_string());
+                    }
                 }
             }
-            i += 2;
-            continue;
         }
-        i += 1;
+        out
     }
-    out
+
+    fn usize_checked(&self, flag: &str, default: usize, min: usize, max: usize) -> Result<usize, String> {
+        let Some(val) = self.last(flag) else {
+            return Ok(default);
+        };
+        let parsed = val
+            .parse::<usize>()
+            .map_err(|_| format!("invalid integer '{}' for {}", val, flag))?;
+        if parsed < min || parsed > max {
+            return Err(format!("value {} for {} out of range ({}..={})", parsed, flag, min, max));
+        }
+        Ok(parsed)
+    }
 }
 
-fn parse_flag_usize_checked(args: &[String], flag: &str, default: usize, min: usize, max: usize) -> Result<usize, String> {
+fn parse_cli_args(args: &[String], bool_flags: &[&str], value_flags: &[&str]) -> Result<ParsedCli, String> {
+    let mut parsed = ParsedCli {
+        positionals: Vec::new(),
+        bools: std::collections::HashSet::new(),
+        values: std::collections::HashMap::new(),
+    };
     let mut i: usize = 0;
-    while i < args.len() {
-        if args[i] == flag {
-            let Some(val) = args.get(i + 1) else {
-                return Err(format!("missing value for {}", flag));
-            };
-            let parsed = val.parse::<usize>()
-                .map_err(|_| format!("invalid integer {} for {}", val, flag))?;
-            if parsed < min || parsed > max {
-                return Err(format!("value {} for {} out of range ({}..={})", parsed, flag, min, max));
-            }
-            return Ok(parsed);
-        }
-        i += 1;
-    }
-    Ok(default)
-}
-
-fn first_positional(args: &[String], default: &str) -> String {
-    let mut i: usize = 0;
+    let mut only_pos = false;
     while i < args.len() {
         let a = args[i].as_str();
-        if matches!(
-            a,
-            "--host" | "--port" | "-n" | "-c" | "-e" | "--target"
-            | "--max-conns" | "--max-conns-per-ip" | "--trusted-proxy"
-        ) {
-            i += 2;
-            continue;
-        }
-        if a.starts_with("-") {
+        if only_pos {
+            parsed.positionals.push(a.to_string());
             i += 1;
             continue;
         }
-        return a.to_string();
+        if a == "--" {
+            only_pos = true;
+            i += 1;
+            continue;
+        }
+        if a.starts_with("--") {
+            if let Some((flag, val)) = a.split_once('=') {
+                if value_flags.iter().any(|f| *f == flag) {
+                    if val.is_empty() {
+                        return Err(format!("missing value for {}", flag));
+                    }
+                    parsed.values.entry(flag.to_string()).or_default().push(val.to_string());
+                    i += 1;
+                    continue;
+                }
+                if bool_flags.iter().any(|f| *f == flag) {
+                    return Err(format!("flag {} does not take a value", flag));
+                }
+                return Err(format!("unknown flag '{}'", flag));
+            }
+            if bool_flags.iter().any(|f| *f == a) {
+                parsed.bools.insert(a.to_string());
+                i += 1;
+                continue;
+            }
+            if value_flags.iter().any(|f| *f == a) {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(format!("missing value for {}", a));
+                };
+                parsed.values.entry(a.to_string()).or_default().push(val.clone());
+                i += 2;
+                continue;
+            }
+            return Err(format!("unknown flag '{}'", a));
+        }
+        if a.starts_with('-') && a.len() > 1 {
+            if bool_flags.iter().any(|f| *f == a) {
+                parsed.bools.insert(a.to_string());
+                i += 1;
+                continue;
+            }
+            if value_flags.iter().any(|f| *f == a) {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(format!("missing value for {}", a));
+                };
+                parsed.values.entry(a.to_string()).or_default().push(val.clone());
+                i += 2;
+                continue;
+            }
+            return Err(format!("unknown flag '{}'", a));
+        }
+        parsed.positionals.push(a.to_string());
+        i += 1;
     }
-    default.to_string()
+    Ok(parsed)
+}
+
+fn parse_target(args: &[String]) -> Result<String, String> {
+    let cli = parse_cli_args(args, &["--strict"], &["--target"])?;
+    validate_target_opt(cli.last("--target"))
+}
+
+fn validate_target_opt(raw: Option<&str>) -> Result<String, String> {
+    let Some(value) = raw else { return Ok(String::new()); };
+    let low = value.to_ascii_lowercase();
+    if value.is_empty() || value.starts_with('-') {
+        return Err("missing value for --target (all, cloudflare, aws, local)".to_string());
+    }
+    if !matches!(low.as_str(), "all" | "cloudflare" | "aws" | "local") {
+        return Err(format!("unknown --target '{}'; use one of: all, cloudflare, aws, local", value));
+    }
+    Ok(low)
+}
+
+fn has_ctl_bytes(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7f)
 }
 
 fn fmt_codec(bytes: usize, ok: bool) -> String {
@@ -152,97 +200,68 @@ fn main() {
         }
         "update" => update::run_update_cli(&rest),
         "port" => {
-            let mut pos_args: Vec<String> = Vec::new();
-            let mut idx: usize = 0;
-            let mut use_sitemap = false;
-            let mut use_render = true;
-            let mut strict_port = false;
-            let mut capture_canvas = false;
-            let mut force_port = false;
-            while idx < rest.len() {
-                let a = rest[idx].as_str();
-                if a == "--sitemap" {
-                    use_sitemap = true;
-                    idx += 1;
-                    continue;
+            let parsed = parse_cli_args(
+                &rest,
+                &["--sitemap", "--no-render", "--render", "--strict", "--capture-canvas", "--force"],
+                &["--from-url", "--routes", "--form-action", "--max-pages"],
+            );
+            match parsed {
+                Err(e) => {
+                    eprintln!("click port: {}", e);
+                    2
                 }
-                if a == "--no-render" {
-                    use_render = false;
-                    idx += 1;
-                    continue;
-                }
-                if a == "--render" {
-                    use_render = true;
-                    idx += 1;
-                    continue;
-                }
-                if a == "--strict" {
-                    strict_port = true;
-                    idx += 1;
-                    continue;
-                }
-                if a == "--capture-canvas" {
-                    capture_canvas = true;
-                    idx += 1;
-                    continue;
-                }
-                if a == "--force" {
-                    force_port = true;
-                    idx += 1;
-                    continue;
-                }
-                if a.starts_with("--") {
-                    idx += 2;
-                    continue;
-                }
-                pos_args.push(rest[idx].clone());
-                idx += 1;
-            }
-            if pos_args.is_empty() {
-                eprintln!("click port: provide an Astro/Next.js project directory or live URL");
-                eprintln!("  example: click port ./my-astro-site ./my-click-site");
-                eprintln!("  example: click port https://example.com ./my-click-site --sitemap");
-                2
-            } else {
-                let source = pos_args[0].as_str();
-                let out_dir = if pos_args.len() >= 2 { pos_args[1].as_str() } else { "click-ported" };
-                let from_url = parse_flag_str(&rest, "--from-url", "");
-                let routes_csv = parse_flag_str(&rest, "--routes", "");
-                let form_action = parse_flag_str(&rest, "--form-action", "");
-                match parse_flag_usize_checked(&rest, "--max-pages", 0, 0, 100_000) {
-                    Err(e) => {
-                        eprintln!("click port: {}", e);
+                Ok(cli) => {
+                    if cli.positionals.is_empty() {
+                        eprintln!("click port: provide an Astro/Next.js project directory or live URL");
+                        eprintln!("  example: click port ./my-astro-site ./my-click-site");
+                        eprintln!("  example: click port https://example.com ./my-click-site --sitemap");
                         2
-                    }
-                    Ok(max_pages) => {
-                        let opts = port::PortOptions {
-                            from_url,
-                            routes_csv,
-                            max_pages,
-                            use_sitemap,
-                            use_render,
-                            strict: strict_port,
-                            capture_canvas,
-                            form_action,
-                            force: force_port,
-                        };
-                        match port::run_port_with_options(source, out_dir, &opts) {
-                            Ok(rep) => {
-                                println!("click port complete ({}, mode: {}) -> {}", rep.framework, rep.mode, rep.out_dir);
-                                println!("  pages ported     : {}", rep.pages_ported);
-                                println!("  assets localized : {}", rep.assets_copied);
-                                println!("  scripts stripped : {} (client JS -> 0 B)", rep.scripts_stripped);
-                                println!("  islands unwrapped: {}", rep.islands_unwrapped);
-                                println!("  zero-JS widgets  : {}", rep.zero_js_widgets);
-                                println!("  raw CSS captured : {} B (auto tree-shaken per page on `click build`)", rep.css_bytes);
-                                for w in &rep.warnings { eprintln!("  [warn] {}", w); }
-                                for g in &rep.gaps { eprintln!("  [gap]  {}", g); }
-                                println!("Next: click build {} && click serve {}", rep.out_dir, rep.out_dir);
-                                0
-                            }
+                    } else if cli.positionals.len() > 2 {
+                        eprintln!("click port: unexpected extra positional argument '{}'", cli.positionals[2]);
+                        2
+                    } else {
+                        let source = cli.positionals[0].as_str();
+                        let out_dir = if cli.positionals.len() >= 2 { cli.positionals[1].as_str() } else { "click-ported" };
+                        let from_url = cli.last("--from-url").unwrap_or("").to_string();
+                        let routes_csv = cli.last("--routes").unwrap_or("").to_string();
+                        let form_action = cli.last("--form-action").unwrap_or("").to_string();
+                        let use_render = !cli.has("--no-render") || cli.has("--render");
+                        match cli.usize_checked("--max-pages", 0, 0, 100_000) {
                             Err(e) => {
                                 eprintln!("click port: {}", e);
-                                1
+                                2
+                            }
+                            Ok(max_pages) => {
+                                let opts = port::PortOptions {
+                                    from_url,
+                                    routes_csv,
+                                    max_pages,
+                                    use_sitemap: cli.has("--sitemap"),
+                                    use_render,
+                                    strict: cli.has("--strict"),
+                                    capture_canvas: cli.has("--capture-canvas"),
+                                    form_action,
+                                    force: cli.has("--force"),
+                                };
+                                match port::run_port_with_options(source, out_dir, &opts) {
+                                    Ok(rep) => {
+                                        println!("click port complete ({}, mode: {}) -> {}", rep.framework, rep.mode, rep.out_dir);
+                                        println!("  pages ported     : {}", rep.pages_ported);
+                                        println!("  assets localized : {}", rep.assets_copied);
+                                        println!("  scripts stripped : {} (client JS -> 0 B)", rep.scripts_stripped);
+                                        println!("  islands unwrapped: {}", rep.islands_unwrapped);
+                                        println!("  zero-JS widgets  : {}", rep.zero_js_widgets);
+                                        println!("  raw CSS captured : {} B (auto tree-shaken per page on `click build`)", rep.css_bytes);
+                                        for w in &rep.warnings { eprintln!("  [warn] {}", w); }
+                                        for g in &rep.gaps { eprintln!("  [gap]  {}", g); }
+                                        println!("Next: click build {} && click serve {}", rep.out_dir, rep.out_dir);
+                                        0
+                                    }
+                                    Err(e) => {
+                                        eprintln!("click port: {}", e);
+                                        1
+                                    }
+                                }
                             }
                         }
                     }
@@ -250,156 +269,242 @@ fn main() {
             }
         }
         "new" => {
-            let target = first_positional(&rest, "my-click-site");
-            let force = rest.iter().any(|a| a == "--force");
-            match scaffold::create_project_opts(target.as_str(), force) {
-                Ok(_) => {
-                    println!("Created zero-JS Click project in {}", target);
-                    println!("Next: click dev {}", target);
-                    0
-                }
+            match parse_cli_args(&rest, &["--force"], &[]) {
                 Err(e) => {
                     eprintln!("click new: {}", e);
-                    1
+                    2
+                }
+                Ok(cli) => {
+                    if cli.positionals.len() > 1 {
+                        eprintln!("click new: unexpected extra argument '{}'", cli.positionals[1]);
+                        2
+                    } else {
+                        let target = cli.positionals.first().map(|s| s.as_str()).unwrap_or("my-click-site");
+                        let force = cli.has("--force");
+                        match scaffold::create_project_opts(target, force) {
+                            Ok(_) => {
+                                println!("Created zero-JS Click project in {}", target);
+                                println!("Next: click dev {}", target);
+                                0
+                            }
+                            Err(e) => {
+                                eprintln!("click new: {}", e);
+                                1
+                            }
+                        }
+                    }
                 }
             }
         }
         "build" => {
-            let dir = first_positional(&rest, ".");
-            let strict = rest.iter().any(|a| a == "--strict");
-            let parsed = parse_target(&rest);
-            if let Err(e) = &parsed {
-                eprintln!("click build: {}", e);
-                2
-            } else {
-                let target = parsed.unwrap_or_default();
-                let bopts = builder::BuildOptions {
-                    fail_on_audit_error: true,
-                    fail_on_warning: strict,
-                    publish_output: true,
-                    fast_compress: false,
-                    deploy_target_override: target,
-                };
-                match builder::build_site_ex(dir.as_str(), &bopts) {
-                    Ok(rep) => {
-                        println!(
-                            "click build: {} pages, {} assets in {} ms ({})",
-                            rep.pages.len(),
-                            rep.assets_copied,
-                            rep.duration_ms,
-                            rep.script_summary()
-                        );
-                        for p in &rep.pages {
-                            println!(
-                                "  {:24} raw={:6} B  br={}  zst={}  gz={}  transfer={}",
-                                p.route,
-                                p.raw_bytes,
-                                fmt_codec(p.br_bytes, p.br_ok),
-                                fmt_codec(p.zst_bytes, p.zst_ok),
-                                fmt_codec(p.gz_bytes, p.gz_ok),
-                                p.transfer.as_ref().map(|t| format!("{} B ({})", t.bytes, t.codec)).unwrap_or("not measured".to_string())
-                            );
+            match parse_cli_args(&rest, &["--strict"], &["--target"]) {
+                Err(e) => {
+                    eprintln!("click build: {}", e);
+                    2
+                }
+                Ok(cli) => {
+                    if cli.positionals.len() > 1 {
+                        eprintln!("click build: unexpected extra argument '{}'", cli.positionals[1]);
+                        2
+                    } else {
+                        let dir = cli.positionals.first().map(|s| s.as_str()).unwrap_or(".");
+                        let strict = cli.has("--strict");
+                        match validate_target_opt(cli.last("--target")) {
+                            Err(e) => {
+                                eprintln!("click build: {}", e);
+                                2
+                            }
+                            Ok(target) => {
+                                let bopts = builder::BuildOptions {
+                                    fail_on_audit_error: true,
+                                    fail_on_warning: strict,
+                                    publish_output: true,
+                                    fast_compress: false,
+                                    deploy_target_override: target,
+                                };
+                                match builder::build_site_ex(dir, &bopts) {
+                                    Ok(rep) => {
+                                        println!(
+                                            "click build: {} pages, {} assets in {} ms ({})",
+                                            rep.pages.len(),
+                                            rep.assets_copied,
+                                            rep.duration_ms,
+                                            rep.script_summary()
+                                        );
+                                        for p in &rep.pages {
+                                            println!(
+                                                "  {:24} raw={:6} B  br={}  zst={}  gz={}  transfer={}",
+                                                p.route,
+                                                p.raw_bytes,
+                                                fmt_codec(p.br_bytes, p.br_ok),
+                                                fmt_codec(p.zst_bytes, p.zst_ok),
+                                                fmt_codec(p.gz_bytes, p.gz_ok),
+                                                p.transfer.as_ref().map(|t| format!("{} B ({})", t.bytes, t.codec)).unwrap_or("not measured".to_string())
+                                            );
+                                        }
+                                        for f in &rep.findings {
+                                            eprintln!("  [{}] {}: {}", f.severity, f.rule, f.message);
+                                        }
+                                        0
+                                    }
+                                    Err(e) => {
+                                        eprintln!("click build: {}", e);
+                                        1
+                                    }
+                                }
+                            }
                         }
-                        for f in &rep.findings {
-                            eprintln!("  [{}] {}: {}", f.severity, f.rule, f.message);
-                        }
-                        0
-                    }
-                    Err(e) => {
-                        eprintln!("click build: {}", e);
-                        1
                     }
                 }
             }
         }
         "check" => {
-            let dir = first_positional(&rest, ".");
-            let strict = rest.iter().any(|a| a == "--strict");
-            let target = match parse_target(&rest) {
-                Ok(target) => target,
+            match parse_cli_args(&rest, &["--strict"], &["--target"]) {
                 Err(e) => {
                     eprintln!("click check: {}", e);
-                    std::process::exit(2);
+                    2
                 }
-            };
-            let copts = builder::BuildOptions {
-                fail_on_audit_error: false,
-                fail_on_warning: false,
-                publish_output: false,
-                fast_compress: false,
-                deploy_target_override: target,
-            };
-            match builder::build_site_ex(dir.as_str(), &copts) {
-                Ok(rep) => {
-                    let errs = rep.findings.iter().filter(|f| f.severity == "error").count();
-                    let warns = rep.findings.iter().filter(|f| f.severity == "warn").count();
-                    for f in &rep.findings {
-                        println!("[{}] {}: {}", f.severity, f.rule, f.message);
+                Ok(cli) => {
+                    if cli.positionals.len() > 1 {
+                        eprintln!("click check: unexpected extra argument '{}'", cli.positionals[1]);
+                        2
+                    } else {
+                        let dir = cli.positionals.first().map(|s| s.as_str()).unwrap_or(".");
+                        let strict = cli.has("--strict");
+                        match validate_target_opt(cli.last("--target")) {
+                            Err(e) => {
+                                eprintln!("click check: {}", e);
+                                2
+                            }
+                            Ok(target) => {
+                                let copts = builder::BuildOptions {
+                                    fail_on_audit_error: false,
+                                    fail_on_warning: false,
+                                    publish_output: false,
+                                    fast_compress: false,
+                                    deploy_target_override: target,
+                                };
+                                match builder::build_site_ex(dir, &copts) {
+                                    Ok(rep) => {
+                                        let errs = rep.findings.iter().filter(|f| f.severity == "error").count();
+                                        let warns = rep.findings.iter().filter(|f| f.severity == "warn").count();
+                                        for f in &rep.findings {
+                                            println!("[{}] {}: {}", f.severity, f.rule, f.message);
+                                        }
+                                        println!(
+                                            "click check: {} pages audited — {} errors, {} warnings ({})",
+                                            rep.pages.len(), errs, warns, rep.script_summary()
+                                        );
+                                        if errs > 0 || (strict && warns > 0) { 1 } else { 0 }
+                                    }
+                                    Err(e) => {
+                                        eprintln!("click check: {}", e);
+                                        1
+                                    }
+                                }
+                            }
+                        }
                     }
-                    println!(
-                        "click check: {} pages audited — {} errors, {} warnings ({})",
-                        rep.pages.len(), errs, warns, rep.script_summary()
-                    );
-                    if errs > 0 || (strict && warns > 0) { 1 } else { 0 }
-                }
-                Err(e) => {
-                    eprintln!("click check: {}", e);
-                    1
                 }
             }
         }
         "serve" | "preview" | "dev" => {
-            let dir = first_positional(&rest, ".");
-            let host = parse_flag_str(&rest, "--host", "127.0.0.1");
-            let dev_watch = cmd == "dev";
-            let behind_tls = rest.iter().any(|a| a == "--behind-tls");
-            let trusted_proxies = parse_flag_all(&rest, "--trusted-proxy");
-            match (
-                parse_flag_usize_checked(&rest, "--port", 4321, 1, 65535),
-                parse_flag_usize_checked(&rest, "--max-conns", 512, 1, 65535),
-                parse_flag_usize_checked(&rest, "--max-conns-per-ip", 128, 0, 65535),
+            match parse_cli_args(
+                &rest,
+                &["--behind-tls"],
+                &["--host", "--port", "--max-conns", "--max-conns-per-ip", "--trusted-proxy"],
             ) {
-                (Ok(port), Ok(max_conns), Ok(max_conns_per_ip)) => {
-                    let sopts = server::ServerOptions {
-                        max_conns,
-                        max_conns_per_ip,
-                        trusted_proxies,
-                        behind_tls,
-                        dev_watch,
-                    };
-                    match server::serve_opts(dir.as_str(), host.as_str(), port as u16, &sopts) {
-                        Ok(_) => 0,
-                        Err(e) => {
-                            eprintln!("click {}: {}", cmd, e);
-                            1
-                        }
-                    }
-                }
-                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                Err(e) => {
                     eprintln!("click {}: {}", cmd, e);
                     2
+                }
+                Ok(cli) => {
+                    if cli.positionals.len() > 1 {
+                        eprintln!("click {}: unexpected extra argument '{}'", cmd, cli.positionals[1]);
+                        2
+                    } else {
+                        let dir = cli.positionals.first().map(|s| s.as_str()).unwrap_or(".");
+                        let host = cli.last("--host").unwrap_or("127.0.0.1");
+                        let dev_watch = cmd == "dev";
+                        let behind_tls = cli.has("--behind-tls");
+                        let trusted_proxies = cli.all_csv("--trusted-proxy");
+                        match (
+                            cli.usize_checked("--port", 4321, 1, 65535),
+                            cli.usize_checked("--max-conns", 512, 1, 4096),
+                            cli.usize_checked("--max-conns-per-ip", 128, 0, 4096),
+                        ) {
+                            (Ok(port), Ok(max_conns), Ok(max_conns_per_ip)) => {
+                                let sopts = server::ServerOptions {
+                                    max_conns,
+                                    max_conns_per_ip,
+                                    trusted_proxies,
+                                    behind_tls,
+                                    dev_watch,
+                                };
+                                match server::serve_opts(dir, host, port as u16, &sopts) {
+                                    Ok(_) => 0,
+                                    Err(e) => {
+                                        eprintln!("click {}: {}", cmd, e);
+                                        1
+                                    }
+                                }
+                            }
+                            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                                eprintln!("click {}: {}", cmd, e);
+                                2
+                            }
+                        }
+                    }
                 }
             }
         }
         "bench" => {
-            let url = first_positional(&rest, "http://127.0.0.1:4321/");
-            let enc = parse_flag_str(&rest, "-e", "br, gzip");
-            match (
-                parse_flag_usize_checked(&rest, "-n", 2000, 1, 10_000_000),
-                parse_flag_usize_checked(&rest, "-c", 16, 1, 4096),
-            ) {
-                (Ok(reqs), Ok(conc)) => {
-                    match bench::run_bench(url.as_str(), reqs, conc, enc.as_str()) {
-                        Ok(_) => 0,
-                        Err(e) => {
-                            eprintln!("click bench: {}", e);
-                            1
-                        }
-                    }
-                }
-                (Err(e), _) | (_, Err(e)) => {
+            match parse_cli_args(&rest, &[], &["-n", "-c", "-e", "--requests", "--concurrency", "--encoding"]) {
+                Err(e) => {
                     eprintln!("click bench: {}", e);
                     2
+                }
+                Ok(cli) => {
+                    if cli.positionals.len() > 1 {
+                        eprintln!("click bench: unexpected extra argument '{}'", cli.positionals[1]);
+                        2
+                    } else {
+                        let url = cli.positionals.first().map(|s| s.as_str()).unwrap_or("http://127.0.0.1:4321/");
+                        let enc = cli.last("-e").or_else(|| cli.last("--encoding")).unwrap_or("br, gzip");
+                        if has_ctl_bytes(url) || url.bytes().any(|b| b.is_ascii_whitespace()) {
+                            eprintln!("click bench: url must not contain control characters or whitespace");
+                            2
+                        } else if has_ctl_bytes(enc) {
+                            eprintln!("click bench: accept-encoding must not contain control characters");
+                            2
+                        } else {
+                            let reqs_res = if cli.last("--requests").is_some() {
+                                cli.usize_checked("--requests", 2000, 1, 10_000_000)
+                            } else {
+                                cli.usize_checked("-n", 2000, 1, 10_000_000)
+                            };
+                            let conc_res = if cli.last("--concurrency").is_some() {
+                                cli.usize_checked("--concurrency", 16, 1, 4096)
+                            } else {
+                                cli.usize_checked("-c", 16, 1, 4096)
+                            };
+                            match (reqs_res, conc_res) {
+                                (Ok(reqs), Ok(conc)) => {
+                                    match bench::run_bench(url, reqs, conc, enc) {
+                                        Ok(_) => 0,
+                                        Err(e) => {
+                                            eprintln!("click bench: {}", e);
+                                            1
+                                        }
+                                    }
+                                }
+                                (Err(e), _) | (_, Err(e)) => {
+                                    eprintln!("click bench: {}", e);
+                                    2
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -4094,5 +4199,198 @@ fn test_v081_guard_webkit_focusout_close() {
     assert_eq!(strict_error(&dir, ""), "");
     put(&format!("{}/public/p.html", dir), &page_with("", "<script>x.addEventListener('focusout',e=>{x.contains(e.relatedTarget)||close()})</script>"));
     assert!(strict_error(&dir, "").contains("[webkit-focusout-close] /p.html inline script"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v090_cli_strict_parsing_and_crlf_defense() {
+    let args = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+    assert!(parse_cli_args(&args(&["./site", "--strcit"]), &["--strict"], &["--target"]).is_err());
+    let s = parse_cli_args(&args(&["--host", "--behind-tls"]), &["--behind-tls"], &["--host"]).unwrap();
+    assert!(!s.has("--behind-tls"));
+    assert_eq!(s.last("--host"), Some("--behind-tls"));
+    let p = parse_cli_args(&args(&["--from-url=https://example.com", "./src", "./out"]), &["--sitemap"], &["--from-url"]).unwrap();
+    assert_eq!(p.last("--from-url"), Some("https://example.com"));
+    assert_eq!(p.positionals, vec!["./src".to_string(), "./out".to_string()]);
+    let n = parse_cli_args(&args(&["--", "-weird-dir"]), &["--force"], &[]).unwrap();
+    assert_eq!(n.positionals, vec!["-weird-dir".to_string()]);
+    assert!(bench::run_bench("http://127.0.0.1:1/", 1, 1, "gzip\r\nX-Evil: 1").is_err());
+    assert!(bench::run_bench("http://127.0.0.1:1/\r\nX-Evil: 1", 1, 1, "gzip").is_err());
+}
+
+#[test]
+fn test_v090_security_hardening_html_svg_template_guards() {
+    let cfg = config::SiteConfig::defaults();
+    for (route, payload) in [
+        ("/svg1", "<svg><style></style><img src=x onerror=alert(1)></svg>"),
+        ("/svg2", "<svg><title><img src=x onerror=alert(1)></title></svg>"),
+        ("/noscript", "<noscript><style></noscript><img src=x onerror=alert(1)></style>"),
+        ("/frameset", "<frameset><title><frame src=\"javascript:alert(1)\"></title></frameset>"),
+        ("/xlink", "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:x=\"http://www.w3.org/1999/xlink\"><a x:href=\"javascript:alert(1)\"><text>x</text></a></svg>"),
+        ("/iso2022", "<svg xmlns=\"http://www.w3.org/2000/svg\"><g id=\"\x1b$B\"/></svg>"),
+    ] {
+        let f = security::audit_html(route, payload, payload.len(), &cfg);
+        assert!(f.iter().any(|x| x.severity == "error"), "expected error for {}: {:?}", route, f);
+    }
+    let xslt_svg = "<?xml version=\"1.0\"?><?xml-stylesheet type=\"text/xsl\" href=\"/evil.xsl\"?><svg xmlns=\"http://www.w3.org/2000/svg\"/>";
+    assert!(security::audit_markup_asset("/a.svg", xslt_svg, &cfg).iter().any(|x| x.severity == "error"));
+    let evil_xsl = "<xsl:stylesheet xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\"><xsl:element name=\"script\">alert(1)</xsl:element></xsl:stylesheet>";
+    assert!(security::audit_xsl_asset("/evil.xsl", evil_xsl, &cfg).iter().any(|x| x.severity == "error"));
+    let mut ctx = template::RenderContext::new(".", "src");
+    let scope = serde_json::json!({"css": "position:fixed", "cls": "a style=x", "tag": "form"});
+    assert!(template::render_template(&mut ctx, "<p {#if css}style=\"{css}\"{/if}>x</p>", &scope, "", 0).is_err());
+    assert!(template::render_template(&mut ctx, "<p {#if cls}class={cls}{/if}>x</p>", &scope, "", 0).is_err());
+    assert!(template::render_template(&mut ctx, "<{tag}>x</form>", &scope, "", 0).is_err());
+    let deep = format!("x.addEventListener('focusout',e=>{{if(!m.contains(e.relatedTarget)) {}{} }})", "(".repeat(12000), ")".repeat(12000));
+    let _ = focusout::unguarded_close_line(&deep);
+    let t0 = std::time::Instant::now();
+    let evil_re = "/[".repeat(50_000);
+    let _ = guards::js_code(&evil_re);
+    assert!(t0.elapsed().as_millis() < 2000, "js_code too slow: {:?}", t0.elapsed());
+    let t1 = std::time::Instant::now();
+    assert!(!guards::assets_ignored("/*/*/*/*/*/*/*/*x", "a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/y"));
+    assert!(t1.elapsed().as_millis() < 200, "glob_matches too slow: {:?}", t1.elapsed());
+    let dir = guard_site("click-v090-forbid-ga", "forbid_ga = true\nallow_unsafe_scripts = true\n", "");
+    put(&format!("{}/public/a.js", dir), "const u = 'https://www.google\\u002danalytics.com/g/collect';\n");
+    assert!(strict_error(&dir, "").contains("forbid-ga"));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(config::validate_csp_token("test", "https://a.example; script-src *").is_err());
+    assert!(config::validate_form_action_sources("*").is_err());
+    assert!(config::validate_form_action_sources("https:").is_err());
+}
+
+#[test]
+fn test_v090_cwv_early_hints_minifier_and_server_hardening() {
+    let dir = portable_tmp("click-v090-cwv");
+    let _ = std::fs::remove_dir_all(&dir);
+    let put = |p: &str, s: &str| {
+        let at = format!("{}/{}", dir, p);
+        std::fs::create_dir_all(at.rsplit_once('/').unwrap().0).unwrap();
+        std::fs::write(&at, s).unwrap();
+    };
+    put("click.toml", "name = \"CWV\"\nsite_url = \"https://cwv.example\"\n[build]\ninline_css = false\n");
+    put("src/styles/site.css", "body { color: #ffffff; margin: 0.5rem; }\n@keyframes unusedAnim { from { opacity: 0; } to { opacity: 1; } }\n");
+    put("src/pages/index.click", "<!doctype html><html lang=\"en\"><head><title>Home</title></head><body><main><h1>Home</h1><p class=\"  a   b  \">Hi</p><input disabled=\"disabled\"></main></body></html>");
+    put("public/_worker.js", "export default { fetch() { return new Response('secret'); } }");
+    put("public/_routes.json", "{\"version\":1}");
+    let rep = builder::build_site(&dir, false).unwrap();
+    assert!(rep.pages.len() == 1);
+    let html = std::fs::read_to_string(format!("{}/dist/index.html", dir)).unwrap();
+    assert!(html.contains("class=\"a b\""), "{}", html);
+    assert!(html.contains("<input disabled>"), "{}", html);
+    assert!(!html.contains("click-sg"), "zero-JS page should omit STYLE_GATE: {}", html);
+    let headers = std::fs::read_to_string(format!("{}/dist/_headers", dir)).unwrap();
+    assert!(headers.contains("Link: </_click/style.") && headers.contains("rel=preload; as=style"), "{}", headers);
+    let md = template::parse_markdown_doc("# Title\n\n![Hero](/hero.jpg)\n\n![Second](/two.jpg)\n");
+    assert!(md.body.contains("src=\"/hero.jpg\"") && !md.body.split("/hero.jpg").next().unwrap_or("").contains("loading=\"lazy\""), "{}", md.body);
+    assert!(md.body.contains("loading=\"lazy\"") && md.body.contains("decoding=\"async\""), "{}", md.body);
+    let port = serve_in_background(&dir);
+    assert!(http_get(port, "/_worker.js").starts_with("HTTP/1.1 404"));
+    assert!(http_get(port, "/_routes.json").starts_with("HTTP/1.1 404"));
+    assert!(http_get(port, "/_headers").starts_with("HTTP/1.1 404"));
+    assert!(http_get(port, "/").starts_with("HTTP/1.1 200"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v090_styled_xml_feed_and_xsl_audit() {
+    let dir = portable_tmp("click-v090-styled-xml");
+    let _ = std::fs::remove_dir_all(&dir);
+    let put = |p: &str, s: &str| {
+        let at = format!("{}/{}", dir, p);
+        std::fs::create_dir_all(at.rsplit_once('/').unwrap().0).unwrap();
+        std::fs::write(&at, s).unwrap();
+    };
+    put("src/pages/index.click", "<!doctype html><html lang=\"en\"><head><title>T</title></head><body><main><h1>Hi</h1></main></body></html>");
+    put("public/feed.xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<?xml-stylesheet type=\"text/css\" href=\"/feed.css\"?>\n<rss version=\"2.0\"><channel><title>Feed</title></channel></rss>");
+    put("public/feed.css", "rss { display: block; font-family: sans-serif; }");
+    put("public/feed.rss", "<?xml version=\"1.0\"?><?xml-stylesheet type=\"text/css\" href=\"/feed.css\"?><rss version=\"2.0\"><channel><title>RSS</title></channel></rss>");
+    put("public/feed.atom", "<?xml version=\"1.0\"?><?xml-stylesheet type=\"text/css\" href=\"/feed.css\"?><feed xmlns=\"http://www.w3.org/2005/Atom\"><title>Atom</title></feed>");
+    // Pure CSS-styled XML/RSS/Atom feeds must build cleanly
+    let rep = builder::build_site(&dir, false).unwrap();
+    assert!(!rep.findings.iter().any(|f| f.severity == "error"), "{:?}", rep.findings);
+    // Any XSL/XSLT stylesheet or XSLT PI must fail closed
+    put("public/feed_xsl.xml", "<?xml version=\"1.0\"?><?xml-stylesheet type=\"text/xsl\" href=\"/feed.xsl\"?><rss/>");
+    assert!(builder::build_site(&dir, true).is_err());
+    let _ = std::fs::remove_file(format!("{}/public/feed_xsl.xml", dir));
+    // Malicious XSL emitting <script> must fail the build
+    put("public/evil.xsl", "<?xml version=\"1.0\"?><xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\"><xsl:element name=\"script\">alert(1)</xsl:element></xsl:stylesheet>");
+    assert!(builder::build_site(&dir, true).is_err());
+    let _ = std::fs::remove_file(format!("{}/public/evil.xsl", dir));
+    // Case 1: Simplified XSLT root (<html xsl:version="1.0">) in .xml must fail
+    put("public/simplified.xml", "<?xml version=\"1.0\"?><html xsl:version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\"><xsl:element name=\"script\">alert(1)</xsl:element></html>");
+    assert!(builder::build_site(&dir, true).is_err());
+    let _ = std::fs::remove_file(format!("{}/public/simplified.xml", dir));
+    // Case 2: Entity-encoded XSLT namespace with arbitrary prefix in .xml must fail
+    put("public/ent.xml", "<?xml version=\"1.0\"?><p:stylesheet xmlns:p=\"http://www.w3.org/1999/XSL/Transfor&#109;\"><p:element name=\"script\">alert(1)</p:element></p:stylesheet>");
+    assert!(builder::build_site(&dir, true).is_err());
+    let _ = std::fs::remove_file(format!("{}/public/ent.xml", dir));
+    // Case 3: <?xml-stylesheet?> pointing to unaudited extension (/s.rss) must fail
+    put("public/badref.xml", "<?xml version=\"1.0\"?><?xml-stylesheet type=\"text/xsl\" href=\"/s.rss\"?><rss/>");
+    assert!(builder::build_site(&dir, true).is_err());
+    let _ = std::fs::remove_file(format!("{}/public/badref.xml", dir));
+    // All 8 additional XSLT evasions must fail:
+    for (fname, content) in [
+        ("dup_href.xml", "<?xml version=\"1.0\"?><?xml-stylesheet type=\"text/xsl\" href=\"/s.rss\" HREF=\"/feed.xsl\"?><rss/>"),
+        ("css_as_xsl.xml", "<?xml version=\"1.0\"?><?xml-stylesheet type=\"text/xsl\" href=\"/s.css\"?><rss/>"),
+        ("inc_rss.xsl", "<?xml version=\"1.0\"?><xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\"><xsl:include href=\"/s.rss\"/></xsl:stylesheet>"),
+        ("doc_fn.xsl", "<?xml version=\"1.0\"?><xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\"><xsl:template match=\"/\"><xsl:copy-of select=\"document('/p.rss')\"/></xsl:template></xsl:stylesheet>"),
+        ("style_esc.xsl", "<?xml version=\"1.0\"?><xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\"><xsl:template match=\"/\"><style>&lt;/style&gt;&lt;script&gt;alert(1)&lt;/script&gt;</style></xsl:template></xsl:stylesheet>"),
+        ("pi_elem.xsl", "<?xml version=\"1.0\"?><xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\"><xsl:template match=\"/\"><xsl:processing-instruction name=\"x\">&gt;&lt;script&gt;alert(1)&lt;/script&gt;</xsl:processing-instruction></xsl:template></xsl:stylesheet>"),
+        ("attr_concat.xsl", "<?xml version=\"1.0\"?><xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\"><xsl:template match=\"/\"><a><xsl:attribute name=\"href\"><xsl:value-of select=\"concat('java','script:alert(1)')\"/></xsl:attribute>x</a></xsl:template></xsl:stylesheet>"),
+        ("avt_href.xsl", "<?xml version=\"1.0\"?><xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\"><xsl:template match=\"/\"><a href=\"{r/link}\">x</a></xsl:template></xsl:stylesheet>"),
+        ("case_elem.xsl", "<?xml version=\"1.0\"?><xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\"><xsl:template match=\"/\"><xsl:element NAME=\"p\" name=\"script\">alert(1)</xsl:element></xsl:template></xsl:stylesheet>"),
+        ("case_attr.xsl", "<?xml version=\"1.0\"?><xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\"><xsl:template match=\"/\"><p><xsl:attribute NAME=\"title\" name=\"onclick\">alert(1)</xsl:attribute></p></xsl:template></xsl:stylesheet>"),
+        ("case_inc.xsl", "<?xml version=\"1.0\"?><xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\"><xsl:include HREF=\"/feed.xsl\" href=\"/s.rss\"/></xsl:stylesheet>"),
+        ("pi_comment.xsl", "<?xml version=\"1.0\"?><xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\"><xsl:template match=\"/\"><?x <!-- ?><a><xsl:attribute name=\"href\">javascript:alert(1)</xsl:attribute>x</a><!-- --></xsl:template></xsl:stylesheet>"),
+        ("underscore_prefix.xsl", "<?xml version=\"1.0\"?><_x:stylesheet version=\"1.0\" xmlns:_x=\"http://www.w3.org/1999/XSL/Transform\"><_x:template match=\"/\"><_x:element name=\"script\">alert(1)</_x:element></_x:template></_x:stylesheet>"),
+        ("xml_style_esc.xml", "<?xml version=\"1.0\"?><feed><style>&lt;/style&gt;&lt;script&gt;alert(1)&lt;/script&gt;</style></feed>"),
+        ("copy_of.xsl", "<?xml version=\"1.0\"?><xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\"><xsl:template match=\"/\"><xsl:copy-of select=\"//style\"/></xsl:template></xsl:stylesheet>"),
+        ("copy_elem.xsl", "<?xml version=\"1.0\"?><xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\"><xsl:template match=\"style\"><xsl:copy>&lt;/style&gt;&lt;img src=\"x\" onerror=\"alert(1)\"&gt;</xsl:copy></xsl:template></xsl:stylesheet>"),
+        ("comment_elem.xsl", "<?xml version=\"1.0\"?><xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\"><xsl:template match=\"/\"><xsl:comment>&gt;&lt;img src=\"x\" onerror=\"alert(1)\"&gt;</xsl:comment></xsl:template></xsl:stylesheet>"),
+        ("ns_alias.xsl", "<?xml version=\"1.0\"?><xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\"><xsl:namespace-alias stylesheet-prefix=\"a\" result-prefix=\"xsl\"/></xsl:stylesheet>"),
+        ("out_text.xsl", "<?xml version=\"1.0\"?><xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\"><xsl:output method=\"text\"/></xsl:stylesheet>"),
+        ("comment_pi.xml", "<?xml version=\"1.0\"?><!--<?xml-stylesheet type=\"text/css\" href=\"/a.css\" x='--><?xml-stylesheet type=\"text/xsl\" href=\"/s.rss\" y=\"' z='\"'?><rss/>"),
+        ("evil.rss", "<?xml version=\"1.0\"?><?xml-stylesheet type=\"text/xsl\" href=\"/evil.atom\"?><rss/>"),
+        ("evil.atom", "<?xml version=\"1.0\"?><xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\"><xsl:template match=\"/\"><script>alert(1)</script></xsl:template></xsl:stylesheet>"),
+        ("evil.customxml", "<?xml version=\"1.0\"?><xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\"><xsl:template match=\"/\"><script>alert(1)</script></xsl:template></xsl:stylesheet>"),
+        ("ent.customxml", "<?xml version=\"1.0\"?><p:stylesheet version=\"1.0\" xmlns:p=\"http://www.w3.org/1999/X&#83;L/Transform\"><p:template match=\"/\"><p:element name=\"script\">alert(1)</p:element></p:template></p:stylesheet>"),
+    ] {
+        let p = format!("public/{}", fname);
+        put(&p, content);
+        assert!(builder::build_site(&dir, true).is_err(), "expected failure for {}", fname);
+        let _ = std::fs::remove_file(format!("{}/{}", dir, p));
+    }
+    // UTF-16 BOM unknown extension must fail closed
+    let utf16_path = format!("{}/public/u16.customxml", dir);
+    let mut u16_bytes: Vec<u8> = vec![0xFF, 0xFE];
+    for b in b"<?xml version=\"1.0\"?><?xml-stylesheet type=\"text/xsl\" href=\"/a.xsl\"?><r/>" {
+        u16_bytes.push(*b);
+        u16_bytes.push(0);
+    }
+    std::fs::write(&utf16_path, &u16_bytes).unwrap();
+    assert!(builder::build_site(&dir, true).is_err(), "expected UTF-16 unknown ext to fail");
+    let _ = std::fs::remove_file(&utf16_path);
+    // >2 MiB XML-like unknown extension with XSL PI must fail closed (no size-limit bypass)
+    let big_path = format!("{}/public/big.customxml", dir);
+    let mut big = String::with_capacity(2_200_000);
+    big.push_str("<?xml version=\"1.0\"?><?xml-stylesheet type=\"text/xsl\" href=\"/a.xsl\"?><r>");
+    for _ in 0..210_000 { big.push_str("0123456789"); }
+    big.push_str("</r>");
+    std::fs::write(&big_path, &big).unwrap();
+    assert!(builder::build_site(&dir, true).is_err(), "expected >2MiB XML unknown ext to fail");
+    let _ = std::fs::remove_file(&big_path);
+    // Leading whitespace past 64 bytes (64 spaces, 200 newlines, BOM+61 spaces) must still fail closed
+    for (fname, prefix) in [
+        ("sp64.customxml", " ".repeat(64)),
+        ("nl200.customxml", "\n".repeat(200)),
+        ("bom61.customxml", format!("\u{FEFF}{}", " ".repeat(61))),
+    ] {
+        let wp = format!("{}/public/{}", dir, fname);
+        let payload = format!("{}<p:stylesheet version=\"1.0\" xmlns:p=\"http://www.w3.org/1999/X&#83;L/Transform\"><p:template match=\"/\"><p:element name=\"script\">alert(1)</p:element></p:template></p:stylesheet>", prefix);
+        std::fs::write(&wp, &payload).unwrap();
+        assert!(builder::build_site(&dir, true).is_err(), "expected whitespace-prefixed {} to fail", fname);
+        let _ = std::fs::remove_file(&wp);
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

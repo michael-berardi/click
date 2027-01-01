@@ -241,6 +241,16 @@ pub fn extract_styles(body: &str) -> (String, Vec<String>) {
     (out, styles)
 }
 
+/// Bytes of the first UTF-8 character without scanning the rest of the slice.
+fn char_len(s: &str) -> usize {
+    match s.as_bytes().first() {
+        Some(b) if *b >= 0xF0 => 4,
+        Some(b) if *b >= 0xE0 => 3,
+        Some(b) if *b >= 0xC0 => 2,
+        _ => 1,
+    }
+}
+
 fn split_css_selectors(prelude: &str) -> Vec<String> {
     let mut parts: Vec<String> = Vec::new();
     let mut start = 0usize;
@@ -252,7 +262,7 @@ fn split_css_selectors(prelude: &str) -> Vec<String> {
     while i < bytes.len() {
         let b = bytes[i];
         if in_str != 0 {
-            if b == b'\\' && i + 1 < bytes.len() { let ns = prelude[i + 1..].chars().next().map(|ch| ch.len_utf8()).unwrap_or(1); i += 1 + ns; continue; }
+            if b == b'\\' && i + 1 < bytes.len() { let ns = char_len(&prelude[i + 1..]); i += 1 + ns; continue; }
             if b == in_str { in_str = 0; }
         } else if b == b'"' || b == b'\'' {
             in_str = b;
@@ -278,6 +288,9 @@ fn split_css_selectors(prelude: &str) -> Vec<String> {
 }
 
 fn strip_css_comments(css: &str) -> String {
+    if !css.contains("/*") {
+        return css.to_string();
+    }
     let mut out = String::with_capacity(css.len());
     let b = css.as_bytes();
     let n = b.len();
@@ -288,13 +301,13 @@ fn strip_css_comments(css: &str) -> String {
         if in_str != 0 {
             if c == b'\\' && i + 1 < n {
                 out.push('\\');
-                let next_step = css[i + 1..].chars().next().map(|ch| ch.len_utf8()).unwrap_or(1);
+                let next_step = char_len(&css[i + 1..]);
                 out.push_str(&css[i + 1..i + 1 + next_step]);
                 i += 1 + next_step;
                 continue;
             }
             if c == in_str { in_str = 0; }
-            let step = css[i..].chars().next().map(|ch| ch.len_utf8()).unwrap_or(1);
+            let step = char_len(&css[i..]);
             out.push_str(&css[i..i + step]);
             i += step;
             continue;
@@ -314,7 +327,7 @@ fn strip_css_comments(css: &str) -> String {
                 break;
             }
         }
-        let step = css[i..].chars().next().map(|ch| ch.len_utf8()).unwrap_or(1);
+        let step = char_len(&css[i..]);
         out.push_str(&css[i..i + step]);
         i += step;
     }
@@ -336,7 +349,7 @@ fn scope_css(css_raw: &str, scope_attr: &str) -> String {
     while i < n {
         let b = bytes[i];
         if in_str != 0 {
-            if b == b'\\' && i + 1 < n { let ns = css[i + 1..].chars().next().map(|ch| ch.len_utf8()).unwrap_or(1); i += 1 + ns; continue; }
+            if b == b'\\' && i + 1 < n { let ns = char_len(&css[i + 1..]); i += 1 + ns; continue; }
             if b == in_str { in_str = 0; }
             i += 1;
             continue;
@@ -370,7 +383,7 @@ fn scope_css(css_raw: &str, scope_attr: &str) -> String {
             while j < n && depth > 0 {
                 let c = bytes[j];
                 if bs != 0 {
-                    if c == b'\\' && j + 1 < n { let ns = css[j + 1..].chars().next().map(|ch| ch.len_utf8()).unwrap_or(1); j += 1 + ns; continue; }
+                    if c == b'\\' && j + 1 < n { let ns = char_len(&css[j + 1..]); j += 1 + ns; continue; }
                     if c == bs { bs = 0; }
                 } else if c == b'"' || c == b'\'' {
                     bs = c;
@@ -429,9 +442,15 @@ pub struct RenderContext {
     pub src_dir: String,
     pub components: HashMap<String, ParsedDoc>,
     pub layouts: HashMap<String, ParsedDoc>,
+    /// Shared zero-clone component & layout maps (preferred over cloning `components`/`layouts` per page).
+    pub shared_components: Option<Arc<HashMap<String, ParsedDoc>>>,
+    pub shared_layouts: Option<Arc<HashMap<String, ParsedDoc>>>,
     pub collected_styles: Vec<String>,
     /// Digests of `collected_styles`, in the same order.
     pub style_hashes: Vec<String>,
+    style_hash_set: HashSet<String>,
+    /// Per-page cache of scoped component CSS: tag_name -> (scope_attr, Vec<(hash, scoped_css)>).
+    scoped_css_cache: HashMap<String, (String, Vec<(String, String)>)>,
     /// Names in `{name}` that the page itself uses but nothing defines: they render as empty text.
     pub undefined: Vec<String>,
     /// Layouts and components leave optional values out on purpose, so only the page's own text is watched.
@@ -450,6 +469,8 @@ pub struct RenderContext {
     pub persist: bool,
     pub binder: bool,
     pub head_links: Vec<String>,
+    /// Set while a control-flow block inside a tag renders: where that tag stands.
+    pub inside: TagScan,
 }
 
 impl RenderContext {
@@ -459,8 +480,12 @@ impl RenderContext {
             src_dir: src_dir.to_string(),
             components: HashMap::new(),
             layouts: HashMap::new(),
+            shared_components: None,
+            shared_layouts: None,
             collected_styles: Vec::new(),
             style_hashes: Vec::new(),
+            style_hash_set: HashSet::new(),
+            scoped_css_cache: HashMap::new(),
             undefined: Vec::new(),
             watch_undefined: true,
             base_path: String::new(),
@@ -473,7 +498,22 @@ impl RenderContext {
             persist: false,
             binder: false,
             head_links: Vec::new(),
+            inside: TagScan::default(),
         }
+    }
+
+    pub fn has_component(&self, name: &str) -> bool {
+        if let Some(ref sc) = self.shared_components {
+            if sc.contains_key(name) { return true; }
+        }
+        self.components.contains_key(name)
+    }
+
+    pub fn get_layout(&self, name: &str) -> Option<&ParsedDoc> {
+        if let Some(ref sl) = self.shared_layouts {
+            if let Some(doc) = sl.get(name) { return Some(doc); }
+        }
+        self.layouts.get(name)
     }
 
     pub fn add_style(&mut self, css: &str) {
@@ -486,39 +526,84 @@ impl RenderContext {
 
     /// `add_style` for trimmed, non-empty CSS whose digest is already known.
     pub fn add_hashed_style(&mut self, css: &str, hash: &str) {
-        if !self.style_hashes.iter().any(|h| h == hash) {
+        if self.style_hash_set.insert(hash.to_string()) {
             self.style_hashes.push(hash.to_string());
             self.collected_styles.push(css.to_string());
         }
     }
 }
 
-/// Resolve a dot-separated path (e.g. "seo.title" or "item.metrics.0") inside a JSON object scope.
-pub fn resolve_path(scope: &serde_json::Value, expr: &str) -> serde_json::Value {
-    let mut cur = scope;
-    for part in expr.trim().split('.') {
-        if part.is_empty() {
-            continue;
-        }
-        if let Some(obj) = cur.as_object() {
-            if let Some(v) = obj.get(part) {
-                cur = v;
-                continue;
-            }
-            return serde_json::Value::Null;
-        }
-        if let Some(arr) = cur.as_array() {
-            if let Ok(idx) = part.parse::<usize>() {
-                if let Some(v) = arr.get(idx) {
-                    cur = v;
-                    continue;
+/// Zero-copy linked overlay over page JSON scope so `{#each}`, `{#if}`, and `<Component />`
+/// never clone the full page JSON tree.
+enum Scope<'a> {
+    Root(&'a serde_json::Value),
+    Each {
+        parent: &'a Scope<'a>,
+        item_key: &'a str,
+        item_val: &'a serde_json::Value,
+        idx_key: Option<&'a str>,
+        idx_val: serde_json::Value,
+    },
+    Layer {
+        parent: &'a Scope<'a>,
+        vars: HashMap<String, serde_json::Value>,
+    },
+}
+
+impl<'a> Scope<'a> {
+    fn get_root<'b>(&'b self, key: &str) -> Option<&'b serde_json::Value> {
+        match self {
+            Scope::Root(v) => v.as_object().and_then(|o| o.get(key)),
+            Scope::Each { parent, item_key, item_val, idx_key, idx_val } => {
+                if *item_key == key {
+                    Some(*item_val)
+                } else if *idx_key == Some(key) {
+                    Some(idx_val)
+                } else {
+                    parent.get_root(key)
                 }
             }
-            return serde_json::Value::Null;
+            Scope::Layer { parent, vars } => {
+                if let Some(v) = vars.get(key) {
+                    Some(v)
+                } else {
+                    parent.get_root(key)
+                }
+            }
         }
-        return serde_json::Value::Null;
     }
-    cur.clone()
+
+    fn resolve_ref<'b>(&'b self, expr: &str) -> Option<&'b serde_json::Value> {
+        let mut parts = expr.trim().split('.').filter(|p| !p.is_empty());
+        let first = match parts.next() {
+            Some(p) => p,
+            None => match self {
+                Scope::Root(v) => return Some(*v),
+                _ => return None,
+            },
+        };
+        let mut cur = self.get_root(first)?;
+        for part in parts {
+            if let Some(obj) = cur.as_object() {
+                cur = obj.get(part)?;
+            } else if let Some(arr) = cur.as_array() {
+                let idx = part.parse::<usize>().ok()?;
+                cur = arr.get(idx)?;
+            } else {
+                return None;
+            }
+        }
+        Some(cur)
+    }
+
+    fn has_root_key(&self, key: &str) -> bool {
+        self.get_root(key).is_some()
+    }
+}
+
+/// Resolve a dot-separated path (e.g. "seo.title" or "item.metrics.0") inside a JSON object scope.
+pub fn resolve_path(scope: &serde_json::Value, expr: &str) -> serde_json::Value {
+    Scope::Root(scope).resolve_ref(expr).cloned().unwrap_or(serde_json::Value::Null)
 }
 
 fn value_to_string(v: &serde_json::Value) -> String {
@@ -533,7 +618,11 @@ fn value_to_string(v: &serde_json::Value) -> String {
 
 /// Text without the control characters that Click uses for sealed values and component markers.
 fn without_marks(s: &str) -> String {
-    if s.contains(|c: char| ('\u{1}'..='\u{5}').contains(&c)) { s.replace(|c: char| ('\u{1}'..='\u{5}').contains(&c), "") } else { s.to_string() }
+    if s.as_bytes().iter().any(|&b| b >= 1 && b <= 5) {
+        s.replace(|c: char| ('\u{1}'..='\u{5}').contains(&c), "")
+    } else {
+        s.to_string()
+    }
 }
 
 pub fn seal(s: &str) -> String {
@@ -562,22 +651,39 @@ fn is_truthy(v: &serde_json::Value) -> bool {
     }
 }
 
-fn eval_condition(scope: &serde_json::Value, cond: &str) -> bool {
+/// Find the first `==` or `!=` operator outside single/double quotes (fixes `{#if x != "a==b"}`).
+fn split_cond_op(c: &str) -> Option<(&str, bool, &str)> {
+    let b = c.as_bytes();
+    let mut i = 0usize;
+    let mut quote: u8 = 0;
+    while i + 1 < b.len() {
+        let ch = b[i];
+        if quote != 0 {
+            if ch == b'\\' && i + 1 < b.len() { i += 2; continue; }
+            if ch == quote { quote = 0; }
+        } else if ch == b'"' || ch == b'\'' {
+            quote = ch;
+        } else if ch == b'=' && b[i + 1] == b'=' {
+            return Some((&c[..i], true, &c[i + 2..]));
+        } else if ch == b'!' && b[i + 1] == b'=' {
+            return Some((&c[..i], false, &c[i + 2..]));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn eval_condition(scope: &Scope, cond: &str) -> bool {
     let c = cond.trim();
     if let Some(inner) = c.strip_prefix('!') {
         return !eval_condition(scope, inner);
     }
-    if let Some((lhs, rhs)) = c.split_once("==") {
-        let lv = value_to_string(&resolve_path(scope, lhs.trim()));
+    if let Some((lhs, is_eq, rhs)) = split_cond_op(c) {
+        let lv = scope.resolve_ref(lhs.trim()).map(value_to_string).unwrap_or_default();
         let rv = unquote_fm(rhs.trim());
-        return lv == rv;
+        return if is_eq { lv == rv } else { lv != rv };
     }
-    if let Some((lhs, rhs)) = c.split_once("!=") {
-        let lv = value_to_string(&resolve_path(scope, lhs.trim()));
-        let rv = unquote_fm(rhs.trim());
-        return lv != rv;
-    }
-    is_truthy(&resolve_path(scope, c))
+    scope.resolve_ref(c).map(is_truthy).unwrap_or(false)
 }
 
 /// Render a template string with full component expansion, control flow ({#each}, {#if}),
@@ -589,13 +695,25 @@ pub fn render_template(
     slot_html: &str,
     depth: usize,
 ) -> Result<String, String> {
+    let root = Scope::Root(scope);
+    render_template_scoped(ctx, template, &root, slot_html, depth)
+}
+
+fn render_template_scoped(
+    ctx: &mut RenderContext,
+    template: &str,
+    scope: &Scope,
+    slot_html: &str,
+    depth: usize,
+) -> Result<String, String> {
     if depth > 32 {
         return Err("template recursion depth limit (32) exceeded".to_string());
     }
-    let after_flow = expand_control_flow(ctx, template, scope, slot_html, depth)?;
+    let inside = std::mem::take(&mut ctx.inside);
+    let after_flow = expand_control_flow(ctx, template, scope, slot_html, depth, inside.clone())?;
     let after_components = expand_components(ctx, after_flow.as_str(), scope, slot_html, depth)?;
     let mut missing: Vec<String> = Vec::new();
-    let out = interpolate_expressions(after_components.as_str(), scope, &mut missing)?;
+    let out = interpolate_expressions(after_components.as_str(), scope, &mut missing, inside)?;
     if ctx.watch_undefined {
         for name in missing { if !ctx.undefined.contains(&name) { ctx.undefined.push(name); } }
     }
@@ -605,11 +723,13 @@ pub fn render_template(
 fn expand_control_flow(
     ctx: &mut RenderContext,
     input: &str,
-    scope: &serde_json::Value,
+    scope: &Scope,
     slot_html: &str,
     depth: usize,
+    mut scan: TagScan,
 ) -> Result<String, String> {
     let mut out = String::with_capacity(input.len());
+    let mut fed = 0usize;
     let mut i: usize = 0;
 
     while i < input.len() {
@@ -628,18 +748,21 @@ fn expand_control_flow(
                 Some((a, b)) => (a.trim(), Some(b.trim())),
                 None => (vars_part.trim(), None),
             };
-            let list_val = resolve_path(scope, list_expr);
-            if let Some(arr) = list_val.as_array() {
-                // Reuse a single cloned child scope across iterations (O(N) instead of O(N^2) scope cloning)
-                let mut child_scope = scope.clone();
+            if let Some(arr) = scope.resolve_ref(list_expr).and_then(|v| v.as_array()) {
                 for (idx, item) in arr.iter().enumerate() {
-                    if let Some(obj) = child_scope.as_object_mut() {
-                        obj.insert(item_var.to_string(), item.clone());
-                        if let Some(iv) = idx_var {
-                            obj.insert(iv.to_string(), serde_json::json!(idx));
-                        }
+                    let child_scope = Scope::Each {
+                        parent: scope,
+                        item_key: item_var,
+                        item_val: item,
+                        idx_key: idx_var,
+                        idx_val: serde_json::json!(idx),
+                    };
+                    if scan.in_tag() || fed < out.len() {
+                        scan.feed(&out[fed..]);
+                        fed = out.len();
                     }
-                    let rendered = render_template(ctx, inner.as_str(), &child_scope, slot_html, depth + 1)?;
+                    ctx.inside = if scan.in_tag() { scan.clone() } else { TagScan::default() };
+                    let rendered = render_template_scoped(ctx, inner.as_str(), &child_scope, slot_html, depth + 1)?;
                     out.push_str(rendered.as_str());
                 }
             }
@@ -660,14 +783,17 @@ fn expand_control_flow(
                 else_branch
             };
             if !chosen.is_empty() {
-                let rendered = render_template(ctx, chosen.as_str(), scope, slot_html, depth + 1)?;
+                scan.feed(&out[fed..]);
+                fed = out.len();
+                ctx.inside = if scan.in_tag() { scan.clone() } else { TagScan::default() };
+                let rendered = render_template_scoped(ctx, chosen.as_str(), scope, slot_html, depth + 1)?;
                 out.push_str(rendered.as_str());
             }
             i = block_end;
             continue;
         }
 
-        let step = rest.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        let step = char_len(rest);
         let next_pos = rest[step..].find("{#").map(|p| p + step).unwrap_or(rest.len());
         out.push_str(&rest[..next_pos]);
         i += next_pos;
@@ -694,11 +820,7 @@ fn find_matching_block(input: &str, start: usize, open_tok: &str, close_tok: &st
             pos += close_tok.len();
             continue;
         }
-        if let Some(ch) = rest.chars().next() {
-            pos += ch.len_utf8();
-        } else {
-            pos += 1;
-        }
+        pos += char_len(rest);
     }
     Err(format!("missing closing {}", close_tok))
 }
@@ -723,11 +845,7 @@ fn split_top_level_else(inner: &str) -> (String, String) {
         if nesting == 0 && rest.starts_with("{:else}") {
             return (inner[..pos].to_string(), inner[pos + 7..].to_string());
         }
-        if let Some(ch) = rest.chars().next() {
-            pos += ch.len_utf8();
-        } else {
-            pos += 1;
-        }
+        pos += char_len(rest);
     }
     (inner.to_string(), String::new())
 }
@@ -760,7 +878,7 @@ fn find_balanced_component_close(after_open: &str, tag_name: &str) -> Option<usi
                 }
             }
         }
-        let step = rest.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        let step = char_len(rest);
         let next_lt = rest[step..].find('<').map(|p| p + step).unwrap_or(rest.len());
         pos += next_lt;
     }
@@ -795,17 +913,19 @@ fn extract_named_slots(children_html: &str) -> (String, HashMap<String, String>)
             break;
         };
         let open_tag = &tag_rest[..=gt_rel];
-        if let Some(slot_name) = extract_tag_attr(open_tag, "slot") {
-            let tag_name: String = open_tag[1..]
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-                .collect();
+        if let Some((slot_at, slot_end, slot_name)) = crate::primitives::attr_span(open_tag, "slot") {
+            let ob = open_tag.as_bytes();
+            let mut te = 1usize;
+            while te < ob.len() && (ob[te].is_ascii_alphanumeric() || ob[te] == b'-' || ob[te] == b'_') {
+                te += 1;
+            }
+            let tag_name = &open_tag[1..te];
             let self_closing = open_tag.ends_with("/>");
             if !tag_name.is_empty() && !self_closing {
                 let after = &tag_rest[gt_rel + 1..];
-                if let Some(close_rel) = find_balanced_html_close(after, tag_name.as_str()) {
+                if let Some(close_rel) = find_balanced_html_close(after, tag_name) {
                     let close_len = tag_name.len() + 3;
-                    let elem_html = format!("{}{}</{}>", strip_slot_attr(open_tag), &after[..close_rel], tag_name);
+                    let elem_html = format!("{}{}{}</{}>", open_tag[..slot_at].trim_end(), &open_tag[slot_end..], &after[..close_rel], tag_name);
                     named.entry(slot_name).or_default().push_str(elem_html.as_str());
                     pos = tag_start + gt_rel + 1 + close_rel + close_len;
                     continue;
@@ -837,67 +957,100 @@ pub fn find_gt_quoted(s: &str) -> Option<usize> {
 }
 
 pub fn find_balanced_html_close(after: &str, tag_name: &str) -> Option<usize> {
-    let lower = after.to_ascii_lowercase();
-    let tlow = tag_name.to_ascii_lowercase();
-    let open_p = format!("<{}", tlow);
-    let close_p = format!("</{}>", tlow);
+    let b = after.as_bytes();
+    let t = tag_name.as_bytes();
+    let named = |at: usize| at + t.len() <= b.len() && b[at..at + t.len()].eq_ignore_ascii_case(t);
     let mut pos = 0usize;
     let mut depth = 1usize;
-    while pos < lower.len() {
-        let rest = &lower[pos..];
-        if rest.starts_with(close_p.as_str()) {
+    while pos < b.len() {
+        if b[pos] != b'<' { pos += 1; continue; }
+        if pos + 1 < b.len() && b[pos + 1] == b'/' && named(pos + 2) && b.get(pos + 2 + t.len()) == Some(&b'>') {
             depth -= 1;
-            if depth == 0 {
-                return Some(pos);
-            }
-            pos += close_p.len();
+            if depth == 0 { return Some(pos); }
+            pos += t.len() + 3;
             continue;
         }
-        if rest.starts_with(open_p.as_str()) {
-            let nb = rest.as_bytes().get(open_p.len()).copied().unwrap_or(0);
-            if matches!(nb, b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/') {
-                if let Some(gt) = find_gt_quoted(&after[pos..]) {
-                    if !after[pos..=pos + gt].ends_with("/>") {
-                        depth += 1;
-                    }
-                    pos += gt + 1;
-                    continue;
-                }
+        if named(pos + 1) && matches!(b.get(pos + 1 + t.len()), Some(b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/')) {
+            if let Some(gt) = find_gt_quoted(&after[pos..]) {
+                if gt > 0 && b[pos + gt - 1] != b'/' { depth += 1; }
+                pos += gt + 1;
+                continue;
             }
         }
-        let step = after[pos..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-        let next_lt = after[pos + step..].find('<').map(|p| p + step).unwrap_or(after.len() - pos);
-        pos += next_lt;
+        pos += 1;
     }
     None
 }
 
-fn strip_slot_attr(open_tag: &str) -> String {
-    let lower = open_tag.to_ascii_lowercase();
-    if let Some(pos) = lower.find(" slot=") {
-        let after = &open_tag[pos + 6..];
-        let end_rel = if after.starts_with('"') {
-            after[1..].find('"').map(|p| p + 2).unwrap_or(0)
-        } else if after.starts_with('\'') {
-            after[1..].find('\'').map(|p| p + 2).unwrap_or(0)
-        } else {
-            after.find(|c: char| c.is_ascii_whitespace() || c == '>').unwrap_or(0)
-        };
-        if end_rel > 0 {
-            return format!("{}{}", &open_tag[..pos], &open_tag[pos + 6 + end_rel..]);
-        }
+fn render_user_component(
+    ctx: &mut RenderContext,
+    tag_name: &str,
+    comp: &ParsedDoc,
+    props: HashMap<String, serde_json::Value>,
+    scope: &Scope,
+    rendered_children: &str,
+    depth: usize,
+) -> Result<String, String> {
+    for st in &comp.styles {
+        ctx.add_style(st.as_str());
     }
-    open_tag.to_string()
+    let scope_attr = if !comp.scoped_styles.is_empty() {
+        if let Some((attr, cached)) = ctx.scoped_css_cache.get(tag_name).cloned() {
+            for (h, css) in cached {
+                ctx.add_hashed_style(css.as_str(), h.as_str());
+            }
+            Some(attr)
+        } else {
+            let h = &std::crypto::sha256::str(tag_name)[..8];
+            let attr = format!("data-ck-{}", h);
+            let mut entries: Vec<(String, String)> = Vec::with_capacity(comp.scoped_styles.len());
+            for sst in &comp.scoped_styles {
+                let scoped = scope_css(sst.as_str(), attr.as_str());
+                let trimmed = scoped.trim().to_string();
+                if !trimmed.is_empty() {
+                    let digest = std::crypto::sha256::str(trimmed.as_str());
+                    ctx.add_hashed_style(trimmed.as_str(), digest.as_str());
+                    entries.push((digest, trimmed));
+                }
+            }
+            ctx.scoped_css_cache.insert(tag_name.to_string(), (attr.clone(), entries));
+            Some(attr)
+        }
+    } else {
+        None
+    };
+
+    let mut vars: HashMap<String, serde_json::Value> = HashMap::with_capacity(comp.frontmatter.len() + props.len());
+    for (k, v) in &comp.frontmatter {
+        vars.insert(k.clone(), serde_json::Value::String(v.clone()));
+    }
+    for (k, v) in props {
+        vars.insert(k, v);
+    }
+    let comp_scope = Scope::Layer { parent: scope, vars };
+    let watching = std::mem::replace(&mut ctx.watch_undefined, false);
+    let rendered = render_template_scoped(ctx, comp.body.as_str(), &comp_scope, rendered_children, depth + 1);
+    ctx.watch_undefined = watching;
+    let rendered = rendered?;
+    if let Some(attr) = scope_attr {
+        Ok(format!("<div {} style=\"display:contents\">{}</div>", attr, rendered))
+    } else {
+        Ok(rendered)
+    }
 }
 
 fn expand_components(
     ctx: &mut RenderContext,
     input: &str,
-    scope: &serde_json::Value,
+    scope: &Scope,
     slot_html: &str,
     depth: usize,
 ) -> Result<String, String> {
-    let (default_slot, named_slots) = extract_named_slots(slot_html);
+    let (default_slot, named_slots) = if input.contains("<slot") {
+        extract_named_slots(slot_html)
+    } else {
+        (String::new(), HashMap::new())
+    };
     let mut out = String::with_capacity(input.len());
     let mut i: usize = 0;
 
@@ -919,13 +1072,13 @@ fn expand_components(
                         return Err("unclosed <slot> tag".to_string());
                     };
                     let content = match slot_name {
-                        Some(name) => named_slots.get(name.as_str()).cloned().unwrap_or_default(),
-                        None => default_slot.clone(),
+                        Some(name) => named_slots.get(name.as_str()).map(|s| s.as_str()).unwrap_or(""),
+                        None => default_slot.as_str(),
                     };
                     if !content.trim().is_empty() {
-                        out.push_str(content.as_str());
+                        out.push_str(content);
                     } else if !fallback.is_empty() {
-                        let rendered_fb = render_template(ctx, fallback.as_str(), scope, "", depth + 1)?;
+                        let rendered_fb = render_template_scoped(ctx, fallback.as_str(), scope, "", depth + 1)?;
                         out.push_str(rendered_fb.as_str());
                     }
                     i += total_len;
@@ -953,13 +1106,13 @@ fn expand_components(
                     let rendered_children = if children_raw.is_empty() {
                         String::new()
                     } else {
-                        render_template(ctx, children_raw.as_str(), scope, slot_html, depth + 1)?
+                        render_template_scoped(ctx, children_raw.as_str(), scope, slot_html, depth + 1)?
                     };
 
                     let props = parse_component_props(attr_str.as_str(), scope);
 
                     // Built-in components. Newer names give way to a site component of the same name.
-                    if matches!(tag_name.as_str(), "ClickScrollProgress" | "ClickA11yDialog" | "ClickJsonLd") || !ctx.components.contains_key(&tag_name) {
+                    if matches!(tag_name.as_str(), "ClickScrollProgress" | "ClickA11yDialog" | "ClickJsonLd") || !ctx.has_component(&tag_name) {
                         if let Some(html) = crate::primitives::render(ctx, &tag_name, &props, &rendered_children) {
                             out.push_str(html.as_str());
                             i += total_len;
@@ -967,39 +1120,19 @@ fn expand_components(
                         }
                     }
 
-                    // User component in src/components/<Name>.click
+                    // Zero-clone lookup from shared_components first
+                    let shared_arc = ctx.shared_components.clone();
+                    if let Some(comp) = shared_arc.as_ref().and_then(|m| m.get(&tag_name)) {
+                        let rendered = render_user_component(ctx, tag_name.as_str(), comp, props, scope, rendered_children.as_str(), depth)?;
+                        out.push_str(rendered.as_str());
+                        i += total_len;
+                        continue;
+                    }
+
+                    // Legacy fallback when caller populated `ctx.components` directly
                     if let Some(comp) = ctx.components.get(&tag_name).cloned() {
-                        for st in &comp.styles {
-                            ctx.add_style(st.as_str());
-                        }
-                        let scope_attr = if !comp.scoped_styles.is_empty() {
-                            let h = &std::crypto::sha256::str(tag_name.as_str())[..8];
-                            let attr = format!("data-ck-{}", h);
-                            for sst in &comp.scoped_styles {
-                                ctx.add_style(scope_css(sst.as_str(), attr.as_str()).as_str());
-                            }
-                            Some(attr)
-                        } else {
-                            None
-                        };
-                        let mut comp_scope = scope.clone();
-                        if let Some(obj) = comp_scope.as_object_mut() {
-                            for (k, v) in &comp.frontmatter {
-                                obj.insert(k.clone(), serde_json::Value::String(v.clone()));
-                            }
-                            for (k, v) in &props {
-                                obj.insert(k.clone(), v.clone());
-                            }
-                        }
-                        let watching = std::mem::replace(&mut ctx.watch_undefined, false);
-                        let rendered = render_template(ctx, comp.body.as_str(), &comp_scope, rendered_children.as_str(), depth + 1);
-                        ctx.watch_undefined = watching;
-                        let rendered = rendered?;
-                        if let Some(attr) = scope_attr {
-                            out.push_str(&format!("<div {} style=\"display:contents\">{}</div>", attr, rendered));
-                        } else {
-                            out.push_str(rendered.as_str());
-                        }
+                        let rendered = render_user_component(ctx, tag_name.as_str(), &comp, props, scope, rendered_children.as_str(), depth)?;
+                        out.push_str(rendered.as_str());
                         i += total_len;
                         continue;
                     }
@@ -1010,7 +1143,7 @@ fn expand_components(
             }
         }
 
-        let step = rest.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        let step = char_len(rest);
         let next_lt = rest[step..].find('<').map(|p| p + step).unwrap_or(rest.len());
         out.push_str(&rest[..next_lt]);
         i += next_lt;
@@ -1034,30 +1167,28 @@ fn parse_component_open(s: &str) -> Option<(String, String, bool, usize)> {
     }
     let tag_name = s[1..pos].to_string();
     let attr_start = pos;
-    let mut in_dq = false;
-    let mut in_sq = false;
+    let mut in_quote: u8 = 0;
     let mut brace_depth: usize = 0;
-
     while pos < bytes.len() {
         let b = bytes[pos];
-        if b == b'"' && !in_sq && brace_depth == 0 {
-            in_dq = !in_dq;
-        } else if b == b'\'' && !in_dq && brace_depth == 0 {
-            in_sq = !in_sq;
-        } else if !in_dq && !in_sq {
-            if b == b'{' {
-                brace_depth += 1;
-            } else if b == b'}' && brace_depth > 0 {
-                brace_depth -= 1;
-            } else if b == b'>' && brace_depth == 0 {
-                let mut attr_end = pos;
-                let mut self_closing = false;
-                if attr_end > attr_start && bytes[attr_end - 1] == b'/' {
-                    self_closing = true;
-                    attr_end -= 1;
-                }
-                let attrs = s[attr_start..attr_end].trim().to_string();
-                return Some((tag_name, attrs, self_closing, pos + 1));
+        if in_quote != 0 {
+            if b == in_quote {
+                in_quote = 0;
+            }
+        } else if b == b'"' || b == b'\'' {
+            in_quote = b;
+        } else if b == b'{' {
+            brace_depth += 1;
+        } else if b == b'}' && brace_depth > 0 {
+            brace_depth -= 1;
+        } else if brace_depth == 0 {
+            if b == b'/' && pos + 1 < bytes.len() && bytes[pos + 1] == b'>' {
+                let attrs = s[attr_start..pos].trim().to_string();
+                return Some((tag_name, attrs, true, pos + 2));
+            }
+            if b == b'>' {
+                let attrs = s[attr_start..pos].trim().to_string();
+                return Some((tag_name, attrs, false, pos + 1));
             }
         }
         pos += 1;
@@ -1065,7 +1196,7 @@ fn parse_component_open(s: &str) -> Option<(String, String, bool, usize)> {
     None
 }
 
-fn parse_component_props(attr_str: &str, scope: &serde_json::Value) -> HashMap<String, serde_json::Value> {
+fn parse_component_props(attr_str: &str, scope: &Scope) -> HashMap<String, serde_json::Value> {
     let mut map: HashMap<String, serde_json::Value> = HashMap::new();
     let bytes = attr_str.as_bytes();
     let mut i: usize = 0;
@@ -1114,7 +1245,7 @@ fn parse_component_props(attr_str: &str, scope: &serde_json::Value) -> HashMap<S
             }
             let expr = attr_str[expr_start..i].trim();
             if i < n { i += 1; }
-            let val = resolve_path(scope, expr);
+            let val = scope.resolve_ref(expr).cloned().unwrap_or(serde_json::Value::Null);
             map.insert(name, val);
         } else {
             let val_start = i;
@@ -1125,7 +1256,7 @@ fn parse_component_props(attr_str: &str, scope: &serde_json::Value) -> HashMap<S
     map
 }
 
-fn interpolate_string_simple(s: &str, scope: &serde_json::Value) -> String {
+fn interpolate_string_simple(s: &str, scope: &Scope) -> String {
     if !s.contains('{') {
         return s.to_string();
     }
@@ -1137,8 +1268,9 @@ fn interpolate_string_simple(s: &str, scope: &serde_json::Value) -> String {
         if let Some(close) = after.find('}') {
             let expr = after[..close].trim();
             if is_valid_expr_token(expr) {
-                let v = resolve_path(scope, expr);
-                out.push_str(value_to_string(&v).as_str());
+                if let Some(v) = scope.resolve_ref(expr) {
+                    out.push_str(value_to_string(v).as_str());
+                }
                 rest = &after[close + 1..];
                 continue;
             }
@@ -1151,7 +1283,8 @@ fn interpolate_string_simple(s: &str, scope: &serde_json::Value) -> String {
 }
 
 /// Interpolate `{expr}` (HTML-escaped) and `{@raw expr}` (validated raw HTML).
-fn interpolate_expressions(input: &str, scope: &serde_json::Value, missing: &mut Vec<String>) -> Result<String, String> {
+fn interpolate_expressions(input: &str, scope: &Scope, missing: &mut Vec<String>, mut scan: TagScan) -> Result<String, String> {
+    let mut fed = 0usize;
     let bytes = input.as_bytes();
     let n = bytes.len();
     let mut out = String::with_capacity(n);
@@ -1171,9 +1304,12 @@ fn interpolate_expressions(input: &str, scope: &serde_json::Value, missing: &mut
         if bytes[i] == b'<' {
             let b7 = if i + 7 < n { bytes[i + 7] } else { 0 };
             if b7 == b'>' || b7 == b' ' || b7 == b'\t' || b7 == b'\n' || b7 == b'\r' || b7 == b'/' {
-                let lower_tail = input[i..].to_ascii_lowercase();
-                if let Some(close_rel) = lower_tail.find("</script>") {
-                    let close_end = i + close_rel + 9;
+                let mut close = i;
+                while close + 9 <= n && !(bytes[close] == b'<' && bytes[close..close + 9].eq_ignore_ascii_case(b"</script>")) {
+                    close += 1;
+                }
+                if close + 9 <= n {
+                    let close_end = close + 9;
                     out.push_str(&input[i..close_end]);
                     i = close_end;
                     continue;
@@ -1199,18 +1335,25 @@ fn interpolate_expressions(input: &str, scope: &serde_json::Value, missing: &mut
         if j < limit && bytes[j] == b'}' {
             let inner = input[i + 1..j].trim();
             if let Some(raw_expr) = inner.strip_prefix("@raw ") {
-                let v = value_to_string(&resolve_path(scope, raw_expr));
-                out.push_str(seal(v.as_str()).as_str());
+                if let Some(v) = scope.resolve_ref(raw_expr) {
+                    let s = value_to_string(v);
+                    out.push_str(seal(s.as_str()).as_str());
+                }
                 i = j + 1;
                 continue;
             }
             if is_valid_expr_token(inner) {
-                let v = resolve_path(scope, inner);
-                if !v.is_null() {
-                    let s = value_to_string(&v);
-                    check_attr_context(&out, inner, s.as_str())?;
-                    out.push_str(seal(security::escape_html(s.as_str()).as_str()).as_str());
-                } else if scope.get(inner.split('.').next().unwrap_or(inner)).is_none() {
+                if let Some(v) = scope.resolve_ref(inner) {
+                    if !v.is_null() {
+                        let s = value_to_string(v);
+                        scan.feed(&out[fed..]);
+                        fed = out.len();
+                        scan.check(inner, s.as_str())?;
+                        out.push_str(seal(security::escape_html(s.as_str()).as_str()).as_str());
+                    } else if !scope.has_root_key(inner.split('.').next().unwrap_or(inner)) {
+                        missing.push(inner.to_string());
+                    }
+                } else if !scope.has_root_key(inner.split('.').next().unwrap_or(inner)) {
                     missing.push(inner.to_string());
                 }
                 i = j + 1;
@@ -1227,69 +1370,137 @@ fn is_valid_expr_token(s: &str) -> bool {
     if s.is_empty() || s.contains(' ') || s.contains(':') || s.contains('"') || s.contains('\'') {
         return false;
     }
-    s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-')
+    s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'-')
 }
 
-/// Refuse an expression where escaping alone is not enough: unquoted values, handlers, srcdoc, style, unsafe URLs.
-/// Properly ignores ordinary prose `<` (e.g. `x < y`) by requiring `<[a-zA-Z]` and valid `name_end > lt + 1`.
-fn check_attr_context(out: &str, expr: &str, value: &str) -> Result<(), String> {
-    let b = out.as_bytes();
-    let Some(lt) = out.rfind('<') else { return Ok(()); };
-    // Only treat `<` as an HTML start tag if immediately followed by an ASCII letter
-    let Some(&first) = b.get(lt + 1) else { return Ok(()); };
-    if !first.is_ascii_alphabetic() {
-        return Ok(());
-    }
-    let mut i = lt + 1;
-    let mut quote: u8 = 0;
-    let mut val_start: usize = 0;
-    let mut name_end: usize = 0;
-    while i < b.len() {
-        let c = b[i];
-        if quote != 0 {
-            if c == quote { quote = 0; }
-        } else if c == b'"' || c == b'\'' {
-            quote = c;
-            val_start = i + 1;
-        } else if c == b'=' {
-            name_end = i;
-        } else if c == b'>' {
-            return Ok(());
+/// Where the output of a template stands in HTML, kept up to date as text is added.
+#[derive(Clone, Default)]
+pub struct TagScan {
+    state: u8,
+    quote: u8,
+    end: bool,
+    tag: String,
+    name: String,
+    value: Vec<u8>,
+}
+
+impl TagScan {
+    // 0 text, 1 after `<`, 2 tag name, 3 between attributes, 4 attribute name, 5 after the name, 6 before the value,
+    // 7 quoted value, 8 unquoted value, 9 comment or declaration, 10 script or style text
+    fn feed(&mut self, text: &str) {
+        for &b in text.as_bytes() {
+            // A sealed `<` is one from `{@raw}` or a component
+            let b = if b == 2 { b'<' } else { b };
+            let ws = b.is_ascii_whitespace();
+            match self.state {
+                0 => if b == b'<' { self.state = 1; self.end = false; self.tag.clear(); },
+                1 => if b.is_ascii_alphabetic() { self.state = 2; self.tag.push(b.to_ascii_lowercase() as char); }
+                    else if b == b'/' && !self.end { self.end = true; }
+                    else if b == b'!' || b == b'?' { self.state = 9; self.value.clear(); }
+                    else if b != b'<' { self.state = 0; },
+                2 => if b == b'>' { self.close(); } else if ws || b == b'/' { self.state = 3; } else { self.tag.push(b.to_ascii_lowercase() as char); },
+                3 => if b == b'>' { self.close(); } else if !ws && b != b'/' { self.name.clear(); self.name.push(b.to_ascii_lowercase() as char); self.state = 4; },
+                4 | 5 => if b == b'>' { self.close(); }
+                    else if b == b'=' { self.state = 6; self.value.clear(); }
+                    else if b == b'/' { self.state = 3; }
+                    else if ws { self.state = 5; }
+                    else { if self.state == 5 { self.name.clear(); } self.name.push(b.to_ascii_lowercase() as char); self.state = 4; },
+                6 => if b == b'>' { self.close(); } else if b == b'"' || b == b'\'' { self.quote = b; self.state = 7; } else if !ws { self.state = 8; },
+                7 => if b == self.quote { self.state = 3; } else { self.value.push(b); },
+                8 => if b == b'>' { self.close(); } else if ws { self.state = 3; },
+                9 => {
+                    self.value.push(b);
+                    let v = &self.value;
+                    if b == b'>' && (!v.starts_with(b"--") || v.ends_with(b"-->") || v.ends_with(b"--!>") || v.len() < 4) { self.state = 0; }
+                }
+                _ => {
+                    if b == b'<' {
+                        self.value.clear();
+                        self.value.push(b);
+                    } else if !self.value.is_empty() {
+                        if b == b'>' || ws || b == b'/' {
+                            if self.value.len() == self.tag.len() + 2
+                                && self.value.starts_with(b"</")
+                                && &self.value[2..] == self.tag.as_bytes()
+                            {
+                                self.end = true;
+                                self.state = if b == b'>' { 0 } else { 3 };
+                            }
+                            self.value.clear();
+                        } else if self.value.len() <= self.tag.len() + 2 {
+                            self.value.push(b.to_ascii_lowercase());
+                        } else {
+                            self.value.clear();
+                        }
+                    }
+                }
+            }
         }
-        i += 1;
     }
-    if quote == 0 {
-        return Err(format!("{{{}}} inside a tag must be in a quoted attribute value", expr));
+
+    fn close(&mut self) {
+        self.state = if !self.end && matches!(self.tag.as_str(), "script" | "style" | "textarea" | "title") { 10 } else { 0 };
+        self.value.clear();
     }
-    if name_end <= lt + 1 || name_end > out.len() {
-        return Err(format!("{{{}}} inside a malformed attribute context", expr));
+
+    fn in_tag(&self) -> bool { (1..=8).contains(&self.state) }
+
+    /// Refuse an expression where escaping alone is not enough: tag names, unquoted values, handlers, srcdoc, style, unsafe URLs.
+    fn check(&self, expr: &str, value: &str) -> Result<(), String> {
+        if self.state == 1 { return Err(format!("{{{}}} must not be a tag name", expr)); }
+        if !self.in_tag() { return Ok(()); }
+        if self.state != 7 { return Err(format!("{{{}}} inside a tag must be in a quoted attribute value", expr)); }
+        let name = self.name.as_str();
+        let local = name.rsplit(':').next().unwrap_or(name);
+        if name.starts_with("on") || local.starts_with("on") || local == "srcdoc" || local == "style" {
+            return Err(format!("{{{}}} is not allowed in the {} attribute", expr, name));
+        }
+        let is_url = matches!(local, "href" | "src" | "action" | "formaction" | "data" | "poster" | "srcset" | "ping" | "background");
+        let prefix = String::from_utf8_lossy(&self.value);
+        let whole = format!("{}{}", prefix, value);
+        if is_url && !security::is_safe_url(whole.as_str()) {
+            let deferred_expr_prefix = {
+                let p = prefix.trim_start();
+                if p.starts_with('{') {
+                    if let Some(close) = p.find('}') {
+                        !p[..close].contains(':') && is_valid_expr_token(p[1..close].trim())
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if !(deferred_expr_prefix && security::is_safe_url(value.trim_start_matches(':'))) {
+                return Err(format!("blocked unsafe URL in {}=\"{{{}}}\": '{}'", name, expr, whole));
+            }
+        }
+        Ok(())
     }
-    let head = out[lt + 1..name_end].trim_end().to_ascii_lowercase();
-    let name = head.rsplit(|c: char| c.is_ascii_whitespace() || c == '/' || c == '"' || c == '\'').next().unwrap_or("").to_string();
-    if name.starts_with("on") || name == "srcdoc" || name == "style" {
-        return Err(format!("{{{}}} is not allowed in the {} attribute", expr, name));
-    }
-    let is_url = matches!(name.as_str(), "href" | "src" | "action" | "formaction" | "xlink:href" | "data" | "poster" | "srcset" | "ping" | "background");
-    let whole = format!("{}{}", &out[val_start..], value);
-    if is_url && !security::is_safe_url(whole.as_str()) {
-        return Err(format!("blocked unsafe URL in {}=\"{{{}}}\": '{}'", name, expr, whole));
-    }
-    Ok(())
 }
 
 // ============================================================================
-// Zero-dependency XSS-safe Markdown-to-HTML Renderer (for .md pages & content)
+// Safe native Markdown renderer (strictly auto-escaped, URL-validated, zero-JS)
 // ============================================================================
 
-fn render_md_inline(line: &str) -> String {
-    let mut out = String::with_capacity(line.len() + 16);
-    let chars: Vec<char> = line.chars().collect();
+fn render_md_inline(text: &str) -> String {
+    let mut dummy = 0usize;
+    render_md_inline_ex(text, &mut dummy)
+}
+
+fn render_md_inline_ex(text: &str, img_count: &mut usize) -> String {
+    let mut out = String::with_capacity(text.len() + 32);
+    let chars: Vec<char> = text.chars().collect();
     let n = chars.len();
-    let mut i = 0usize;
+    let mut i: usize = 0;
+    let mut no_more_code = false;
+    let mut no_more_bracket = false;
+    let mut no_more_bold = false;
+    let mut no_more_italic = false;
 
     while i < n {
         // Inline code `...`
-        if chars[i] == '`' {
+        if chars[i] == '`' && !no_more_code {
             let mut j = i + 1;
             while j < n && chars[j] != '`' { j += 1; }
             if j < n {
@@ -1299,64 +1510,89 @@ fn render_md_inline(line: &str) -> String {
                 out.push_str("</code>");
                 i = j + 1;
                 continue;
+            } else {
+                no_more_code = true;
             }
         }
         // Image ![alt](url)
-        if chars[i] == '!' && i + 1 < n && chars[i + 1] == '[' {
-            if let Some((alt, url, end)) = parse_md_link(&chars, i + 1) {
-                if security::is_safe_url(url.as_str()) {
-                    out.push_str(&format!(
-                        "<img src=\"{}\" alt=\"{}\" loading=\"lazy\" decoding=\"async\">",
-                        security::escape_html(url.as_str()),
-                        security::escape_html(alt.as_str())
-                    ));
-                } else {
-                    out.push_str(security::escape_html(alt.as_str()).as_str());
+        if chars[i] == '!' && i + 1 < n && chars[i + 1] == '[' && !no_more_bracket {
+            match parse_md_link(&chars, i + 1) {
+                Ok((alt, url, end)) => {
+                    if security::is_safe_url(url.as_str()) {
+                        *img_count += 1;
+                        if *img_count == 1 {
+                            out.push_str(&format!(
+                                "<img src=\"{}\" alt=\"{}\" decoding=\"async\">",
+                                security::escape_html(url.as_str()),
+                                security::escape_html(alt.as_str())
+                            ));
+                        } else {
+                            out.push_str(&format!(
+                                "<img src=\"{}\" alt=\"{}\" loading=\"lazy\" decoding=\"async\">",
+                                security::escape_html(url.as_str()),
+                                security::escape_html(alt.as_str())
+                            ));
+                        }
+                    } else {
+                        out.push_str(security::escape_html(alt.as_str()).as_str());
+                    }
+                    i = end;
+                    continue;
                 }
-                i = end;
-                continue;
+                Err(no_close) => {
+                    if no_close { no_more_bracket = true; }
+                }
             }
         }
         // Link [label](url)
-        if chars[i] == '[' {
-            if let Some((label, url, end)) = parse_md_link(&chars, i) {
-                if security::is_safe_url(url.as_str()) {
-                    out.push_str(&format!(
-                        "<a href=\"{}\">{}</a>",
-                        security::escape_html(url.as_str()),
-                        render_md_inline(label.as_str())
-                    ));
-                } else {
-                    out.push_str(security::escape_html(label.as_str()).as_str());
+        if chars[i] == '[' && !no_more_bracket {
+            match parse_md_link(&chars, i) {
+                Ok((label, url, end)) => {
+                    if security::is_safe_url(url.as_str()) {
+                        out.push_str(&format!(
+                            "<a href=\"{}\">{}</a>",
+                            security::escape_html(url.as_str()),
+                            render_md_inline_ex(label.as_str(), img_count)
+                        ));
+                    } else {
+                        out.push_str(security::escape_html(label.as_str()).as_str());
+                    }
+                    i = end;
+                    continue;
                 }
-                i = end;
-                continue;
+                Err(no_close) => {
+                    if no_close { no_more_bracket = true; }
+                }
             }
         }
         // Bold **...**
-        if chars[i] == '*' && i + 1 < n && chars[i + 1] == '*' {
+        if chars[i] == '*' && i + 1 < n && chars[i + 1] == '*' && !no_more_bold {
             let mut j = i + 2;
             while j + 1 < n && !(chars[j] == '*' && chars[j + 1] == '*') { j += 1; }
             if j + 1 < n {
                 let inner: String = chars[i + 2..j].iter().collect();
                 out.push_str("<strong>");
-                out.push_str(render_md_inline(inner.as_str()).as_str());
+                out.push_str(render_md_inline_ex(inner.as_str(), img_count).as_str());
                 out.push_str("</strong>");
                 i = j + 2;
                 continue;
+            } else {
+                no_more_bold = true;
             }
         }
         // Italic *...*
-        if chars[i] == '*' {
+        if chars[i] == '*' && !no_more_italic {
             let mut j = i + 1;
             while j < n && chars[j] != '*' { j += 1; }
             if j < n && j > i + 1 {
                 let inner: String = chars[i + 1..j].iter().collect();
                 out.push_str("<em>");
-                out.push_str(render_md_inline(inner.as_str()).as_str());
+                out.push_str(render_md_inline_ex(inner.as_str(), img_count).as_str());
                 out.push_str("</em>");
                 i = j + 1;
                 continue;
+            } else if j >= n {
+                no_more_italic = true;
             }
         }
         match chars[i] {
@@ -1371,21 +1607,25 @@ fn render_md_inline(line: &str) -> String {
     out
 }
 
-fn parse_md_link(chars: &[char], bracket_pos: usize) -> Option<(String, String, usize)> {
+/// Returns `Ok((label, url, next_index))` or `Err(no_closing_bracket_or_paren_ahead)`.
+fn parse_md_link(chars: &[char], bracket_pos: usize) -> Result<(String, String, usize), bool> {
     let n = chars.len();
     let mut j = bracket_pos + 1;
     while j < n && chars[j] != ']' { j += 1; }
+    if j >= n {
+        return Err(true);
+    }
     if j + 2 >= n || chars[j + 1] != '(' {
-        return None;
+        return Err(false);
     }
     let mut k = j + 2;
     while k < n && chars[k] != ')' { k += 1; }
     if k >= n {
-        return None;
+        return Err(true);
     }
     let label: String = chars[bracket_pos + 1..j].iter().collect();
     let url: String = chars[j + 2..k].iter().collect();
-    Some((label, url.trim().to_string(), k + 1))
+    Ok((label, url.trim().to_string(), k + 1))
 }
 
 pub fn render_markdown(md: &str) -> String {
@@ -1394,12 +1634,13 @@ pub fn render_markdown(md: &str) -> String {
     let mut in_ul = false;
     let mut in_ol = false;
     let mut para = String::new();
+    let mut img_count = 0usize;
 
-    let flush_para = |p: &mut String, out: &mut String| {
+    let flush_para = |p: &mut String, out: &mut String, img_count: &mut usize| {
         let t = p.trim();
         if !t.is_empty() {
             out.push_str("<p>");
-            out.push_str(render_md_inline(t).as_str());
+            out.push_str(render_md_inline_ex(t, img_count).as_str());
             out.push_str("</p>\n");
         }
         p.clear();
@@ -1412,12 +1653,12 @@ pub fn render_markdown(md: &str) -> String {
     for raw in md.lines() {
         let line = raw.trim_end();
         if line.starts_with("```") {
-            flush_para(&mut para, &mut out);
+            flush_para(&mut para, &mut out, &mut img_count);
             close_lists(&mut in_ul, &mut in_ol, &mut out);
             if !in_code {
                 in_code = true;
                 let lang = line[3..].trim();
-                if !lang.is_empty() && lang.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+                if !lang.is_empty() && lang.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
                     out.push_str(&format!("<pre><code class=\"language-{}\">", lang));
                 } else {
                     out.push_str("<pre><code>");
@@ -1435,46 +1676,46 @@ pub fn render_markdown(md: &str) -> String {
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            flush_para(&mut para, &mut out);
+            flush_para(&mut para, &mut out, &mut img_count);
             close_lists(&mut in_ul, &mut in_ol, &mut out);
             continue;
         }
         if trimmed == "---" || trimmed == "***" || trimmed == "___" {
-            flush_para(&mut para, &mut out);
+            flush_para(&mut para, &mut out, &mut img_count);
             close_lists(&mut in_ul, &mut in_ol, &mut out);
             out.push_str("<hr>\n");
             continue;
         }
         if trimmed.starts_with('#') {
-            let hashes = trimmed.chars().take_while(|&c| c == '#').count();
+            let hashes = trimmed.as_bytes().iter().take_while(|&&b| b == b'#').count();
             if hashes >= 1 && hashes <= 6 && trimmed.as_bytes().get(hashes) == Some(&b' ') {
-                flush_para(&mut para, &mut out);
+                flush_para(&mut para, &mut out, &mut img_count);
                 close_lists(&mut in_ul, &mut in_ol, &mut out);
                 let text = trimmed[hashes + 1..].trim();
-                out.push_str(&format!("<h{}>{}</h{}>\n", hashes, render_md_inline(text), hashes));
+                out.push_str(&format!("<h{}>{}</h{}>\n", hashes, render_md_inline_ex(text, &mut img_count), hashes));
                 continue;
             }
         }
         if let Some(bq) = trimmed.strip_prefix("> ") {
-            flush_para(&mut para, &mut out);
+            flush_para(&mut para, &mut out, &mut img_count);
             close_lists(&mut in_ul, &mut in_ol, &mut out);
-            out.push_str(&format!("<blockquote><p>{}</p></blockquote>\n", render_md_inline(bq)));
+            out.push_str(&format!("<blockquote><p>{}</p></blockquote>\n", render_md_inline_ex(bq, &mut img_count)));
             continue;
         }
         if let Some(item) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
-            flush_para(&mut para, &mut out);
+            flush_para(&mut para, &mut out, &mut img_count);
             if in_ol { out.push_str("</ol>\n"); in_ol = false; }
             if !in_ul { out.push_str("<ul>\n"); in_ul = true; }
-            out.push_str(&format!("<li>{}</li>\n", render_md_inline(item)));
+            out.push_str(&format!("<li>{}</li>\n", render_md_inline_ex(item, &mut img_count)));
             continue;
         }
         // Ordered list `1. item`
-        let digits = trimmed.chars().take_while(|c| c.is_ascii_digit()).count();
+        let digits = trimmed.as_bytes().iter().take_while(|&&b| b.is_ascii_digit()).count();
         if digits > 0 && trimmed[digits..].starts_with(". ") {
-            flush_para(&mut para, &mut out);
+            flush_para(&mut para, &mut out, &mut img_count);
             if in_ul { out.push_str("</ul>\n"); in_ul = false; }
             if !in_ol { out.push_str("<ol>\n"); in_ol = true; }
-            out.push_str(&format!("<li>{}</li>\n", render_md_inline(&trimmed[digits + 2..])));
+            out.push_str(&format!("<li>{}</li>\n", render_md_inline_ex(&trimmed[digits + 2..], &mut img_count)));
             continue;
         }
         close_lists(&mut in_ul, &mut in_ol, &mut out);
@@ -1486,7 +1727,22 @@ pub fn render_markdown(md: &str) -> String {
     if in_code {
         out.push_str("</code></pre>\n");
     }
-    flush_para(&mut para, &mut out);
+    flush_para(&mut para, &mut out, &mut img_count);
     close_lists(&mut in_ul, &mut in_ol, &mut out);
     out
+}
+
+#[test]
+fn test_template_raw_text_elements_and_conditional_colon_in_href() {
+    let mut ctx = RenderContext::new(".", "src");
+    let scope = serde_json::json!({"x": "ok", "base": "https://example.com", "on": true, "n": "8080", "evil": "javascript:alert(1)"});
+    assert!(render_template(&mut ctx, "<textarea>Use <div {x}></textarea>", &scope, "", 0).is_ok());
+    assert!(render_template(&mut ctx, "<title>Math <div {x}</title>", &scope, "", 0).is_ok());
+    assert!(render_template(&mut ctx, "<style>/* <div {x} */</style>", &scope, "", 0).is_ok());
+    let href = render_template(&mut ctx, "<a href=\"{base}{#if on}:{n}/x{/if}\">go</a>", &scope, "", 0).unwrap();
+    assert_eq!(href, "<a href=\"https://example.com:8080/x\">go</a>");
+    assert!(render_template(&mut ctx, "<a href=\"javascript:{#if on}{n}{/if}\">bad</a>", &scope, "", 0).is_err());
+    assert!(render_template(&mut ctx, "<a href=\"data:text/html,{#if on}{n}{/if}\">bad</a>", &scope, "", 0).is_err());
+    assert!(render_template(&mut ctx, "<a href=\"vbscript:{#if on}{n}{/if}\">bad</a>", &scope, "", 0).is_err());
+    assert!(render_template(&mut ctx, "<a href=\"{base}{#if on}{evil}{/if}\">bad</a>", &scope, "", 0).is_err());
 }

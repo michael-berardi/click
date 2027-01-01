@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 
 const NONE: usize = usize::MAX;
+const MAX_WALK_DEPTH: usize = 128;
 const ASSIGN: [&str; 12] = ["=", "+=", "-=", "*=", "/=", "&&=", "||=", "??=", "|=", "&=", "%=", "^="];
 const PUNCT: [&str; 33] = [">>>=", "===", "!==", "**=", "<<=", ">>=", ">>>", "...", "&&=", "||=", "??=", "=>", "==", "!=", "<=", ">=", "&&", "||", "??", "?.",
     "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<", ">>", "**"];
@@ -50,7 +51,33 @@ fn known(val: Val) -> Option<bool> {
 
 fn plain(val: Val) -> Out { Out { val, name: NONE, member: false } }
 
-fn has_word(name: &str, words: &[&str]) -> bool { words.iter().any(|w| name.contains(*w)) }
+/// Zero-allocation ASCII case-insensitive substring search (`needle` must be lowercase ASCII).
+fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    let m = needle.len();
+    if m == 0 { return true; }
+    if haystack.len() < m { return false; }
+    let first = needle[0];
+    let last = haystack.len() - m;
+    let mut i = 0usize;
+    while i <= last {
+        if haystack[i].to_ascii_lowercase() == first {
+            let mut k = 1usize;
+            while k < m && haystack[i + k].to_ascii_lowercase() == needle[k] { k += 1; }
+            if k == m { return true; }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn has_word_ci(name: &str, words: &[&str]) -> bool {
+    let b = name.as_bytes();
+    words.iter().any(|w| contains_ascii_ci(b, w.as_bytes()))
+}
+
+fn starts_with_ci(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
 
 impl Script {
     fn new(code: String) -> Script {
@@ -247,48 +274,66 @@ impl Script {
 
     /// Whether assigning to property or variable `i` can hide something.
     fn hides_by_assignment(&self, i: usize) -> bool {
-        let name = self.text(i).to_ascii_lowercase();
+        let name = self.text(i);
         if i > 1 && self.is(i - 1, ".") {
-            if self.text(i - 2) == "dataset" { return has_word(&name, &CLOSING) || name == "state"; }
-            return matches!(name.as_str(), "hidden" | "open" | "inert" | "ariaexpanded" | "ariahidden" | "classname" | "display" | "visibility");
+            if self.text(i - 2) == "dataset" {
+                return has_word_ci(name, &CLOSING) || name.eq_ignore_ascii_case("state");
+            }
+            return ["hidden", "open", "inert", "ariaexpanded", "ariahidden", "classname", "display", "visibility"]
+                .iter().any(|w| name.eq_ignore_ascii_case(w));
         }
         false
     }
 
     /// Whether the call of name `i` with the argument tokens `args` can close something.
     fn closes(&self, i: usize, args: (usize, usize), depth: usize) -> bool {
-        let name = self.text(i).to_ascii_lowercase();
+        if depth > 4 { return false; }
+        let name = self.text(i);
         let opens = self.arg_is(args, &["true", "!0"]);
         let off = args.0 >= args.1 || self.arg_is(args, &["false", "!1", "null", "void0", "undefined", "-1"]);
         let member = i > 0 && (self.is(i - 1, ".") || self.is(i - 1, "?."));
         if member {
-            let first = self.text(args.0).to_ascii_lowercase();
-            match name.as_str() {
-                "setattribute" | "removeattribute" | "toggleattribute" =>
-                    { return matches!(first.as_str(), "open" | "hidden" | "inert" | "class" | "style" | "aria-expanded" | "aria-hidden" | "data-state") || (first.starts_with("data-") && has_word(&first, &CLOSING)); }
-                "add" | "remove" | "toggle" | "replace" => {
-                    if i < 2 || self.text(i - 2) != "classList" { return false; }
-                    return has_word(&first, &CLOSING) || has_word(&first, &["active", "invisible"]);
-                }
-                "foreach" => { return self.hides((args.0, args.1), depth + 1); }
-                "open" | "show" | "showmodal" | "showpopover" => { return false; }
-                "setstate" => { return true; }
-                _ => {}
+            let first = self.text(args.0);
+            if name.eq_ignore_ascii_case("setattribute")
+                || name.eq_ignore_ascii_case("removeattribute")
+                || name.eq_ignore_ascii_case("toggleattribute")
+            {
+                return ["open", "hidden", "inert", "class", "style", "aria-expanded", "aria-hidden", "data-state"]
+                    .iter().any(|w| first.eq_ignore_ascii_case(w))
+                    || (starts_with_ci(first, "data-") && has_word_ci(first, &CLOSING));
             }
+            if name.eq_ignore_ascii_case("add")
+                || name.eq_ignore_ascii_case("remove")
+                || name.eq_ignore_ascii_case("toggle")
+                || name.eq_ignore_ascii_case("replace")
+            {
+                if i < 2 || self.text(i - 2) != "classList" { return false; }
+                return has_word_ci(first, &CLOSING) || has_word_ci(first, &["active", "invisible"]);
+            }
+            if name.eq_ignore_ascii_case("foreach") { return self.hides((args.0, args.1), depth + 1); }
+            if name.eq_ignore_ascii_case("open")
+                || name.eq_ignore_ascii_case("show")
+                || name.eq_ignore_ascii_case("showmodal")
+                || name.eq_ignore_ascii_case("showpopover")
+            {
+                return false;
+            }
+            if name.eq_ignore_ascii_case("setstate") { return true; }
         }
-        let word = has_word(&name, &CLOSING);
-        if name.len() > 3 && has_word(&name, &PASSIVE) && !word { return false; }
-        if word { return !opens || has_word(&name, &["collapse", "hid"]); }
+        let word = has_word_ci(name, &CLOSING);
+        if name.len() > 3 && has_word_ci(name, &PASSIVE) && !word { return false; }
+        if word { return !opens || has_word_ci(name, &["collapse", "hid"]); }
         if opens || depth > 2 { return false; }
-        match self.resolve(self.text(i), i, member) {
+        match self.resolve(name, i, member) {
             Found::Function(f) => self.hides(f.body, depth + 1),
             Found::Setter => off,
             // A callback or an import. Minified, its name says nothing.
-            Found::Nothing => depth == 0 && off && !member && (name.len() <= 3 || name.starts_with("set")),
+            Found::Nothing => depth == 0 && off && !member && (name.len() <= 3 || starts_with_ci(name, "set")),
         }
     }
 
     fn hides(&self, range: (usize, usize), depth: usize) -> bool {
+        if depth > 4 { return false; }
         (range.0..range.1).any(|i| {
             if !self.is_word(i) { return false; }
             if self.is(i + 1, "=") { return self.hides_by_assignment(i); }
@@ -313,16 +358,37 @@ fn when(level: u8, val: Val, wanted: bool) -> u8 {
     match known(val) { Some(v) => if v == wanted { level } else { 0 }, None => level.min(1) }
 }
 
-struct Walk<'a> { js: &'a Script, i: usize, end: usize, target: Val, vars: HashMap<String, Val>, closes: Vec<usize> }
+struct Walk<'a> {
+    js: &'a Script,
+    i: usize,
+    end: usize,
+    target: Val,
+    vars: HashMap<String, Val>,
+    closes: Vec<usize>,
+    depth: usize,
+}
 
 impl<'a> Walk<'a> {
     fn closes_in(js: &'a Script, f: Func, target: Val) -> Vec<usize> {
-        let mut w = Walk { js, i: f.params.0, end: f.params.1, target, vars: HashMap::new(), closes: Vec::new() };
+        let mut w = Walk { js, i: f.params.0, end: f.params.1, target, vars: HashMap::new(), closes: Vec::new(), depth: 0 };
         w.pattern(f.params.1);
         w.i = f.body.0;
         w.end = f.body.1;
         if f.block { w.statements(f.body.1, 2); } else { w.expression(2); }
         w.closes
+    }
+
+    fn enter(&mut self) -> bool {
+        if self.depth >= MAX_WALK_DEPTH {
+            self.i = self.end;
+            return false;
+        }
+        self.depth += 1;
+        true
+    }
+
+    fn leave(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
     }
 
     fn at(&self, p: &str) -> bool { self.i < self.end && self.js.is(self.i, p) }
@@ -340,6 +406,7 @@ impl<'a> Walk<'a> {
     }
 
     fn statements(&mut self, end: usize, level: u8) -> bool {
+        if !self.enter() { return false; }
         let mut level = level;
         let mut ended = false;
         while self.i < end {
@@ -347,6 +414,7 @@ impl<'a> Walk<'a> {
             if self.statement(level) { ended = true; level = 0; }
             if self.i == before { self.i += 1; }
         }
+        self.leave();
         ended
     }
 
@@ -357,6 +425,13 @@ impl<'a> Walk<'a> {
 
     /// Walks one statement; true when nothing after it can run.
     fn statement(&mut self, level: u8) -> bool {
+        if !self.enter() { return false; }
+        let res = self.statement_inner(level);
+        self.leave();
+        res
+    }
+
+    fn statement_inner(&mut self, level: u8) -> bool {
         if self.at(";") { self.i += 1; return false; }
         if self.at("{") {
             let close = self.js.close_of(self.i);
@@ -366,8 +441,9 @@ impl<'a> Walk<'a> {
             self.i = close + 1;
             return ended;
         }
-        let word = if self.i < self.end && self.js.is_word(self.i) { self.js.text(self.i).to_string() } else { String::new() };
-        match word.as_str() {
+        let tok_i = self.i;
+        let word = if tok_i < self.end && self.js.is_word(tok_i) { self.js.text(tok_i) } else { "" };
+        match word {
             "if" if self.js.is(self.i + 1, "(") => {
                 self.i += 1;
                 let close = self.js.close_of(self.i);
@@ -412,10 +488,12 @@ impl<'a> Walk<'a> {
     }
 
     fn declarations(&mut self, level: u8) {
+        if !self.enter() { return; }
         loop {
+            if self.i >= self.end { break; }
             if self.at("{") || self.at("[") {
                 let close = self.js.close_of(self.i);
-                if close == NONE { self.i = self.end; return; }
+                if close == NONE { self.i = self.end; self.leave(); return; }
                 self.pattern(close);
                 self.i = close + 1;
                 if self.at("=") { self.i += 1; self.assignment(level); }
@@ -430,15 +508,25 @@ impl<'a> Walk<'a> {
             self.i += 1;
         }
         if self.at(";") { self.i += 1; }
+        self.leave();
     }
 
     fn expression(&mut self, level: u8) -> Out {
+        if !self.enter() { return plain(Val::Unknown); }
         let mut out = self.assignment(level);
         while self.at(",") { self.i += 1; out = self.assignment(level); }
+        self.leave();
         out
     }
 
     fn assignment(&mut self, level: u8) -> Out {
+        if !self.enter() { return plain(Val::Unknown); }
+        let res = self.assignment_inner(level);
+        self.leave();
+        res
+    }
+
+    fn assignment_inner(&mut self, level: u8) -> Out {
         if self.at("...") { self.i += 1; }
         if let Some(f) = self.js.function_at(self.i) {
             // It runs later, if at all
@@ -446,19 +534,20 @@ impl<'a> Walk<'a> {
         }
         let left = self.either(level);
         if self.i >= self.end { return left; }
-        let op = self.js.text(self.i).to_string();
-        if self.js.toks[self.i].0 == Kind::Punct && ASSIGN.contains(&op.as_str()) {
+        let op_i = self.i;
+        let op = self.js.text(op_i);
+        if self.js.toks[op_i].0 == Kind::Punct && ASSIGN.contains(&op) {
             self.i += 1;
             let val = self.assignment(level).val;
             if level > 0 && left.name != NONE {
-                let name = self.js.text(left.name).to_string();
+                let name = self.js.text(left.name);
                 let off = val == Val::False;
                 if left.member {
                     if self.js.hides_by_assignment(left.name) || (off && name == "value") { self.closes.push(left.name); }
                 } else {
-                    if off && has_word(&name.to_ascii_lowercase(), &["open", "visible", "expanded", "shown"]) { self.closes.push(left.name); }
-                    let same = self.vars.get(&name).map(|v| *v == val).unwrap_or(true);
-                    self.vars.insert(name, if op == "=" && (level == 2 || same) { val } else { Val::Unknown });
+                    if off && has_word_ci(name, &["open", "visible", "expanded", "shown"]) { self.closes.push(left.name); }
+                    let same = self.vars.get(name).map(|v| *v == val).unwrap_or(true);
+                    self.vars.insert(name.to_string(), if op == "=" && (level == 2 || same) { val } else { Val::Unknown });
                 }
             }
             return plain(val);
@@ -508,13 +597,14 @@ impl<'a> Walk<'a> {
     fn compare(&mut self, level: u8) -> Out {
         let mut a = self.unary(level);
         while self.i < self.end {
-            let op = self.js.text(self.i).to_string();
-            let words = self.js.is_word(self.i) && matches!(op.as_str(), "instanceof" | "in");
-            let signs = self.js.toks[self.i].0 == Kind::Punct && matches!(op.as_str(), "==" | "===" | "!=" | "!==" | "<" | ">" | "<=" | ">=" | "+" | "-" | "*" | "/" | "%" | "**" | "&" | "|" | "^" | "<<" | ">>" | ">>>");
+            let op_i = self.i;
+            let op = self.js.text(op_i);
+            let words = self.js.is_word(op_i) && matches!(op, "instanceof" | "in");
+            let signs = self.js.toks[op_i].0 == Kind::Punct && matches!(op, "==" | "===" | "!=" | "!==" | "<" | ">" | "<=" | ">=" | "+" | "-" | "*" | "/" | "%" | "**" | "&" | "|" | "^" | "<<" | ">>" | ">>>");
             if !words && !signs { break; }
             self.i += 1;
             let b = self.unary(level).val;
-            let val = match op.as_str() {
+            let val = match op {
                 "instanceof" => match a.val { Val::Object => Val::True, Val::Unknown => Val::Unknown, _ => Val::False },
                 "==" | "===" | "!=" | "!==" => {
                     let equal = if a.val == Val::Unknown || b == Val::Unknown || (a.val == Val::Object && b == Val::Object) { None } else { Some(a.val == b) };
@@ -528,21 +618,50 @@ impl<'a> Walk<'a> {
     }
 
     fn unary(&mut self, level: u8) -> Out {
-        if self.at("!") {
-            self.i += 1;
-            let v = self.unary(level).val;
-            return plain(match known(v) { Some(true) => Val::False, Some(false) => Val::True, None => Val::Unknown });
+        if !self.enter() { return plain(Val::Unknown); }
+        // Iteratively consume chains of unary prefix operators so `!!!...` never exhausts the call stack.
+        let mut ops: Vec<u8> = Vec::new();
+        loop {
+            if self.i >= self.end { break; }
+            if self.at("!") {
+                self.i += 1;
+                ops.push(1);
+                continue;
+            }
+            let mut matched_punct = false;
+            for p in ["-", "+", "~", "++", "--"] {
+                if self.at(p) {
+                    self.i += 1;
+                    ops.push(2);
+                    matched_punct = true;
+                    break;
+                }
+            }
+            if matched_punct { continue; }
+            let mut matched_word = false;
+            for w in ["typeof", "delete", "void", "await", "new", "yield"] {
+                if self.at_word(w) {
+                    self.i += 1;
+                    ops.push(match w { "void" => 3, "new" => 4, "await" => 5, _ => 2 });
+                    matched_word = true;
+                    break;
+                }
+            }
+            if matched_word { continue; }
+            break;
         }
-        for p in ["-", "+", "~", "++", "--"] {
-            if self.at(p) { self.i += 1; self.unary(level); return plain(Val::Unknown); }
+        let mut out = self.postfix(level);
+        while let Some(op) = ops.pop() {
+            out = match op {
+                1 => plain(match known(out.val) { Some(true) => Val::False, Some(false) => Val::True, None => Val::Unknown }),
+                3 => plain(Val::Null),
+                4 => plain(Val::Object),
+                5 => out,
+                _ => plain(Val::Unknown),
+            };
         }
-        for w in ["typeof", "delete", "void", "await", "new", "yield"] {
-            if !self.at_word(w) { continue; }
-            self.i += 1;
-            let out = self.unary(level);
-            return match w { "void" => plain(Val::Null), "new" => plain(Val::Object), "await" => out, _ => plain(Val::Unknown) };
-        }
-        self.postfix(level)
+        self.leave();
+        out
     }
 
     fn postfix(&mut self, level: u8) -> Out {
@@ -580,9 +699,10 @@ impl<'a> Walk<'a> {
     }
 
     fn call(&mut self, callee: Out, level: u8) -> Out {
+        if !self.enter() { return plain(Val::Unknown); }
         let open = self.i;
         let close = self.js.close_of(open);
-        if close == NONE { self.i = self.end; return plain(Val::Unknown); }
+        if close == NONE { self.i = self.end; self.leave(); return plain(Val::Unknown); }
         self.i += 1;
         let mut first: Option<Val> = None;
         while self.i < close {
@@ -593,6 +713,7 @@ impl<'a> Walk<'a> {
             if self.i == before { self.i += 1; }
         }
         self.i = close + 1;
+        self.leave();
         if callee.name == NONE { return plain(Val::Unknown); }
         let name = self.js.text(callee.name);
         if name == "contains" && callee.member {
@@ -605,23 +726,26 @@ impl<'a> Walk<'a> {
 
     fn primary(&mut self, level: u8) -> Out {
         if self.i >= self.end { return plain(Val::Unknown); }
+        if !self.enter() { return plain(Val::Unknown); }
         let i = self.i;
         if self.at("(") {
             let close = self.js.close_of(i);
             self.i += 1;
             let out = self.expression(level);
             self.i = close.saturating_add(1).min(self.end);
+            self.leave();
             return out;
         }
-        if self.at("[") || self.at("{") { self.skip_pair(); return plain(Val::Object); }
+        if self.at("[") || self.at("{") { self.skip_pair(); self.leave(); return plain(Val::Object); }
         if self.at("`") {
             self.i += 1;
             while self.i < self.end && !self.at("`") { if self.at("{") { self.skip_pair(); } else { self.i += 1; } }
             self.i += 1;
+            self.leave();
             return plain(Val::Unknown);
         }
         self.i += 1;
-        match self.js.toks[i].0 {
+        let out = match self.js.toks[i].0 {
             Kind::Number => plain(if self.js.text(i) == "0" { Val::False } else { Val::True }),
             Kind::Word => match self.js.text(i) {
                 "null" | "undefined" => plain(Val::Null),
@@ -630,24 +754,31 @@ impl<'a> Walk<'a> {
                 name => Out { val: self.vars.get(name).copied().unwrap_or(Val::Unknown), name: i, member: false },
             },
             _ => plain(Val::Unknown),
-        }
+        };
+        self.leave();
+        out
     }
 }
 
 /// Line of the first focusout or blur handler that closes its menu when `relatedTarget` is null.
 pub fn unguarded_close_line(src: &str) -> Option<usize> {
     if !src.contains("relatedTarget") || !src.contains(".contains") { return None; }
-    let low = src.to_ascii_lowercase();
-    if !low.contains("focusout") && !low.contains("onblur") { return None; }
+    let sb = src.as_bytes();
+    if !contains_ascii_ci(sb, b"focusout") && !contains_ascii_ci(sb, b"onblur") { return None; }
     let js = Script::new(crate::guards::js_code_with_dashes(src));
     for i in 0..js.toks.len() {
         if js.toks[i].0 == Kind::Punct || js.toks[i].0 == Kind::Number { continue; }
-        let name = js.text(i).to_ascii_lowercase();
+        let name = js.text(i);
         let mut handler = i + 2;
-        if name == "focusout" && js.toks[i].0 == Kind::Text && js.is(i + 1, ",") {
+        if name.eq_ignore_ascii_case("focusout") && js.toks[i].0 == Kind::Text && js.is(i + 1, ",") {
             // jQuery takes a selector before the function
             while js.toks.get(handler).map(|t| t.0 == Kind::Text).unwrap_or(false) && js.is(handler + 1, ",") { handler += 2; }
-        } else if !matches!(name.as_str(), "onblur" | "onblurcapture" | "onfocusout") { continue; }
+        } else if !name.eq_ignore_ascii_case("onblur")
+            && !name.eq_ignore_ascii_case("onblurcapture")
+            && !name.eq_ignore_ascii_case("onfocusout")
+        {
+            continue;
+        }
         else if js.is_method(i) { handler = NONE; }
         else if !js.is(i + 1, ":") && !js.is(i + 1, "=") { continue; }
         let func = if handler == NONE { js.block_func(i + 1) } else {

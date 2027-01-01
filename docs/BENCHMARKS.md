@@ -5,9 +5,9 @@ All comparisons run each framework stock on identical hardware and identical 5-p
 ## Hardware & Versions
 
 - **Machine**: Apple M5 Max (18 CPU cores), macOS
-- **Click**: `v0.8.0` (macOS Apple Silicon release binary, 2,164,112 B / 2.06 MiB)
-- **Astro**: `v7.5.4` (stock `npm install astro@latest`, default config, Node.js v22.23.5, 176 MiB `node_modules`)
-- **Measured**: 2026-12-29, with other work running on the machine (1-minute load average 17 to 21 before each run)
+- **Click**: `v0.9.0` (macOS Apple Silicon release binary, 2,555,656 B / 2.44 MiB)
+- **Astro**: `v7.5.8` (stock `npm install astro@latest`, default config, 176 MiB `node_modules`)
+- **Measured**: 2027-01-01, with other work running on the machine
 - **Reproduce**: run `bash bench/astro-vs-click.sh`; the figures are medians over three runs of it
 
 ## Methodology
@@ -17,27 +17,27 @@ All comparisons run each framework stock on identical hardware and identical 5-p
 
    | Build times (ms) | Run 1 | Run 2 | Run 3 | Median |
    | --- | --- | --- | --- | ---: |
-   | Click v0.8.0 cold | 86, 59, 52, 52, 61 | 77, 54, 62, 53, 54 | 52, 59, 48, 59, 52 | **54** |
-   | Astro v7.5.4 cold | 2295, 479, 490, 479, 479 | 2164, 456, 449, 451, 458 | 2165, 489, 497, 504, 531 | **489** |
-   | Click v0.8.0 warm | 33, 29, 30, 27, 26 | 28, 28, 29, 28, 28 | 32, 30, 31, 31, 33 | **29** |
-   | Astro v7.5.4 warm | 481, 473, 464, 467, 474 | 463, 461, 464, 463, 459 | 533, 533, 491, 526, 522 | **473** |
+   | Click v0.9.0 cold | 54, 34, 34, 37, 36 | 56, 38, 37, 37, 40 | 42, 34, 33, 41, 47 | **37** |
+   | Astro v7.5.8 cold | 2198, 448, 434, 432, 430 | 2204, 482, 537, 570, 678 | 2123, 440, 479, 596, 619 | **537** |
+   | Click v0.9.0 warm | 26, 26, 26, 24, 25 | 34, 26, 29, 34, 27 | 29, 28, 30, 33, 35 | **28** |
+   | Astro v7.5.8 warm | 427, 430, 431, 421, 431 | 495, 497, 556, 491, 450 | 506, 468, 503, 506, 521 | **491** |
 
-   Click is **9.1× faster** cold and **16.3× faster** warm.
+   Click is **14.5× faster** cold and **17.5× faster** warm.
 3. **HTTP serving**: Stock `astro preview --host 127.0.0.1` vs `click serve --host 127.0.0.1`, measured with `click bench` using HTTP/1.1 keep-alive (`Accept-Encoding: br, gzip`) at 16 concurrency (5,000 requests) and 1 concurrency (1,000 requests):
 
    | HTTP serving | Run 1 | Run 2 | Run 3 | Median |
    | --- | ---: | ---: | ---: | ---: |
-   | Click, 16 clients, req/sec | 48,670 | 46,495 | 45,012 | **46,495** |
-   | Astro, 16 clients, req/sec | 11,797 | 11,896 | 9,062 | **11,797** |
-   | Click, 16 clients, p50 / p99 (µs) | 306 / 711 | 337 / 594 | 344 / 627 | **337 / 627** |
-   | Astro, 16 clients, p50 / p99 (µs) | 1,227 / 3,090 | 1,212 / 3,606 | 1,554 / 4,201 | **1,227 / 3,606** |
-   | Click, 1 client, req/sec | 32,506 | 34,395 | 34,341 | **34,341** |
-   | Astro, 1 client, req/sec | 6,114 | 6,484 | 5,920 | **6,114** |
-   | Click, 1 client, p50 / p99 (µs) | 29 / 71 | 28 / 48 | 28 / 57 | **28 / 57** |
-   | Astro, 1 client, p50 / p99 (µs) | 145 / 376 | 142 / 292 | 151 / 392 | **145 / 376** |
+   | Click, 16 clients, req/sec | 137,303 | 120,620 | 125,618 | **125,618** |
+   | Astro, 16 clients, req/sec | 12,133 | 9,515 | 9,463 | **9,515** |
+   | Click, 16 clients, p50 / p99 (µs) | 110 / 190 | 126 / 223 | 122 / 200 | **122 / 200** |
+   | Astro, 16 clients, p50 / p99 (µs) | 1,177 / 3,145 | 1,528 / 4,276 | 1,541 / 3,674 | **1,528 / 3,674** |
+   | Click, 1 client, req/sec | 54,265 | 51,687 | 41,537 | **51,687** |
+   | Astro, 1 client, req/sec | 6,830 | 5,195 | 5,897 | **5,897** |
+   | Click, 1 client, p50 / p99 (µs) | 16 / 33 | 17 / 45 | 19 / 71 | **17 / 45** |
+   | Astro, 1 client, p50 / p99 (µs) | 134 / 360 | 174 / 402 | 146 / 420 | **146 / 402** |
 
-   With 16 clients, Click serves **3.9×** the requests at **5.8× lower** p99. With one client, it serves **5.6×** the requests at **5.2× lower** p50 and **6.6× lower** p99.
-4. **Memory**: After the requests, `ps -o rss=` reported medians of `245,632 KiB` (**239.9 MiB**) for `node` and `5,664 KiB` (**5.5 MiB**) for `click` (**43.4× less RAM**).
+   With 16 clients, Click serves **13.2×** the requests at **18.4× lower** p99. With one client, it serves **8.8×** the requests at **8.6× lower** p50 and **8.9× lower** p99.
+4. **Memory**: After the requests, `ps -o rss=` reported medians of `247,888 KiB` (**242.1 MiB**) for `node` and `6,064 KiB` (**5.9 MiB**) for `click` (**40.9× less RAM**).
 5. **Cross-platform verification (v0.6.0)**:
    - **Linux arm64**: 3-page `click build --strict` in **7 ms** (with Gzip precompression), verified natively on Debian 13 arm64.
    - **Linux x86_64**: 3-page `click build --strict` in **134 ms** (with Gzip precompression), verified on Debian 13 x86_64.

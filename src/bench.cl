@@ -1,23 +1,125 @@
 // Built-in native Clack HTTP latency & throughput benchmarker (`click bench`).
 // Measures exact Keep-Alive p50 / p95 / p99 microseconds, RPS, and transfer bytes.
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[cfg(unix)]
+unsafe extern "C" {
+    #[axiom] #[link_name("recv")] fn c_recv(fd: i32, to: *mut u8, n: usize, flags: i32) -> isize;
+    #[axiom] #[link_name("send")] fn c_send(fd: i32, from: *const u8, n: usize, flags: i32) -> isize;
+}
+
+#[cfg(all(unix, target_os = "linux"))]
+const SEND_FLAGS: i32 = 0x4000;
+#[cfg(all(unix, not(target_os = "linux")))]
+const SEND_FLAGS: i32 = 0;
+
+fn sock_read(stream: &mut TcpStream, buf: &mut [u8]) -> Result<usize, String> {
+    #[cfg(unix)]
+    {
+        let fd = stream.as_raw_fd();
+        loop {
+            let n = unsafe { c_recv(fd, buf.as_mut_ptr(), buf.len(), 0) };
+            if n >= 0 { return Ok(n as usize); }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted { continue; }
+            return Err(format!("read: {}", err));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        loop {
+            match stream.read(buf) {
+                Ok(n) => return Ok(n),
+                Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("read: {}", e)),
+            }
+        }
+    }
+}
+
+fn sock_write_all(stream: &mut TcpStream, data: &[u8]) -> bool {
+    #[cfg(unix)]
+    {
+        let fd = stream.as_raw_fd();
+        let mut at = 0usize;
+        while at < data.len() {
+            let part = &data[at..];
+            let n = unsafe { c_send(fd, part.as_ptr(), part.len(), SEND_FLAGS) };
+            if n > 0 {
+                at += n as usize;
+            } else if n < 0 && std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                continue;
+            } else {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(unix))]
+    {
+        let mut at = 0usize;
+        while at < data.len() {
+            match stream.write(&data[at..]) {
+                Ok(0) => return false,
+                Ok(n) => at += n,
+                Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+}
+
+fn has_control_or_crlf(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
 fn parse_url(url: &str) -> Result<(String, u16, String), String> {
+    if url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err("invalid control or whitespace character in URL".to_string());
+    }
     let rest = url.strip_prefix("http://")
         .ok_or("click bench supports http:// URLs (e.g. http://127.0.0.1:4321/)".to_string())?;
     let (host_port, path) = match rest.find('/') {
         Some(pos) => (&rest[..pos], &rest[pos..]),
         None => (rest, "/"),
     };
-    let (host, port) = match host_port.split_once(':') {
-        Some((h, p)) => (h.to_string(), p.parse::<u16>().map_err(|_| "invalid port".to_string())?),
-        None => (host_port.to_string(), 80),
+    if host_port.is_empty() || host_port.contains('@') || host_port.contains('?') || host_port.contains('#') {
+        return Err("invalid host in URL".to_string());
+    }
+    let (host, port) = if let Some(after_open) = host_port.strip_prefix('[') {
+        let Some((ip, tail)) = after_open.split_once(']') else {
+            return Err("invalid IPv6 host in URL".to_string());
+        };
+        if ip.is_empty() || ip.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("invalid IPv6 host in URL".to_string());
+        }
+        let port = if tail.is_empty() {
+            80
+        } else if let Some(p) = tail.strip_prefix(':') {
+            p.parse::<u16>().map_err(|_| "invalid port".to_string())?
+        } else {
+            return Err("invalid port".to_string());
+        };
+        (format!("[{}]", ip), port)
+    } else {
+        match host_port.split_once(':') {
+            Some((h, p)) => (h.to_string(), p.parse::<u16>().map_err(|_| "invalid port".to_string())?),
+            None => (host_port.to_string(), 80),
+        }
     };
+    if host.is_empty() || has_control_or_crlf(&host) || has_control_or_crlf(path) || path.contains('#') {
+        return Err("invalid host or path in URL".to_string());
+    }
     Ok((host, port, path.to_string()))
 }
 
@@ -39,7 +141,7 @@ impl<'a> ResponseReader<'a> {
             self.pos = 0;
         }
         if self.end == self.buf.len() { return Err("response line too large".to_string()); }
-        let n = self.stream.read(&mut self.buf[self.end..]).map_err(|e| format!("read: {}", e))?;
+        let n = sock_read(self.stream, &mut self.buf[self.end..])?;
         if n == 0 { return Err("premature end of response".to_string()); }
         self.end += n;
         Ok(())
@@ -96,7 +198,7 @@ impl<'a> ResponseReader<'a> {
     }
 }
 
-fn read_http_response(stream: &mut TcpStream, buf: &mut [u8]) -> Result<(usize, bool), String> {
+fn read_http_response(stream: &mut TcpStream, buf: &mut [u8]) -> Result<(usize, bool, u16), String> {
     let limit = buf.len();
     let mut reader = ResponseReader { stream, buf, pos: 0, end: 0, consumed: 0 };
     loop {
@@ -133,19 +235,22 @@ fn read_http_response(stream: &mut TcpStream, buf: &mut [u8]) -> Result<(usize, 
                 // Close-delimited response. Only here is EOF the successful delimiter.
                 reader.consumed += reader.end - reader.pos;
                 loop {
-                    let n = reader.stream.read(reader.buf).map_err(|e| format!("read body: {}", e))?;
+                    let n = sock_read(reader.stream, reader.buf)?;
                     if n == 0 { break; }
                     reader.consumed += n;
                 }
                 close = true;
             }
         }
-        return Ok((reader.consumed, close));
+        return Ok((reader.consumed, close, code));
     }
 }
 
 pub fn run_bench(url: &str, total_requests: usize, concurrency: usize, accept_encoding: &str) -> Result<(), String> {
     if concurrency == 0 { return Err("concurrency must be positive".to_string()); }
+    if has_control_or_crlf(accept_encoding) {
+        return Err("invalid control character in Accept-Encoding".to_string());
+    }
     let (host, port, path) = parse_url(url)?;
     let addr = format!("{}:{}", host, port);
     let req_bytes = format!(
@@ -181,7 +286,8 @@ pub fn run_bench(url: &str, total_requests: usize, concurrency: usize, accept_en
                 if conn.is_none() {
                     if let Ok(s) = TcpStream::connect(a.as_str()) {
                         let _ = s.set_nodelay(true);
-                        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                        let _ = s.set_read_timeout(Some(IO_TIMEOUT));
+                        let _ = s.set_write_timeout(Some(IO_TIMEOUT));
                         conn = Some(s);
                     } else {
                         local_errs += 1;
@@ -192,16 +298,22 @@ pub fn run_bench(url: &str, total_requests: usize, concurrency: usize, accept_en
                 let mut ok = false;
                 let mut close = false;
                 if let Some(ref mut s) = conn {
-                    if s.write_all(&rb).is_ok() {
-                        if let Ok((n, should_close)) = read_http_response(s, &mut buf) {
+                    if sock_write_all(s, &rb) {
+                        if let Ok((n, should_close, status)) = read_http_response(s, &mut buf) {
                             close = should_close;
-                            local_lats.push(t0.elapsed().as_micros() as u64);
-                            local_bytes += n;
-                            ok = true;
+                            if (200..400).contains(&status) {
+                                local_lats.push(t0.elapsed().as_micros() as u64);
+                                local_bytes += n;
+                                ok = true;
+                            }
+                        } else {
+                            close = true;
                         }
+                    } else {
+                        close = true;
                     }
                 }
-                if close || !ok { conn = None; }
+                if close { conn = None; }
                 if !ok { local_errs += 1; }
             }
 

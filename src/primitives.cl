@@ -286,12 +286,13 @@ fn pieces(html: &str) -> Vec<Piece> {
         if start > 0 { out.push(Piece::Text(rest[..start].to_string())); }
         let mut depth = 0usize;
         let mut end = rest.len();
-        for (at, c) in rest[start..].char_indices() {
-            if c == OPEN { depth += 1; }
-            if c == CLOSE { depth -= 1; if depth == 0 { end = start + at; break; } }
+        // The marks are single bytes, so there is no need to decode the text between them
+        for (at, &c) in rest.as_bytes().iter().enumerate().skip(start) {
+            if c == OPEN as u8 { depth += 1; }
+            if c == CLOSE as u8 { depth -= 1; if depth == 0 { end = at; break; } }
         }
         let inner = &rest[start + 1..end];
-        let kind = inner.chars().next().unwrap_or(' ');
+        let kind = inner.as_bytes().first().copied().map(|b| b as char).unwrap_or(' ');
         let (head, body) = inner.split_once(SEP).unwrap_or((inner, ""));
         let fields: Vec<String> = serde_json::from_str(head.get(1..).unwrap_or("")).unwrap_or_default();
         out.push(Piece::Child { kind, fields, body: body.to_string() });
@@ -547,7 +548,7 @@ fn theme(ctx: &mut RenderContext, p: &Props) -> String {
 
 /// Where the attribute `name` of an opening tag starts and ends, and its value as written. Unlike a text search
 /// this never takes words inside another attribute's value, which may come from data, for an attribute.
-fn attr_span(tag: &str, name: &str) -> Option<(usize, usize, String)> {
+pub fn attr_span(tag: &str, name: &str) -> Option<(usize, usize, String)> {
     let b = tag.as_bytes();
     let space = |i: usize| i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b'/');
     let mut i = 1usize;
@@ -675,6 +676,14 @@ fn plain_text(html: &str) -> String {
     out.split_whitespace().collect::<Vec<&str>>().join(" ")
 }
 
+/// ASCII tag name starting at byte offset `from` without decoding the rest of the string.
+fn name_at(html: &str, from: usize) -> String {
+    let b = html.as_bytes();
+    let mut end = from;
+    while end < b.len() && (b[end].is_ascii_alphanumeric() || b[end] == b'-') { end += 1; }
+    html[from..end].to_string()
+}
+
 /// Headings in `<main>` (or the page) that a reader can scroll to: none from menus, popovers or templates.
 fn headings(html: &str, levels: &[u8]) -> Vec<Heading> {
     let lower = html.to_ascii_lowercase();
@@ -684,7 +693,7 @@ fn headings(html: &str, levels: &[u8]) -> Vec<Heading> {
     while let Some(rel) = lower[pos..end].find('<') {
         let at = pos + rel;
         if lower[at..].starts_with("<!--") { pos = lower[at..].find("-->").map(|e| at + e + 3).unwrap_or(end).min(end); continue; }
-        let name: String = lower[at + 1..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+        let name = name_at(&lower, at + 1);
         let Some(gt) = (if name.is_empty() { None } else { find_gt_quoted(&html[at..]) }) else { pos = at + 1; continue; };
         let open = &html[at..at + gt + 1];
         let body = (at + gt + 1).min(end);
@@ -733,7 +742,7 @@ fn element_content<'a>(html: &'a str, id: &str) -> Option<&'a str> {
     let mut pos = 0usize;
     while let Some(rel) = html[pos..].find('<') {
         let at = pos + rel;
-        let name: String = html[at + 1..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+        let name = name_at(html, at + 1);
         let Some(gt) = (if name.is_empty() { None } else { find_gt_quoted(&html[at..]) }) else { pos = at + 1; continue; };
         let body = at + gt + 1;
         if attr_value(&html[at..body], "id").as_deref() == Some(id) {
@@ -801,7 +810,10 @@ pub fn finish(ctx: &mut RenderContext, mut html: String) -> String {
     if html.contains(OPEN) { html = fill(ctx, &html, &groups, &levels); }
 
     let mut head = String::new();
-    if ctx.persist { head.push_str(&format!("<script type=\"module\" blocking=\"render\" src=\"{}{}\"></script>", ctx.base_path, persist_path())); }
+    if ctx.persist {
+        let bp = security::escape_html(&ctx.base_path);
+        head.push_str(&format!("<link rel=\"modulepreload\" href=\"{}{}\"><script type=\"module\" blocking=\"render\" src=\"{}{}\"></script>", bp, persist_path(), bp, persist_path()));
+    }
     if ctx.binder {
         for link in &ctx.head_links { head.push_str(link); }
         head.push_str(&format!("<script type=\"module\" src=\"{}{}\"></script>", ctx.base_path, wasm::binder_path()));

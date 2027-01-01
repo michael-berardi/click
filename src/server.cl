@@ -2,8 +2,11 @@
 // headers; keep only a path and metadata for large downloads and media.
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::net::{TcpListener, TcpStream, Shutdown};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::net::{IpAddr, TcpListener, TcpStream, Shutdown};
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -15,10 +18,90 @@ use crate::security;
 const MAX_HEADER_BYTES: usize = 8192;
 const HEADER_DEADLINE: Duration = Duration::from_secs(10);
 const MAX_KEEPALIVE_REQS: usize = 1000;
+const MAX_CONNS_CAP: usize = 4096;
 const STREAM_THRESHOLD: u64 = 2 * 1024 * 1024;
 const STREAM_CHUNK: usize = 64 * 1024;
+const COMBINE_LIMIT: usize = 16 * 1024;
 const TEXT: &str = "text/plain; charset=utf-8";
 const HTML: &str = "text/html; charset=utf-8";
+
+#[cfg(unix)]
+unsafe extern "C" {
+    #[axiom] #[link_name("recv")] fn c_recv(fd: i32, to: *mut u8, n: usize, flags: i32) -> isize;
+    #[axiom] #[link_name("send")] fn c_send(fd: i32, from: *const u8, n: usize, flags: i32) -> isize;
+}
+
+#[cfg(all(unix, target_os = "linux"))]
+const SEND_FLAGS: i32 = 0x4000;
+#[cfg(all(unix, not(target_os = "linux")))]
+const SEND_FLAGS: i32 = 0;
+
+// Direct POSIX recv/send on Unix bypasses Clack's task wake-pipe poll loop:
+// restores kernel SO_RCVTIMEO/SO_SNDTIMEO, keeps 1 FD per connection, and
+// avoids 2 KiB write fragmentation. Non-Unix platforms use std::io directly.
+fn sock_read(stream: &TcpStream, buf: &mut [u8]) -> Option<usize> {
+    #[cfg(unix)]
+    {
+        let fd = stream.as_raw_fd();
+        loop {
+            let n = unsafe { c_recv(fd, buf.as_mut_ptr(), buf.len(), 0) };
+            if n >= 0 { return Some(n as usize); }
+            if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted { continue; }
+            return None;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let mut s = stream;
+        loop {
+            match s.read(buf) {
+                Ok(n) => return Some(n),
+                Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            }
+        }
+    }
+}
+
+fn write_deadline_for(len: u64) -> Instant {
+    Instant::now() + Duration::from_secs(10 + len / 16384)
+}
+
+fn sock_write_all(stream: &TcpStream, data: &[u8], deadline: Instant) -> bool {
+    #[cfg(unix)]
+    {
+        let fd = stream.as_raw_fd();
+        let mut at = 0usize;
+        while at < data.len() {
+            if at > 0 && Instant::now() >= deadline { return false; }
+            let part = &data[at..];
+            let n = unsafe { c_send(fd, part.as_ptr(), part.len(), SEND_FLAGS) };
+            if n > 0 {
+                at += n as usize;
+            } else if n < 0 && std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                continue;
+            } else {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(unix))]
+    {
+        let mut s = stream;
+        let mut at = 0usize;
+        while at < data.len() {
+            if at > 0 && Instant::now() >= deadline { return false; }
+            match s.write(&data[at..]) {
+                Ok(0) => return false,
+                Ok(n) => at += n,
+                Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+}
 
 #[derive(Clone)]
 pub struct ServerOptions {
@@ -72,44 +155,44 @@ pub struct RouteTable {
     pub total_ram_bytes: usize,
     pub script_mode: &'static str,
     not_found: Arc<PrebuiltRoute>,
+    not_found_dirs: HashMap<String, Arc<PrebuiltRoute>>,
     security_http: String,
     security_https: String,
 }
 
 fn content_type_for(path: &str) -> &'static str {
-    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-    match ext.as_str() {
-        "html" | "htm" => HTML,
-        "css" => "text/css; charset=utf-8",
-        "txt" => TEXT,
-        "csv" => "text/csv; charset=utf-8",
-        "svg" => "image/svg+xml",
-        "webp" => "image/webp",
-        "avif" => "image/avif",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "ico" => "image/x-icon",
-        "woff2" => "font/woff2",
-        "woff" => "font/woff",
-        "ttf" => "font/ttf",
-        "otf" => "font/otf",
-        "xml" => "application/xml; charset=utf-8",
-        "json" => "application/json; charset=utf-8",
-        "webmanifest" => "application/manifest+json",
-        "js" | "mjs" => "application/javascript; charset=utf-8",
-        "wasm" => "application/wasm",
-        "pdf" => "application/pdf",
-        "mp4" => "video/mp4",
-        "webm" => "video/webm",
-        "mp3" => "audio/mpeg",
-        "wav" => "audio/wav",
-        "ogg" | "oga" => "audio/ogg",
-        "m4a" => "audio/mp4",
-        "gz" => "application/gzip",
-        "zst" => "application/zstd",
-        _ => "application/octet-stream",
-    }
+    let ext = path.rsplit('.').next().unwrap_or("");
+    if ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm") { HTML }
+    else if ext.eq_ignore_ascii_case("css") { "text/css; charset=utf-8" }
+    else if ext.eq_ignore_ascii_case("txt") { TEXT }
+    else if ext.eq_ignore_ascii_case("csv") { "text/csv; charset=utf-8" }
+    else if ext.eq_ignore_ascii_case("svg") { "image/svg+xml" }
+    else if ext.eq_ignore_ascii_case("webp") { "image/webp" }
+    else if ext.eq_ignore_ascii_case("avif") { "image/avif" }
+    else if ext.eq_ignore_ascii_case("png") { "image/png" }
+    else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") { "image/jpeg" }
+    else if ext.eq_ignore_ascii_case("gif") { "image/gif" }
+    else if ext.eq_ignore_ascii_case("ico") { "image/x-icon" }
+    else if ext.eq_ignore_ascii_case("woff2") { "font/woff2" }
+    else if ext.eq_ignore_ascii_case("woff") { "font/woff" }
+    else if ext.eq_ignore_ascii_case("ttf") { "font/ttf" }
+    else if ext.eq_ignore_ascii_case("otf") { "font/otf" }
+    else if ext.eq_ignore_ascii_case("xml") { "application/xml; charset=utf-8" }
+    else if ext.eq_ignore_ascii_case("xsl") || ext.eq_ignore_ascii_case("xslt") { "application/xslt+xml; charset=utf-8" }
+    else if ext.eq_ignore_ascii_case("json") { "application/json; charset=utf-8" }
+    else if ext.eq_ignore_ascii_case("webmanifest") { "application/manifest+json" }
+    else if ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("mjs") { "application/javascript; charset=utf-8" }
+    else if ext.eq_ignore_ascii_case("wasm") { "application/wasm" }
+    else if ext.eq_ignore_ascii_case("pdf") { "application/pdf" }
+    else if ext.eq_ignore_ascii_case("mp4") { "video/mp4" }
+    else if ext.eq_ignore_ascii_case("webm") { "video/webm" }
+    else if ext.eq_ignore_ascii_case("mp3") { "audio/mpeg" }
+    else if ext.eq_ignore_ascii_case("wav") { "audio/wav" }
+    else if ext.eq_ignore_ascii_case("ogg") || ext.eq_ignore_ascii_case("oga") { "audio/ogg" }
+    else if ext.eq_ignore_ascii_case("m4a") { "audio/mp4" }
+    else if ext.eq_ignore_ascii_case("gz") { "application/gzip" }
+    else if ext.eq_ignore_ascii_case("zst") { "application/zstd" }
+    else { "application/octet-stream" }
 }
 
 fn cache_control_for(url: &str) -> &'static str {
@@ -120,6 +203,16 @@ fn cache_control_for(url: &str) -> &'static str {
     } else {
         "public, max-age=0, must-revalidate"
     }
+}
+
+fn is_internal_platform_file(url: &str) -> bool {
+    url == "/_headers"
+        || url == "/_redirects"
+        || url == "/_routes.json"
+        || url == "/_worker.js"
+        || url.starts_with("/_worker.js/")
+        || url == "/.assetsignore"
+        || url == "/click-manifest.json"
 }
 
 fn collect_dist_files(dir: &str, out: &mut Vec<String>) {
@@ -172,12 +265,14 @@ fn builtin(body: &[u8], mime: &str) -> Arc<PrebuiltRoute> {
 }
 
 /// The closest `<dir>/404.html` above `path`, as static hosts choose it, else the site-wide page.
+/// Uses pre-indexed `not_found_dirs` so lookups allocate nothing and are O(1) when no nested 404s exist.
 fn nearest_not_found<'a>(tbl: &'a RouteTable, path: &str) -> &'a Arc<PrebuiltRoute> {
+    if tbl.not_found_dirs.is_empty() { return &tbl.not_found; }
     let mut dir = path;
     while let Some(at) = dir.rfind('/') {
         dir = &dir[..at];
         if dir.is_empty() { break; }
-        if let Some(route) = tbl.routes.get(&format!("{}/404.html", dir)) { return route; }
+        if let Some(route) = tbl.not_found_dirs.get(dir) { return route; }
     }
     &tbl.not_found
 }
@@ -200,15 +295,17 @@ pub fn load_route_table(project_dir: &str) -> Result<RouteTable, String> {
     };
     let site_cache = security::SiteCacheRules::new(own_headers.trim_start_matches('\u{feff}'), &cfg);
     for full in &files {
-        if full.ends_with("/_headers") || full.ends_with("/click-manifest.json") { continue; }
+        let url = full.strip_prefix(dist_dir.as_str()).unwrap_or(full);
+        if is_internal_platform_file(url) { continue; }
         if let Some((base, ext)) = full.rsplit_once('.') {
             if matches!(ext, "br" | "zst" | "gz") {
+                let base_url = base.strip_prefix(dist_dir.as_str()).unwrap_or(base);
+                if is_internal_platform_file(base_url) { continue; }
                 if let Ok(meta) = fs::symlink_metadata(base) {
                     if meta.is_file() && !meta.file_type().is_symlink() { continue; }
                 }
             }
         }
-        let url = full.strip_prefix(dist_dir.as_str()).unwrap_or(full);
         let mut raw = load_asset(full, "", &mut ram)?;
         let etag = if raw.disk.is_some() {
             let hex = std::crypto::sha256::file(full.as_str()).map_err(|e| format!("{}: {}", full, e))?;
@@ -248,9 +345,17 @@ pub fn load_route_table(project_dir: &str) -> Result<RouteTable, String> {
         Some(route) => Arc::clone(route),
         None => builtin(b"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>404 Not Found</title></head><body><main id=\"main-content\"><h1>404 Not Found</h1><p><a href=\"/\">Return home</a></p></main></body></html>", HTML),
     };
+    let mut not_found_dirs: HashMap<String, Arc<PrebuiltRoute>> = HashMap::new();
+    for (k, v) in &routes {
+        if let Some(dir) = k.strip_suffix("/404.html") {
+            if !dir.is_empty() {
+                not_found_dirs.insert(dir.to_string(), Arc::clone(v));
+            }
+        }
+    }
     routes.insert("/healthz".to_string(), builtin(b"ok\n", TEXT));
     Ok(RouteTable {
-        route_count: routes.len(), total_ram_bytes: ram, routes, not_found,
+        route_count: routes.len(), total_ram_bytes: ram, routes, not_found, not_found_dirs,
         script_mode: builder::script_mode(&cfg),
         security_http: security::build_security_headers_http(&cfg, true, false),
         security_https: security::build_security_headers_http(&cfg, true, true),
@@ -362,12 +467,67 @@ fn etag_matches(value: &str, etag: &str) -> bool {
     })
 }
 
+fn normalize_ip_addr(addr: IpAddr) -> String {
+    match addr {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                v4.to_string()
+            } else {
+                v6.to_string()
+            }
+        }
+    }
+}
+
+fn normalize_ip_str(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"');
+    if let Ok(addr) = trimmed.parse::<IpAddr>() {
+        return Some(normalize_ip_addr(addr));
+    }
+    if let Ok(sock) = trimmed.parse::<std::net::SocketAddr>() {
+        return Some(normalize_ip_addr(sock.ip()));
+    }
+    let unwrapped = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(trimmed);
+    unwrapped.parse::<IpAddr>().ok().map(normalize_ip_addr)
+}
+
+fn ip_bucket(ip: &str) -> String {
+    let Ok(addr) = ip.parse::<IpAddr>() else { return ip.to_string(); };
+    match addr {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                v4.to_string()
+            } else if v6.is_loopback() {
+                "::1".to_string()
+            } else {
+                let s = v6.segments();
+                format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+            }
+        }
+    }
+}
+
+/// Extract the rightmost untrusted IP from `X-Forwarded-For` when the L4 peer is a trusted proxy.
+fn client_ip_from_xff(xff: &str, trusted_proxies: &[String]) -> Option<String> {
+    for raw in xff.rsplit(',') {
+        let hop = raw.trim();
+        if hop.is_empty() { continue; }
+        let ip = normalize_ip_str(hop)?;
+        if trusted_proxies.iter().any(|p| p == &ip) { continue; }
+        return Some(ip);
+    }
+    None
+}
+
 struct Request {
     path: String,
     head: bool,
     unsupported: bool,
     close: bool,
     forwarded_https: bool,
+    forwarded_for: String,
     encodings: [i32; 5],
     if_none_match: String,
     range: String,
@@ -384,8 +544,8 @@ fn parse_request(buf: &[u8]) -> Option<Request> {
     if !token(method.as_bytes()) || parts.next().is_some() || !matches!(version, "HTTP/1.0" | "HTTP/1.1") { return None; }
     let mut req = Request {
         path: request_path(target)?, head: method == "HEAD", unsupported: method != "HEAD" && method != "GET",
-        close: version == "HTTP/1.0", forwarded_https: false, encodings: [-1; 5],
-        if_none_match: String::new(), range: String::new(),
+        close: version == "HTTP/1.0", forwarded_https: false, forwarded_for: String::new(),
+        encodings: [-1; 5], if_none_match: String::new(), range: String::new(),
     };
     let mut host = false;
     let mut forwarded = false;
@@ -409,7 +569,8 @@ fn parse_request(buf: &[u8]) -> Option<Request> {
         }
         if !key.eq_ignore_ascii_case(b"host") && !key.eq_ignore_ascii_case(b"content-length") &&
            !key.eq_ignore_ascii_case(b"connection") && !key.eq_ignore_ascii_case(b"accept-encoding") &&
-           !key.eq_ignore_ascii_case(b"range") && !key.eq_ignore_ascii_case(b"x-forwarded-proto") { continue; }
+           !key.eq_ignore_ascii_case(b"range") && !key.eq_ignore_ascii_case(b"x-forwarded-proto") &&
+           !key.eq_ignore_ascii_case(b"x-forwarded-for") { continue; }
         if !bytes.is_ascii() { return None; }
         let value = std::str::from_utf8(bytes.trim_ascii()).ok()?;
         if key.eq_ignore_ascii_case(b"host") {
@@ -431,6 +592,9 @@ fn parse_request(buf: &[u8]) -> Option<Request> {
         } else if key.eq_ignore_ascii_case(b"x-forwarded-proto") {
             req.forwarded_https = !forwarded && value.eq_ignore_ascii_case("https");
             forwarded = true;
+        } else if key.eq_ignore_ascii_case(b"x-forwarded-for") {
+            if !req.forwarded_for.is_empty() { req.forwarded_for.push(','); }
+            req.forwarded_for.push_str(value);
         }
     }
     // This static origin accepts no transfer codings or request payloads.
@@ -486,27 +650,40 @@ struct DateCache {
     date: String,
 }
 
+impl DateCache {
+    fn new() -> Self { DateCache { seconds: 0, date: String::new() } }
+
+    fn current(&mut self) -> &str {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        if self.seconds != now || self.date.is_empty() {
+            self.date = http_date(now);
+            self.seconds = now;
+        }
+        self.date.as_str()
+    }
+}
+
 struct ServerState {
     table: RwLock<Arc<RouteTable>>,
+    gen: AtomicU64,
     clock: Mutex<DateCache>,
 }
 
 impl ServerState {
     fn date(&self) -> String {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         let mut cache = self.clock.lock().unwrap_or_else(|e| e.into_inner());
-        if cache.seconds != now || cache.date.is_empty() {
-            cache.date = http_date(now);
-            cache.seconds = now;
-        }
-        cache.date.clone()
+        cache.current().to_string()
     }
 }
 
-fn error_response(mut stream: &TcpStream, status: &str, extra: &str, sec: &str, date: &str) {
+fn error_response_with_deadline(stream: &TcpStream, status: &str, extra: &str, sec: &str, date: &str, deadline: Instant) {
     let wire = format!("HTTP/1.1 {}\r\n{}Content-Length: 0\r\nConnection: close\r\nDate: {}\r\nCache-Control: no-store\r\n{}\r\n",
                        status, extra, date, sec);
-    let _ = stream.write_all(wire.as_bytes());
+    let _ = sock_write_all(stream, wire.as_bytes(), deadline);
+}
+
+fn error_response(stream: &TcpStream, status: &str, extra: &str, sec: &str, date: &str) {
+    error_response_with_deadline(stream, status, extra, sec, date, Instant::now() + HEADER_DEADLINE);
 }
 
 fn open_stream(disk: &DiskFile, length: u64, offset: u64) -> Option<File> {
@@ -519,9 +696,9 @@ fn open_stream(disk: &DiskFile, length: u64, offset: u64) -> Option<File> {
     Some(file)
 }
 
-// The header scratch buffer is connection-local: frequently requested small
-// assets still use one write_all, without mutating shared route bytes for Date.
-fn send_response(mut stream: &TcpStream, wire: &mut Vec<u8>, tbl: &RouteTable, req: &Request,
+// Connection-local scratch (`wire`) and reusable 64 KiB stream buffer (`stream_buf`):
+// small bodies coalesce with headers into one send(), large bodies avoid pinning wire RAM.
+fn send_response(stream: &TcpStream, wire: &mut Vec<u8>, stream_buf: &mut Vec<u8>, tbl: &RouteTable, req: &Request,
                  close: bool, sec: &str, date: &str) -> bool {
     if req.unsupported {
         error_response(stream, "405 Method Not Allowed", "Allow: GET, HEAD\r\n", sec, date);
@@ -561,8 +738,9 @@ fn send_response(mut stream: &TcpStream, wire: &mut Vec<u8>, tbl: &RouteTable, r
             Ok(None) => {}
         }
     }
-    let close_conn = close || missing;
+    let close_conn = close;
     let send_body = !req.head && !not_modified && length > 0;
+    let deadline = write_deadline_for(if send_body { length } else { 0 });
     wire.clear();
     wire.extend_from_slice(b"HTTP/1.1 ");
     wire.extend_from_slice(status.as_bytes());
@@ -579,26 +757,29 @@ fn send_response(mut stream: &TcpStream, wire: &mut Vec<u8>, tbl: &RouteTable, r
     wire.extend_from_slice(extra.as_bytes());
     wire.extend_from_slice(sec.as_bytes());
     wire.extend_from_slice(b"\r\n");
-    if !send_body { return stream.write_all(wire).is_ok() && !close_conn; }
+    if !send_body { return sock_write_all(stream, wire, deadline) && !close_conn; }
     if let Some(ref disk) = rep.disk {
         let Some(mut file) = open_stream(disk, rep.length, start) else {
             error_response(stream, "503 Service Unavailable", "Retry-After: 1\r\n", sec, date);
             return false;
         };
-        if stream.write_all(wire).is_err() { return false; }
-        let mut chunk = vec![0u8; STREAM_CHUNK];
+        if !sock_write_all(stream, wire, deadline) { return false; }
+        if stream_buf.len() < STREAM_CHUNK { stream_buf.resize(STREAM_CHUNK, 0); }
         while length > 0 {
+            if Instant::now() >= deadline { return false; }
             let take = length.min(STREAM_CHUNK as u64) as usize;
-            let Ok(n) = file.read(&mut chunk[..take]) else { return false; };
-            if n == 0 || stream.write_all(&chunk[..n]).is_err() { return false; }
+            let Ok(n) = file.read(&mut stream_buf[..take]) else { return false; };
+            if n == 0 || !sock_write_all(stream, &stream_buf[..n], deadline) { return false; }
             length -= n as u64;
         }
     } else {
         let body = &rep.body[start as usize..(start + length) as usize];
-        if body.len() <= STREAM_CHUNK {
+        if body.len() <= COMBINE_LIMIT {
             wire.extend_from_slice(body);
-            if stream.write_all(wire).is_err() { return false; }
-        } else if stream.write_all(wire).is_err() || stream.write_all(body).is_err() { return false; }
+            if !sock_write_all(stream, wire, deadline) { return false; }
+        } else if !sock_write_all(stream, wire, deadline) || !sock_write_all(stream, body, deadline) {
+            return false;
+        }
     }
     !close_conn
 }
@@ -615,12 +796,18 @@ fn header_end(buf: &[u8], from: usize) -> Result<Option<usize>, ()> {
     Ok(None)
 }
 
-fn handle_connection(mut stream: &TcpStream, state: &ServerState, behind_tls: bool, trusted: bool) {
+fn handle_connection(stream: &TcpStream, state: &ServerState, behind_tls: bool, trusted: bool,
+                     _peer_ip: &str, trusted_proxies: &[String], max_conns_per_ip: usize,
+                     mut guard: ConnGuard) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(HEADER_DEADLINE));
     let _ = stream.set_write_timeout(Some(HEADER_DEADLINE));
     let mut buf = vec![0u8; MAX_HEADER_BYTES];
     let mut wire = Vec::with_capacity(2048);
+    let mut stream_buf: Vec<u8> = Vec::new();
+    let mut local_date = DateCache::new();
+    let mut tbl_gen = state.gen.load(Ordering::Acquire);
+    let mut tbl = state.table.read().unwrap().clone();
     let mut have = 0;
     for count in 1..=MAX_KEEPALIVE_REQS {
         let started = Instant::now();
@@ -644,23 +831,37 @@ fn handle_connection(mut stream: &TcpStream, state: &ServerState, behind_tls: bo
                 slow = true;
             }
             scan = have;
-            match stream.read(&mut buf[have..]) {
-                Ok(0) | Err(_) => return,
-                Ok(n) => have += n,
+            match sock_read(stream, &mut buf[have..]) {
+                Some(0) | None => return,
+                Some(n) => have += n,
             }
         };
         if slow { let _ = stream.set_read_timeout(Some(HEADER_DEADLINE)); }
-        let tbl = state.table.read().unwrap().clone();
-        let date = state.date();
+        let cur_gen = state.gen.load(Ordering::Acquire);
+        if cur_gen != tbl_gen {
+            tbl = state.table.read().unwrap().clone();
+            tbl_gen = cur_gen;
+        }
+        let date = local_date.current();
         let Some(req) = parse_request(&buf[..end]) else {
             let sec = if behind_tls { &tbl.security_https } else { &tbl.security_http };
-            error_response(stream, bad_status, "", sec, &date);
+            error_response(stream, bad_status, "", sec, date);
             break;
         };
         let https = behind_tls || (trusted && req.forwarded_https);
         let sec = if https { &tbl.security_https } else { &tbl.security_http };
+        if trusted && max_conns_per_ip > 0 {
+            if let Some(client_ip) = client_ip_from_xff(&req.forwarded_for, trusted_proxies) {
+                if !guard.bind_client_ip(&client_ip, max_conns_per_ip) {
+                    error_response(stream, "503 Service Unavailable", "Retry-After: 1\r\n", sec, date);
+                    break;
+                }
+            } else {
+                guard.unbind_client_ip();
+            }
+        }
         let close = req.close || count == MAX_KEEPALIVE_REQS;
-        if !send_response(stream, &mut wire, &tbl, &req, close, sec, &date) { break; }
+        if !send_response(stream, &mut wire, &mut stream_buf, &tbl, &req, close, sec, date) { break; }
         buf.copy_within(end..have, 0);
         have -= end;
     }
@@ -669,14 +870,14 @@ fn handle_connection(mut stream: &TcpStream, state: &ServerState, behind_tls: bo
 
 // Unread request bytes can turn close into a TCP reset (especially on 431 or
 // overload). Half-close first and drain only bytes already queued, with a cap.
-fn finish_connection(mut stream: &TcpStream) {
+fn finish_connection(stream: &TcpStream) {
     let _ = stream.shutdown(Shutdown::Write);
     if stream.set_nonblocking(true).is_err() { return; }
     let mut discard = [0u8; 4096];
     for _ in 0..16 {
-        match stream.read(&mut discard) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
+        match sock_read(stream, &mut discard) {
+            Some(0) | None => break,
+            Some(_) => {}
         }
     }
 }
@@ -692,18 +893,45 @@ struct ConnGuard {
 }
 
 impl ConnGuard {
-    fn reserve(counts: &Arc<Mutex<Connections>>, ip: &str, trusted: bool, opts: &ServerOptions) -> Option<ConnGuard> {
+    fn reserve(counts: &Arc<Mutex<Connections>>, ip: &str, trusted: bool, max_conns: usize, max_conns_per_ip: usize) -> Option<ConnGuard> {
         let mut slots = counts.lock().unwrap_or_else(|e| e.into_inner());
-        if slots.active >= opts.max_conns { return None; }
+        if slots.active >= max_conns { return None; }
         let mut key = None;
-        if !trusted && opts.max_conns_per_ip > 0 {
-            let used = slots.per_ip.get(ip).copied().unwrap_or(0);
-            if used >= opts.max_conns_per_ip { return None; }
-            slots.per_ip.insert(ip.to_string(), used + 1);
-            key = Some(ip.to_string());
+        if !trusted && max_conns_per_ip > 0 {
+            let bucket = ip_bucket(ip);
+            let used = slots.per_ip.get(&bucket).copied().unwrap_or(0);
+            if used >= max_conns_per_ip { return None; }
+            slots.per_ip.insert(bucket.clone(), used + 1);
+            key = Some(bucket);
         }
         slots.active += 1;
         Some(ConnGuard { counts: Arc::clone(counts), ip: key })
+    }
+
+    fn bind_client_ip(&mut self, client_ip: &str, max_conns_per_ip: usize) -> bool {
+        if max_conns_per_ip == 0 { return true; }
+        let bucket = ip_bucket(client_ip);
+        if self.ip.as_deref() == Some(bucket.as_str()) { return true; }
+        let mut slots = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = self.ip.take() {
+            if let Some(n) = slots.per_ip.get_mut(&prev) {
+                if *n <= 1 { slots.per_ip.remove(&prev); } else { *n -= 1; }
+            }
+        }
+        let used = slots.per_ip.get(&bucket).copied().unwrap_or(0);
+        if used >= max_conns_per_ip { return false; }
+        slots.per_ip.insert(bucket.clone(), used + 1);
+        self.ip = Some(bucket);
+        true
+    }
+
+    fn unbind_client_ip(&mut self) {
+        if let Some(prev) = self.ip.take() {
+            let mut slots = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(n) = slots.per_ip.get_mut(&prev) {
+                if *n <= 1 { slots.per_ip.remove(&prev); } else { *n -= 1; }
+            }
+        }
     }
 }
 
@@ -713,7 +941,7 @@ impl Drop for ConnGuard {
         slots.active -= 1;
         if let Some(ref ip) = self.ip {
             if let Some(n) = slots.per_ip.get_mut(ip) {
-                if *n == 1 { slots.per_ip.remove(ip); } else { *n -= 1; }
+                if *n <= 1 { slots.per_ip.remove(ip); } else { *n -= 1; }
             }
         }
     }
@@ -754,6 +982,7 @@ fn watch(project_dir: &str, state: &ServerState, mut cfg: config::SiteConfig) {
             Ok(rep) => match load_route_table(project_dir) {
                 Ok(table) => {
                     *state.table.write().unwrap() = Arc::new(table);
+                    state.gen.fetch_add(1, Ordering::Release);
                     println!("click dev: rebuilt {} pages in {} ms ({})", rep.pages.len(), rep.duration_ms, rep.script_summary());
                 }
                 Err(e) => eprintln!("click dev reload error: {}", e),
@@ -773,7 +1002,8 @@ fn busy(stream: &TcpStream, state: &ServerState, tls: bool) {
     let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
     let table = state.table.read().unwrap().clone();
     let sec = if tls { &table.security_https } else { &table.security_http };
-    error_response(stream, "503 Service Unavailable", "Retry-After: 1\r\n", sec, &state.date());
+    error_response_with_deadline(stream, "503 Service Unavailable", "Retry-After: 1\r\n", sec, &state.date(),
+                                 Instant::now() + Duration::from_millis(250));
     finish_connection(stream);
 }
 
@@ -785,6 +1015,13 @@ pub fn serve_opts(project_dir: &str, host: &str, port: u16, opts: &ServerOptions
                  report.pages.len(), report.duration_ms, report.script_summary(), report.total_br_html);
     }
     let table = load_route_table(project_dir)?;
+    let max_conns = opts.max_conns.clamp(1, MAX_CONNS_CAP);
+    let max_conns_per_ip = opts.max_conns_per_ip.min(max_conns);
+    let trusted_proxies: Arc<Vec<String>> = Arc::new(
+        opts.trusted_proxies.iter()
+            .map(|p| normalize_ip_str(p).unwrap_or_else(|| p.trim().to_string()))
+            .collect()
+    );
     let addr = if host.contains(':') && !host.starts_with('[') { format!("[{}]:{}", host, port) }
         else { format!("{}:{}", host, port) };
     let listener = TcpListener::bind(addr.as_str()).map_err(|e| format!("cannot bind {}: {}", addr, e))?;
@@ -793,7 +1030,8 @@ pub fn serve_opts(project_dir: &str, host: &str, port: u16, opts: &ServerOptions
     // Move, don't clone: replaced dev tables live only as long as in-flight responses.
     let shared = Arc::new(ServerState {
         table: RwLock::new(Arc::new(table)),
-        clock: Mutex::new(DateCache { seconds: 0, date: String::new() }),
+        gen: AtomicU64::new(0),
+        clock: Mutex::new(DateCache::new()),
     });
     if opts.dev_watch {
         let state = Arc::clone(&shared);
@@ -809,22 +1047,43 @@ pub fn serve_opts(project_dir: &str, host: &str, port: u16, opts: &ServerOptions
             thread::sleep(Duration::from_millis(5));
             continue;
         };
-        let ip = peer.ip().to_string();
-        let trusted = opts.trusted_proxies.iter().any(|proxy| proxy == &ip);
-        let Some(guard) = ConnGuard::reserve(&counts, &ip, trusted, opts) else {
+        let _ = stream.set_nodelay(true);
+        let ip = normalize_ip_addr(peer.ip());
+        let trusted = trusted_proxies.iter().any(|proxy| proxy == &ip);
+        let Some(guard) = ConnGuard::reserve(&counts, &ip, trusted, max_conns, max_conns_per_ip) else {
             busy(&stream, &shared, behind_tls);
             continue;
         };
         let state = Arc::clone(&shared);
+        let proxies = Arc::clone(&trusted_proxies);
         // Retain the socket until spawn succeeds so resource exhaustion can be
         // reported without duplicating a descriptor for each connection.
         let socket = Arc::new(stream);
         let worker = Arc::clone(&socket);
         if thread::Builder::new().spawn(move || {
-            let _guard = guard;
-            handle_connection(&worker, &state, behind_tls, trusted);
+            handle_connection(&worker, &state, behind_tls, trusted, &ip, &proxies, max_conns_per_ip, guard);
         }).is_err() {
             busy(&socket, &shared, behind_tls);
         }
     }
+}
+
+#[test]
+fn test_server_xff_strips_ports_and_trusted_proxy_no_xff_skips_per_ip_cap() {
+    let proxies = vec!["10.0.0.1".to_string()];
+    assert_eq!(client_ip_from_xff("203.0.113.5:54321, 10.0.0.1:443", &proxies).as_deref(), Some("203.0.113.5"));
+    assert_eq!(client_ip_from_xff("[2001:db8::1]:443, 10.0.0.1", &proxies).as_deref(), Some("2001:db8::1"));
+    assert_eq!(client_ip_from_xff("", &proxies), None);
+
+    let counts = Arc::new(Mutex::new(Connections { active: 0, per_ip: HashMap::new() }));
+    let mut g1 = ConnGuard::reserve(&counts, "10.0.0.1", true, 4, 1).unwrap();
+    let mut g2 = ConnGuard::reserve(&counts, "10.0.0.1", true, 4, 1).unwrap();
+    // Without XFF, neither consumes the proxy's per-IP bucket
+    assert!(counts.lock().unwrap().per_ip.is_empty());
+    // With valid XFF, per-IP cap is enforced per client IP
+    assert!(g1.bind_client_ip("203.0.113.5", 1));
+    assert!(!g2.bind_client_ip("203.0.113.5", 1));
+    assert!(g2.bind_client_ip("203.0.113.6", 1));
+    g1.unbind_client_ip();
+    assert!(g2.bind_client_ip("203.0.113.5", 1));
 }

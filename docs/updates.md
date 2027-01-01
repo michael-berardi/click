@@ -11,4 +11,4 @@ Click checks for new stable releases anonymously at most once every 24 hours whe
   - `click update --skip` — silence notices for the current latest version.
   - `click update --auto on|off|status` — opt in or out of automatic verified updates.
   - `click update --disable` — disable update checks permanently.
-  - `click update --rollback` — atomically restore the previous binary from the rollback copy.
+  - `click update --rollback` — atomically restore the previous binary from the HMAC-SHA256-verified rollback copy.
