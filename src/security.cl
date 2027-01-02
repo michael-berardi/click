@@ -27,6 +27,7 @@ fn is_static_media_ext(url: &str) -> bool {
         || ends_with_ci(url, b".png")
         || ends_with_ci(url, b".jpg")
         || ends_with_ci(url, b".jpeg")
+        || ends_with_ci(url, b".wasm")
         || ends_with_ci(url, b".gif")
         || ends_with_ci(url, b".svg")
         || ends_with_ci(url, b".ico")

@@ -4394,3 +4394,72 @@ fn test_v090_styled_xml_feed_and_xsl_audit() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_v091_cloudflare_worker_efficiency_guard() {
+    let dir = format!("{}/click-cf-eff-{}", std::env::temp_dir().to_string_lossy(), std::process::id());
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let rels = vec![
+        "index.html".to_string(),
+        "_click/style.123456789abc.css".to_string(),
+        "_click/app.123456789abc.mjs".to_string(),
+    ];
+
+    // 1. run_worker_first: true warns
+    std::fs::write(format!("{}/wrangler.jsonc", dir), "{ \"main\": \"./src/worker.mjs\", \"assets\": { \"directory\": \"./dist\", \"run_worker_first\": true } }").unwrap();
+    let f = guards::cloudflare_worker_efficiency(&dir, &rels);
+    assert!(f.iter().any(|x| x.rule == "cf-worker-first"), "expected warning for run_worker_first: true");
+
+    // 2. run_worker_first: ["/*"] without !/_click/* warns
+    std::fs::write(format!("{}/wrangler.jsonc", dir), "{ \"main\": \"./src/worker.mjs\", \"assets\": { \"directory\": \"./dist\", \"run_worker_first\": [\"/*\"] } }").unwrap();
+    let f = guards::cloudflare_worker_efficiency(&dir, &rels);
+    assert!(f.iter().any(|x| x.rule == "cf-worker-first"), "expected warning for uncovered _click under /*");
+
+    // 3. run_worker_first: ["/*", "!/_click/*"] passes cleanly
+    std::fs::write(format!("{}/wrangler.jsonc", dir), "{ \"main\": \"./src/worker.mjs\", \"assets\": { \"directory\": \"./dist\", \"run_worker_first\": [\"/*\", \"!/_click/*\"] } }").unwrap();
+    let f = guards::cloudflare_worker_efficiency(&dir, &rels);
+    assert!(f.is_empty(), "expected clean pass with !/_click/*, got {:?}", f);
+
+    // 4. Positive static pattern warns
+    std::fs::write(format!("{}/wrangler.jsonc", dir), "{ \"main\": \"./src/worker.mjs\", \"assets\": { \"directory\": \"./dist\", \"run_worker_first\": [\"/\", \"/api/*\", \"/_click/*\"] } }").unwrap();
+    let f = guards::cloudflare_worker_efficiency(&dir, &rels);
+    assert!(f.iter().any(|x| x.rule == "cf-worker-first"), "expected warning for positive /_click/*");
+
+    // 5. Dynamic/HTML-only list passes cleanly
+    std::fs::write(format!("{}/wrangler.jsonc", dir), "{ \"main\": \"./src/worker.mjs\", \"assets\": { \"directory\": \"./dist\", \"run_worker_first\": [\"/\", \"/about/*\", \"/api/*\"] } }").unwrap();
+    let f = guards::cloudflare_worker_efficiency(&dir, &rels);
+    assert!(f.is_empty(), "expected clean pass for HTML/API-only list, got {:?}", f);
+
+    // 6. Pages project is skipped cleanly
+    std::fs::write(format!("{}/wrangler.jsonc", dir), "{ \"pages_build_output_dir\": \"./dist\", \"assets\": { \"run_worker_first\": true } }").unwrap();
+    let f = guards::cloudflare_worker_efficiency(&dir, &rels);
+    assert!(f.is_empty(), "expected Pages config to be skipped");
+
+    // 7. Exact single-file path like /favicon.ico does NOT warn (used for intentional redirect handling)
+    std::fs::write(format!("{}/wrangler.jsonc", dir), "{ \"main\": \"./src/worker.mjs\", \"assets\": { \"directory\": \"./dist\", \"run_worker_first\": [\"/\", \"/favicon.ico\", \"/api/*\"] } }").unwrap();
+    let f = guards::cloudflare_worker_efficiency(&dir, &rels);
+    assert!(f.is_empty(), "expected exact /favicon.ico to pass cleanly, got {:?}", f);
+
+    // 8. Negation cancelling a wildcard static pattern passes cleanly
+    std::fs::write(format!("{}/wrangler.jsonc", dir), "{ \"main\": \"./src/worker.mjs\", \"assets\": { \"directory\": \"./dist\", \"run_worker_first\": [\"/\", \"/_click/*\", \"!/_click/*\"] } }").unwrap();
+    let f = guards::cloudflare_worker_efficiency(&dir, &rels);
+    assert!(f.is_empty(), "expected negated /_click/* to pass cleanly, got {:?}", f);
+
+    // 9. TOML run_worker_first = true and TOML array
+    let _ = std::fs::remove_file(format!("{}/wrangler.jsonc", dir));
+    std::fs::write(format!("{}/wrangler.toml", dir), "main = \"./src/worker.mjs\"\n[assets]\ndirectory = \"./dist\"\nrun_worker_first = true\n").unwrap();
+    let f = guards::cloudflare_worker_efficiency(&dir, &rels);
+    assert!(f.iter().any(|x| x.rule == "cf-worker-first"), "expected warning for TOML run_worker_first = true");
+
+    std::fs::write(format!("{}/wrangler.toml", dir), "main = \"./src/worker.mjs\"\n[assets]\ndirectory = \"./dist\"\nrun_worker_first = [\n  \"/*\",\n  \"!/_click/*\"\n]\n").unwrap();
+    let f = guards::cloudflare_worker_efficiency(&dir, &rels);
+    assert!(f.is_empty(), "expected TOML array with !/_click/* to pass cleanly, got {:?}", f);
+
+    // 10. Static media-only folder with .wasm gets SWR header rule
+    let cfg = config::SiteConfig::defaults();
+    let hdr = security::build_cloudflare_headers(&cfg, &["/wasm-bin/kernel.wasm".to_string()]);
+    assert!(hdr.contains("/wasm-bin/*\n  ! Cache-Control\n  Cache-Control: public, max-age=300, stale-while-revalidate=86400"), "expected SWR cache rule for media-only .wasm dir:\n{}", hdr);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

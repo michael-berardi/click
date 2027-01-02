@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.1 (2027-01-01)
+
+- **Cloudflare Workers efficiency guard (`cf-worker-first`)**: `click check` and `click build` now audit `wrangler.json`, `wrangler.jsonc`, and `wrangler.toml` `assets.run_worker_first` configs and warn when `run_worker_first = true`, static asset patterns, or unnegated `/*` routes force immutable/static assets (CSS, JS, images, fonts, WASM, `/_click/*`) through the Worker instead of Cloudflare Static Assets.
+- **Stripped size-optimized WASM builds**: `click` now passes `--strip` explicitly alongside `--opt-size` when compiling `[wasm]` Clack modules, keeping edge/browser WASM bundles minimal.
+- **Static `.wasm` media-directory caching**: Click's generated Cloudflare `_headers` now treats `.wasm` alongside media/font extensions in static media-only `public/` directories (with stale-while-revalidate caching), complementing immutable rules for hashed `/_click/*.wasm` bundles.
+
 ## 0.9.0 (2027-01-01)
 
 ### Security Hardening

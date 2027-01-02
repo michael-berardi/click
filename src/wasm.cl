@@ -580,7 +580,7 @@ fn tool_version(tool: &str, modules: &[WasmModule]) -> Result<String, String> {
 }
 
 fn flags() -> Vec<&'static str> {
-    vec!["--target", TARGET, "--crate-type", "cdylib", "--release", "--opt-size"]
+    vec!["--target", TARGET, "--crate-type", "cdylib", "--release", "--opt-size", "--strip"]
 }
 
 fn cache_key(project_dir: &str, version: &str, m: &WasmModule, deps: &[String]) -> Result<String, String> {

@@ -723,6 +723,9 @@ pub fn run(project_dir: &str, staging: &str, cfg: &SiteConfig, manifest_csp: Opt
             findings.push(redirect_finding(&format!("{}:{}", rel, line)));
         }
     }
+    if manifest_csp.is_none() {
+        findings.append(&mut cloudflare_worker_efficiency(project_dir, &rels));
+    }
     if let Some(message) = payments.advisory(cfg) {
         findings.push(AuditFinding { severity: "info".to_string(), rule: "payment-policy".to_string(), message });
     }
@@ -852,6 +855,170 @@ fn plain_json(src: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).to_string()
+}
+
+
+fn is_static_worker_first_pattern(pat: &str) -> bool {
+    let p = pat.trim().to_ascii_lowercase();
+    if p.is_empty() || p.starts_with('!') || !p.contains('*') { return false; }
+    for prefix in ["/_click/", "/_astro/", "/images/", "/fonts/", "/assets/"] {
+        if p.starts_with(prefix) { return true; }
+    }
+    for ext in [".css", ".js", ".mjs", ".wasm", ".webp", ".avif", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".woff", ".woff2", ".ico"] {
+        if p.ends_with(ext) { return true; }
+    }
+    false
+}
+
+fn cf_pattern_matches(pattern: &str, url_path: &str) -> bool {
+    let pat = pattern.trim();
+    if pat.is_empty() { return false; }
+    if pat == "/*" { return url_path.starts_with('/'); }
+    // Cloudflare run_worker_first supports '*' wildcards matching any characters including '/'
+    let pb = pat.as_bytes();
+    let sb = url_path.as_bytes();
+    let (mut pi, mut si) = (0usize, 0usize);
+    let (mut star_p, mut star_s) = (usize::MAX, 0usize);
+    while si < sb.len() {
+        if pi < pb.len() && pb[pi] == sb[si] {
+            pi += 1;
+            si += 1;
+        } else if pi < pb.len() && pb[pi] == b'*' {
+            star_p = pi;
+            star_s = si;
+            pi += 1;
+        } else if star_p != usize::MAX {
+            star_s += 1;
+            si = star_s;
+            pi = star_p + 1;
+        } else {
+            return false;
+        }
+    }
+    while pi < pb.len() && pb[pi] == b'*' { pi += 1; }
+    pi == pb.len()
+}
+
+fn parse_toml_run_worker_first(text: &str) -> (bool, Vec<String>) {
+    let mut in_assets = false;
+    let mut in_array = false;
+    let mut arr_buf = String::new();
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() { continue; }
+        if !in_array && line.starts_with('[') {
+            let table = line.trim_start_matches('[').split(']').next().unwrap_or("").trim();
+            in_assets = table == "assets";
+            continue;
+        }
+        if in_array {
+            arr_buf.push(' ');
+            arr_buf.push_str(line);
+            if line.contains(']') {
+                in_array = false;
+                break;
+            }
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else { continue; };
+        let key = k.trim();
+        let val = v.trim();
+        if (in_assets && key == "run_worker_first") || key == "assets.run_worker_first" {
+            if val == "true" { return (true, Vec::new()); }
+            if val.starts_with('[') {
+                arr_buf.push_str(val);
+                if !val.contains(']') { in_array = true; } else { break; }
+            }
+        }
+    }
+    let mut pats = Vec::new();
+    let bytes = arr_buf.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let q = bytes[i];
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i] != q {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() { i += 2; } else { i += 1; }
+            }
+            if i <= bytes.len() {
+                pats.push(String::from_utf8_lossy(&bytes[start..i]).to_string());
+            }
+            if i < bytes.len() { i += 1; }
+        } else {
+            i += 1;
+        }
+    }
+    (false, pats)
+}
+
+/// Audit Cloudflare Workers config (`wrangler.json` / `wrangler.jsonc` / `wrangler.toml`) for static-asset
+/// routing inefficiencies (`run_worker_first` invoking the Worker for immutable/static files).
+pub fn cloudflare_worker_efficiency(project_dir: &str, rels: &[String]) -> Vec<AuditFinding> {
+    let mut findings = Vec::new();
+    for name in ["wrangler.json", "wrangler.jsonc", "wrangler.toml"] {
+        let path = format!("{}/{}", project_dir, name);
+        if !std::path::Path::new(&path).is_file() { continue; }
+        let Ok(raw) = std::fs::read_to_string(&path) else { return findings; };
+        let text = crate::config::strip_bom(&raw);
+        let (all_true, patterns): (bool, Vec<String>) = if name != "wrangler.toml" {
+            let Ok(config) = serde_json::from_str::<serde_json::Value>(&plain_json(text)) else { return findings; };
+            if !config["pages_build_output_dir"].is_null() { return findings; }
+            if !config["assets"].is_object() { return findings; }
+            let rwf = &config["assets"]["run_worker_first"];
+            if rwf.as_bool() == Some(true) {
+                (true, Vec::new())
+            } else if let Some(arr) = rwf.as_array() {
+                (false, arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+            } else {
+                (false, Vec::new())
+            }
+        } else {
+            if text.lines().any(|l| l.trim_start().starts_with("pages_build_output_dir")) { return findings; }
+            parse_toml_run_worker_first(text)
+        };
+
+        if all_true {
+            findings.push(warn(
+                "cf-worker-first",
+                format!("{}: assets.run_worker_first = true invokes the Worker for every static asset (CSS, JS, images, fonts, WASM). List only dynamic/HTML/API routes or exclude static assets with '!' so Cloudflare Static Assets serves them at zero Worker CPU.", name),
+            ));
+            return findings;
+        }
+        if patterns.is_empty() { return findings; }
+
+        let negations: Vec<&str> = patterns.iter().filter_map(|p| p.strip_prefix('!')).collect();
+        let positive_static: Vec<&str> = patterns.iter()
+            .filter(|p| is_static_worker_first_pattern(p))
+            .map(|s| s.as_str())
+            .filter(|p| !negations.iter().any(|neg| cf_pattern_matches(neg, p)))
+            .collect();
+        if !positive_static.is_empty() {
+            let sample = positive_static.iter().take(4).copied().collect::<Vec<&str>>().join(", ");
+            findings.push(warn(
+                "cf-worker-first",
+                format!("{}: assets.run_worker_first routes static asset pattern(s) ({}) through the Worker instead of serving them directly from Cloudflare Static Assets.", name, sample),
+            ));
+        }
+
+        if patterns.iter().any(|p| p == "/*") {
+            let uncovered: Vec<String> = rels.iter()
+                .filter(|r| r.starts_with("_click/") && !r.ends_with(".br") && !r.ends_with(".gz"))
+                .map(|r| format!("/{}", r))
+                .filter(|url| !negations.iter().any(|neg| cf_pattern_matches(neg, url)))
+                .collect();
+            if !uncovered.is_empty() {
+                let sample = uncovered.iter().take(3).cloned().collect::<Vec<String>>().join(", ");
+                findings.push(warn(
+                    "cf-worker-first",
+                    format!("{}: assets.run_worker_first includes \"/*\" without excluding built static asset(s) ({}). Add \"!/_click/*\" so Cloudflare serves them without Worker invocations or CPU.", name, sample),
+                ));
+            }
+        }
+        return findings;
+    }
+    findings
 }
 
 /// Whether the wrangler config deploys to Workers, which reads `.assetsignore`. Cloudflare Pages does not.
