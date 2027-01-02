@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.5 (2027-01-02)
+
+- Rebuilt on Clack 0.12.0 (explicit `&outer[..]` slice coercion in `src/update.cl` for stack-allocated `[u8; 96]` arrays). Updated the source-build Clack version note in README.md.
+
 ## 0.9.4 (2027-01-02)
 
 - Rebuilt on Clack 0.11.0. Updated the source-build Clack version note in README.md.

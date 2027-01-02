@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub const VERSION: &str = "0.9.4";
+pub const VERSION: &str = "0.9.5";
 
 const AGENT: &str = "click-update-check";
 const DAY: u64 = 86400;
@@ -106,7 +106,7 @@ fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
     let mut outer = [0u8; 96];
     for i in 0..64 { outer[i] = k_block[i] ^ 0x5c; }
     outer[64..96].copy_from_slice(&inner_hash);
-    std::crypto::sha256::hex(&outer).to_ascii_lowercase()
+    std::crypto::sha256::hex(&outer[..]).to_ascii_lowercase()
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
