@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.4 (2027-01-02)
+
+- Rebuilt on Clack 0.11.0. Updated the source-build Clack version note in README.md.
+
 ## 0.9.3 (2027-01-02)
 
 - **Hybrid/SSR favicon guard refinement**: `guards::favicon_integrity` now resolves static favicon files in `public/` when `public_dir` points to a generated staging folder (e.g., `.click/assets`), and restricts homepage icon checks to `index.html`, `<locale>/index.html`, and `<locale>.html` rather than treating synthetic SSR shell files such as `shell.html` as homepages.

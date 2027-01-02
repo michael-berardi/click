@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub const VERSION: &str = "0.9.3";
+pub const VERSION: &str = "0.9.4";
 
 const AGENT: &str = "click-update-check";
 const DAY: u64 = 86400;
