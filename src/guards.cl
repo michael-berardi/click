@@ -9,6 +9,10 @@ fn warn(rule: &str, message: String) -> AuditFinding {
     AuditFinding { severity: "warn".to_string(), rule: rule.to_string(), message }
 }
 
+fn error(rule: &str, message: String) -> AuditFinding {
+    AuditFinding { severity: "error".to_string(), rule: rule.to_string(), message }
+}
+
 fn has_ext(path: &str, exts: &[&str]) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     name.rsplit_once('.').map(|(_, ext)| exts.iter().any(|e| ext.eq_ignore_ascii_case(e))).unwrap_or(false)
@@ -714,6 +718,7 @@ pub fn run(project_dir: &str, staging: &str, cfg: &SiteConfig, manifest_csp: Opt
     }
     findings.append(&mut client_script_findings(&rels, &prefix, cfg, &pages)?);
     if let Some(f) = wasm_csp_finding(&rels, staging, cfg, &pages, manifest_csp)? { findings.push(f); }
+    findings.append(&mut favicon_integrity(project_dir, staging, cfg, &pages)?);
 
     for file in worker_files(project_dir, &mut findings) {
         let source = read_lossy(&file)?;
@@ -1326,5 +1331,363 @@ fn client_script_findings(rels: &[String], prefix: &str, cfg: &SiteConfig, pages
             findings.push(warn("wasm-unused", format!("[wasm] {} ({}) is compiled, but no page or script loads /_click/{}.mjs", m.name, m.src, m.name)));
         }
     }
+    Ok(findings)
+}
+
+fn is_ico_magic(b: &[u8]) -> bool {
+    b.len() >= 4 && b[0] == 0x00 && b[1] == 0x00 && b[2] == 0x01 && b[3] == 0x00
+}
+
+fn is_png_magic(b: &[u8]) -> bool {
+    b.len() >= 4 && b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47
+}
+
+fn is_webp_magic(b: &[u8]) -> bool {
+    b.len() >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WEBP"
+}
+
+fn is_jpeg_magic(b: &[u8]) -> bool {
+    b.len() >= 3 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF
+}
+
+fn is_svg_text(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    if !trimmed.starts_with('<') { return false; }
+    let tb = trimmed.as_bytes();
+    let head = &tb[..tb.len().min(64)];
+    if find_ascii_ci(head, b"<!doctype html").is_some() || find_ascii_ci(head, b"<html").is_some() {
+        return false;
+    }
+    let mut pos = 0usize;
+    while pos < tb.len() {
+        let Some(rel) = find_ascii_ci(&tb[pos..], b"<svg") else { return false; };
+        let after = pos + rel + 4;
+        if after == tb.len() || matches!(tb[after], b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/') {
+            return true;
+        }
+        pos = after;
+    }
+    false
+}
+
+fn is_svg_magic(b: &[u8]) -> bool {
+    let slice = &b[..b.len().min(4096)];
+    if slice.is_empty() || slice.contains(&0) { return false; }
+    let slice = slice.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(slice);
+    match std::str::from_utf8(slice) {
+        Ok(text) => is_svg_text(text),
+        Err(_) => {
+            let text = String::from_utf8_lossy(slice);
+            is_svg_text(&text)
+        }
+    }
+}
+
+fn describe_magic(b: &[u8]) -> &'static str {
+    if b.is_empty() { return "empty file"; }
+    if is_ico_magic(b) { return "ICO"; }
+    if is_png_magic(b) { return "PNG"; }
+    if is_webp_magic(b) { return "WebP"; }
+    if is_jpeg_magic(b) { return "JPEG"; }
+    if b.len() >= 6 && (&b[..6] == b"GIF87a" || &b[..6] == b"GIF89a") { return "GIF"; }
+    if is_svg_magic(b) { return "SVG"; }
+    let head = &b[..b.len().min(256)];
+    if find_ascii_ci(head, b"<!doctype html").is_some() || find_ascii_ci(head, b"<html").is_some() {
+        return "HTML";
+    }
+    "unknown/invalid format"
+}
+
+fn icon_ext(path: &str) -> Option<&'static str> {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let (_, ext) = name.rsplit_once('.')?;
+    if ext.eq_ignore_ascii_case("ico") { Some("ico") }
+    else if ext.eq_ignore_ascii_case("png") { Some("png") }
+    else if ext.eq_ignore_ascii_case("svg") { Some("svg") }
+    else if ext.eq_ignore_ascii_case("webp") { Some("webp") }
+    else if ext.eq_ignore_ascii_case("jpg") { Some("jpg") }
+    else if ext.eq_ignore_ascii_case("jpeg") { Some("jpeg") }
+    else { None }
+}
+
+fn magic_matches_ext(ext: &str, bytes: &[u8]) -> bool {
+    match ext {
+        "ico" => is_ico_magic(bytes),
+        "png" => is_png_magic(bytes),
+        "svg" => is_svg_magic(bytes),
+        "webp" => is_webp_magic(bytes),
+        "jpg" | "jpeg" => is_jpeg_magic(bytes),
+        _ => true,
+    }
+}
+
+fn is_regular_file(path: &str) -> bool {
+    std::fs::symlink_metadata(path).map(|m| m.is_file()).unwrap_or(false)
+}
+
+fn read_magic_head(path: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).map_err(|e| format!("read {}: {}", path, e))?;
+    let mut buf = Vec::with_capacity(4096);
+    f.take(4096).read_to_end(&mut buf).map_err(|e| format!("read {}: {}", path, e))?;
+    Ok(buf)
+}
+
+fn is_not_found_rel(rel: &str) -> bool {
+    rel == "404.html" || rel.ends_with("/404.html") || rel == "404/index.html" || rel.ends_with("/404/index.html")
+}
+
+fn is_locale_segment(seg: &str) -> bool {
+    let mut parts = seg.split('-');
+    let Some(lang) = parts.next() else { return false; };
+    if !(lang.len() == 2 || lang.len() == 3) || !lang.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    match parts.next() {
+        None => true,
+        Some(region) => {
+            parts.next().is_none()
+                && (2..=4).contains(&region.len())
+                && region.bytes().all(|b| b.is_ascii_alphanumeric())
+        }
+    }
+}
+
+fn find_homepage<'a>(pages: &'a [(String, String)]) -> Option<&'a (String, String)> {
+    if let Some(p) = pages.iter().find(|(r, _)| r == "index.html" || r == "index.htm") {
+        return Some(p);
+    }
+    if let Some(p) = pages.iter().find(|(r, _)| {
+        if let Some((seg, rest)) = r.split_once('/') {
+            (rest == "index.html" || rest == "index.htm") && is_locale_segment(seg)
+        } else {
+            false
+        }
+    }) {
+        return Some(p);
+    }
+    pages.iter().find(|(r, _)| !r.contains('/') && !is_not_found_rel(r))
+}
+
+fn local_icon_file(page: &str, href: &str, cfg: &SiteConfig) -> Option<String> {
+    let href = href.trim();
+    if href.is_empty() || href.starts_with("//") { return None; }
+    let prefix: String = href.chars().take(8).map(|c| c.to_ascii_lowercase()).collect();
+    if prefix.starts_with("data:") || prefix.starts_with("http:") || prefix.starts_with("https:") {
+        return None;
+    }
+    let path = href.split(|c| c == '?' || c == '#').next().unwrap_or("");
+    if path.is_empty() { return None; }
+    if let Some(colon) = path.find(':') {
+        if !path[..colon].contains('/') { return None; }
+    }
+    let path = if !cfg.base_path.is_empty() {
+        path.strip_prefix(cfg.base_path.as_str()).filter(|p| p.starts_with('/')).unwrap_or(path)
+    } else {
+        path
+    };
+    let full = crate::port::resolve_url_path(&format!("/{}", page), path);
+    let norm = security::normalize_request_path(&full)?;
+    let rel = norm.trim_start_matches('/');
+    if rel.is_empty() { return None; }
+    Some(rel.to_string())
+}
+
+/// Favicon integrity guard over staged HTML output and icon files.
+/// Checks:
+/// - `favicon-ico-missing` (warn): `/favicon.ico` missing when built site has a homepage.
+/// - `favicon-ico-invalid` (error): `favicon.ico` exists but does not start with ICO magic `00 00 01 00`.
+/// - `favicon-link-missing` (warn): homepage HTML has no `<link rel="...icon...">` tag.
+/// - `favicon-apple-touch-format` (error): `<link rel="apple-touch-icon">` points to a non-PNG format or non-PNG bytes.
+/// - `favicon-link-broken` (error): local icon / apple-touch-icon link to an image extension is missing or has mismatched magic bytes.
+pub fn favicon_integrity(project_dir: &str, staging: &str, cfg: &SiteConfig, pages: &[(String, String)]) -> Result<Vec<AuditFinding>, String> {
+    if pages.is_empty() { return Ok(Vec::new()); }
+    let mut findings: Vec<AuditFinding> = Vec::new();
+    let staging_root = staging.trim_end_matches('/');
+    let homepage = find_homepage(pages);
+
+    // Cache file magic headers by staged relative path so multi-page sites read each icon once.
+    let mut magic_cache: HashMap<String, Option<Vec<u8>>> = HashMap::new();
+
+    // 1 & 2. Check /favicon.ico presence and ICO magic bytes (00 00 01 00).
+    let staged_ico = format!("{}/favicon.ico", staging_root);
+    let public_ico = if !project_dir.is_empty() && !cfg.public_dir.is_empty() {
+        format!("{}/{}/favicon.ico", project_dir.trim_end_matches('/'), cfg.public_dir.trim_matches('/'))
+    } else {
+        String::new()
+    };
+    let ico_path = if is_regular_file(&staged_ico) {
+        Some(staged_ico.as_str())
+    } else if !public_ico.is_empty() && is_regular_file(&public_ico) {
+        Some(public_ico.as_str())
+    } else {
+        None
+    };
+
+    match ico_path {
+        Some(p) => {
+            let bytes = read_magic_head(p)?;
+            if p == staged_ico.as_str() {
+                magic_cache.insert("favicon.ico".to_string(), Some(bytes.clone()));
+            }
+            if !is_ico_magic(&bytes) {
+                findings.push(error(
+                    "favicon-ico-invalid",
+                    format!("/favicon.ico is not a valid ICO file (expected magic bytes 00 00 01 00, found {}); convert it to a real ICO instead of renaming another format", describe_magic(&bytes)),
+                ));
+            }
+        }
+        None => {
+            if homepage.is_some() {
+                findings.push(warn(
+                    "favicon-ico-missing",
+                    format!("/favicon.ico is missing from the built output; add a valid ICO file at {}/favicon.ico", cfg.public_dir),
+                ));
+            }
+        }
+    }
+
+    let mut load_staged_magic = |rel_path: &str| -> Result<Option<Vec<u8>>, String> {
+        if let Some(cached) = magic_cache.get(rel_path) {
+            return Ok(cached.clone());
+        }
+        let full = format!("{}/{}", staging_root, rel_path);
+        let res = if is_regular_file(&full) { Some(read_magic_head(&full)?) } else { None };
+        magic_cache.insert(rel_path.to_string(), res.clone());
+        Ok(res)
+    };
+
+    // Group per-page link errors so a shared layout issue is reported once with page count.
+    let mut grouped_order: Vec<(String, String)> = Vec::new();
+    let mut grouped: HashMap<(String, String), (String, usize, String)> = HashMap::new();
+    let mut record_group = |rule: &str, key: String, page_rel: &str, detail: String| {
+        let map_key = (rule.to_string(), key);
+        if let Some(entry) = grouped.get_mut(&map_key) {
+            entry.1 += 1;
+        } else {
+            grouped_order.push(map_key.clone());
+            grouped.insert(map_key, (page_rel.to_string(), 0, detail));
+        }
+    };
+
+    // Iterate homepage first so shared layout findings cite the homepage as the primary page.
+    let mut ordered_pages: Vec<&(String, String)> = Vec::with_capacity(pages.len());
+    if let Some(home) = homepage {
+        ordered_pages.push(home);
+        for p in pages {
+            if p.0 != home.0 { ordered_pages.push(p); }
+        }
+    } else {
+        for p in pages { ordered_pages.push(p); }
+    }
+
+    let mut home_has_icon_link = false;
+
+    for (page_rel, html) in ordered_pages {
+        let is_home = homepage.map(|(h, _)| h == page_rel).unwrap_or(false);
+        let (tags, inert) = security::tokenize_with_inert(html, false);
+        for (i, (tag, attrs, _)) in tags.iter().enumerate() {
+            if inert[i] || tag != "link" { continue; }
+            let get_attr = |name: &str| -> String {
+                attrs.iter()
+                    .find(|(k, _)| k == name)
+                    .map(|(_, v)| security::decode_html_entities(v).trim().to_string())
+                    .unwrap_or_default()
+            };
+            let rel_attr = get_attr("rel");
+            if rel_attr.is_empty() { continue; }
+            let is_icon = rel_attr.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("icon"));
+            let is_apple_touch = rel_attr.split_ascii_whitespace().any(|t| {
+                t.eq_ignore_ascii_case("apple-touch-icon") || t.eq_ignore_ascii_case("apple-touch-icon-precomposed")
+            });
+            if !is_icon && !is_apple_touch { continue; }
+
+            let href = get_attr("href");
+            if is_home && is_icon && !href.is_empty() {
+                home_has_icon_link = true;
+            }
+            if href.is_empty() { continue; }
+
+            let type_attr = get_attr("type");
+            let local_rel = local_icon_file(page_rel, &href, cfg);
+
+            // 4. apple-touch-icon must be a PNG.
+            if is_apple_touch {
+                let lower_prefix: String = href.chars().take(16).map(|c| c.to_ascii_lowercase()).collect();
+                let mut apple_bad: Option<String> = None;
+                if lower_prefix.starts_with("data:") {
+                    if !lower_prefix.starts_with("data:image/png") {
+                        apple_bad = Some(format!("<link rel=\"{}\" href=\"data:...\"> must be PNG, not non-PNG data URI", rel_attr));
+                    }
+                } else {
+                    let path_part = href.split(|c| c == '?' || c == '#').next().unwrap_or("");
+                    let name = path_part.rsplit('/').next().unwrap_or(path_part);
+                    if let Some((_, ext)) = name.rsplit_once('.') {
+                        if !ext.is_empty() && !ext.eq_ignore_ascii_case("png") {
+                            apple_bad = Some(format!("<link rel=\"{}\" href=\"{}\"> must be a PNG file (found .{}); iOS ignores non-PNG apple-touch-icon formats", rel_attr, href, ext));
+                        }
+                    }
+                    if apple_bad.is_none() && !type_attr.is_empty() && !type_attr.eq_ignore_ascii_case("image/png") {
+                        apple_bad = Some(format!("<link rel=\"{}\" href=\"{}\"> declares type=\"{}\", expected image/png", rel_attr, href, type_attr));
+                    }
+                    if apple_bad.is_none() {
+                        if let Some(ref rel_path) = local_rel {
+                            if let Some(bytes) = load_staged_magic(rel_path)? {
+                                if !is_png_magic(&bytes) {
+                                    apple_bad = Some(format!("<link rel=\"{}\" href=\"{}\"> must be a PNG (expected magic bytes 89 50 4E 47, found {})", rel_attr, href, describe_magic(&bytes)));
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(detail) = apple_bad {
+                    let key = local_rel.clone().unwrap_or_else(|| href.clone());
+                    record_group("favicon-apple-touch-format", key, page_rel, detail);
+                }
+            }
+
+            // 5. Local icon / apple-touch-icon links with an image extension must exist and match magic bytes.
+            if let Some(ref rel_path) = local_rel {
+                if let Some(ext) = icon_ext(rel_path) {
+                    match load_staged_magic(rel_path)? {
+                        None => {
+                            let detail = format!("favicon link '{}' resolves to /{}, which does not exist in the built output", href, rel_path);
+                            record_group("favicon-link-broken", format!("missing:{}", rel_path), page_rel, detail);
+                        }
+                        Some(bytes) => {
+                            if !magic_matches_ext(ext, &bytes) {
+                                let detail = format!("favicon link '{}' resolves to /{} (.{}), but file content is {}", href, rel_path, ext, describe_magic(&bytes));
+                                record_group("favicon-link-broken", format!("magic:{}", rel_path), page_rel, detail);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Homepage must declare a <link rel="...icon..."> tag.
+    if let Some((home_rel, _)) = homepage {
+        if !home_has_icon_link {
+            findings.push(warn(
+                "favicon-link-missing",
+                format!("/{}: homepage has no <link rel=\"icon\"> tag; declare a favicon link in <head>", home_rel),
+            ));
+        }
+    }
+
+    for key in grouped_order {
+        if let Some((first_page, extra, detail)) = grouped.remove(&key) {
+            let place = if extra == 0 {
+                format!("/{}", first_page)
+            } else if extra == 1 {
+                format!("/{} (and 1 more page)", first_page)
+            } else {
+                format!("/{} (and {} more pages)", first_page, extra)
+            };
+            findings.push(error(&key.0, format!("{}: {}", place, detail)));
+        }
+    }
+
     Ok(findings)
 }

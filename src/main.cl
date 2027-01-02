@@ -1998,6 +1998,19 @@ fn page_with(head: &str, body: &str) -> String {
     format!("<!doctype html><html lang=\"en\"><head><title>T</title><meta name=\"description\" content=\"d\">{}</head><body><main><h1>H</h1>{}</main></body></html>", head, body)
 }
 
+const TEST_VALID_ICO: &[u8] = &[0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x18, 0x00, 0x30, 0x00, 0x00, 0x00, 0x16, 0x00, 0x00, 0x00];
+const TEST_VALID_PNG: &[u8] = &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52];
+const TEST_VALID_WEBP: &[u8] = b"RIFF\x10\x00\x00\x00WEBPVP8 ";
+const TEST_VALID_JPEG: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
+
+fn put_valid_favicon(dir: &str) {
+    let p = format!("{}/public/favicon.ico", dir);
+    if let Some(parent) = std::path::Path::new(&p).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(&p, TEST_VALID_ICO).unwrap();
+}
+
 fn has_rule(findings: &[security::AuditFinding], rule: &str) -> bool {
     findings.iter().any(|f| f.rule == rule)
 }
@@ -2108,7 +2121,8 @@ fn test_v060_wasm_exact_paths_strict_and_script_reporting() {
     for bad in ["true", "'/app/main.js'", "[\"//x.test/code.js\"]", "['https://x.test/a.mjs']", "['/a.js?b']", "['/a.txt']", "['/../app/code.js']", "['a.mjs']", "['/app/*.js']", "['/a/%2f.js']"] {
         assert!(config(bad).err().unwrap_or_default().contains("security.wasm_scripts"), "{}", bad);
     }
-    let page = |src: &str| put(&format!("{}/src/pages/index.click", dir), &page_with("", &format!("<script type=\"module\" src=\"{}\"></script>", src)));
+    put_valid_favicon(&dir);
+    let page = |src: &str| put(&format!("{}/src/pages/index.click", dir), &page_with("<link rel=\"icon\" href=\"/favicon.ico\">", &format!("<script type=\"module\" src=\"{}\"></script>", src)));
     let mut strict = builder::BuildOptions::defaults();
     strict.fail_on_warning = true;
     config("[]").unwrap();
@@ -2229,8 +2243,9 @@ fn test_v060_g7_font_preload_prefers_latin_or_list() {
 #[test]
 fn test_v060_g8_g9_g18_sitemap_nested_404_and_assetsignore() {
     let site = fresh_dir("click-v060-g8");
+    put_valid_favicon(&site);
     let page = |name: &str, head: &str, body: &str| put(&format!("{}/src/pages/{}.click", site, name), &page_with(head, body));
-    put(&format!("{}/src/pages/index.click", site), &format!("---\nalternates = \"en=https://ex.test/open/|es=/hidden|it=https://ex.test/none/|pt=/es/404.html|fr=https://ex.test/404.html|de=https://other.test/hidden\"\n---\n{}", page_with("", "home")));
+    put(&format!("{}/src/pages/index.click", site), &format!("---\nalternates = \"en=https://ex.test/open/|es=/hidden|it=https://ex.test/none/|pt=/es/404.html|fr=https://ex.test/404.html|de=https://other.test/hidden\"\n---\n{}", page_with("<link rel=\"icon\" href=\"/favicon.ico\">", "home")));
     page("open", "<meta name=\"robots\" content=\"index, follow\">", "Say noindex here");
     page("hidden", "<meta name=\"robots\" content=\"NOINDEX,follow\">", "");
     page("none", "<meta content='none' name='ROBOTS'>", "");
@@ -2811,7 +2826,8 @@ fn strict_error(dir: &str, target: &str) -> String {
 fn guard_site(name: &str, security_toml: &str, body: &str) -> String {
     let dir = fresh_dir(name);
     put(&format!("{}/click.toml", dir), &format!("site_url = \"https://site.test\"\n[build]\nprecompress = false\n[security]\n{}", security_toml));
-    put(&format!("{}/src/pages/index.click", dir), &page_with("", body));
+    put(&format!("{}/src/pages/index.click", dir), &page_with("<link rel=\"icon\" href=\"/favicon.ico\">", body));
+    put_valid_favicon(&dir);
     dir
 }
 
@@ -3762,7 +3778,8 @@ fn test_external_stylesheet_is_gated_until_it_arrives() {
 fn primitive_site(name: &str, toml: &str, body: &str) -> String {
     let dir = fresh_dir(name);
     put(&format!("{}/click.toml", dir), &format!("site_url = \"https://site.test\"\n{}\n[build]\nprecompress = false\n", toml));
-    put(&format!("{}/src/pages/index.click", dir), &page_with("", body));
+    put(&format!("{}/src/pages/index.click", dir), &page_with("<link rel=\"icon\" href=\"/favicon.ico\">", body));
+    put_valid_favicon(&dir);
     dir
 }
 
@@ -3814,7 +3831,7 @@ fn test_v080_primitives_nest_loop_and_escape() {
     let dir = primitive_site("click-v080-nest", "", "");
     put(&format!("{}/src/data.json", dir), "{\"items\":[{\"t\":\"<b>&\\\"{x}\",\"b\":\"One\"},{\"t\":\"Two\",\"b\":\"<img src=x>\"}]}");
     put(&format!("{}/src/components/Faq.click", dir), "<ClickAccordion><slot /></ClickAccordion>");
-    let page = page_with("", "<ClickTabs label=\"{title}\"><ClickTab label=\"Outer\"><ClickTabs label=\"Inner\"><ClickTab label=\"I1\">x</ClickTab><ClickTab label=\"I2\">y</ClickTab></ClickTabs></ClickTab>{#each items as it}<ClickTab label={it.t}>{it.b}</ClickTab>{/each}</ClickTabs><Faq>{#each items as it}<ClickItem title={it.t}>{it.b}</ClickItem>{/each}</Faq>");
+    let page = page_with("<link rel=\"icon\" href=\"/favicon.ico\">", "<ClickTabs label=\"{title}\"><ClickTab label=\"Outer\"><ClickTabs label=\"Inner\"><ClickTab label=\"I1\">x</ClickTab><ClickTab label=\"I2\">y</ClickTab></ClickTabs></ClickTab>{#each items as it}<ClickTab label={it.t}>{it.b}</ClickTab>{/each}</ClickTabs><Faq>{#each items as it}<ClickItem title={it.t}>{it.b}</ClickItem>{/each}</Faq>");
     put(&format!("{}/src/pages/index.click", dir), &format!("---\ntitle = \"A\"\ndata = \"src/data.json\"\n---\n{}", page));
     let m = markup(&strict_html(&dir));
     assert_eq!(m.matches("class=\"click-tabs\"").count(), 2, "{}", m);
@@ -3823,7 +3840,7 @@ fn test_v080_primitives_nest_loop_and_escape() {
     assert!(m.matches("&lt;b&gt;&amp;&quot;{x}").count() == 2 && !m.contains("<b>") && !m.contains("<img"), "{}", m);
     // A site component with the name of a newer built-in one keeps working
     put(&format!("{}/src/components/ClickMenu.click", dir), "<p>own menu</p>");
-    put(&format!("{}/src/pages/index.click", dir), &page_with("", "<ClickMenu />"));
+    put(&format!("{}/src/pages/index.click", dir), &page_with("<link rel=\"icon\" href=\"/favicon.ico\">", "<ClickMenu />"));
     assert!(strict_html(&dir).contains("own menu"));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -3865,11 +3882,11 @@ fn test_v080_a11y_dialog_options_persist_and_policy() {
     }
     assert!(!html.contains("<script") && !html.contains("action=\"#\""));
     for off in ["persist=\"false\"", "persist={nothing}"] {
-        put(&format!("{}/src/pages/index.click", dir), &page_with("", &format!("<ClickA11yDialog {} />", off)));
+        put(&format!("{}/src/pages/index.click", dir), &page_with("<link rel=\"icon\" href=\"/favicon.ico\">", &format!("<ClickA11yDialog {} />", off)));
         assert!(!strict_html(&dir).contains("<script"), "{}", off);
     }
     for on in ["persist", "persist=\"true\" storage-key=\"own\""] {
-        put(&format!("{}/src/pages/index.click", dir), &page_with("", &format!("<ClickTheme {} /><ClickA11yDialog {} />", on, on)));
+        put(&format!("{}/src/pages/index.click", dir), &page_with("<link rel=\"icon\" href=\"/favicon.ico\">", &format!("<ClickTheme {} /><ClickA11yDialog {} />", on, on)));
         let html = strict_html(&dir);
         let src = format!("src=\"/app{}\"", primitives::persist_path());
         assert_eq!(html.matches(src.as_str()).count(), 1, "{}", html);
@@ -3892,7 +3909,7 @@ fn test_v080_scroll_progress_scopes() {
     let dir = primitive_site("click-v080-scroll", "", "<ClickScrollProgress />");
     let html = strict_html(&dir);
     assert!(html.contains("animation-timeline:scroll(root)") && html.contains("(prefers-reduced-motion:reduce){.click-scroll-progress{display:none}}"), "{}", html);
-    put(&format!("{}/src/pages/index.click", dir), &page_with("", "<ClickScrollProgress scope=\"article\" target=\"#story\" reduce-motion=\"keep\" /><div id=\"story\">x</div>"));
+    put(&format!("{}/src/pages/index.click", dir), &page_with("<link rel=\"icon\" href=\"/favicon.ico\">", "<ClickScrollProgress scope=\"article\" target=\"#story\" reduce-motion=\"keep\" /><div id=\"story\">x</div>"));
     let html = strict_html(&dir);
     assert!(html.contains("#story{view-timeline:--click-read block}") && !html.contains("scroll(root)") && !html.contains("prefers-reduced-motion"), "{}", html);
     let _ = std::fs::remove_dir_all(&dir);
@@ -3901,7 +3918,7 @@ fn test_v080_scroll_progress_scopes() {
 #[test]
 fn test_v080_toc_reads_the_finished_page() {
     let dir = primitive_site("click-v080-toc", "", "");
-    put(&format!("{}/src/layouts/L.click", dir), "<!doctype html><html lang=\"en\"><head><title>T</title><meta name=\"description\" content=\"d\"></head><body><ClickToc label=\"Contents\" levels=\"2,3\" /><main><slot /><nav><h2>Hidden</h2></nav></main><h2>Outside</h2></body></html>");
+    put(&format!("{}/src/layouts/L.click", dir), "<!doctype html><html lang=\"en\"><head><title>T</title><meta name=\"description\" content=\"d\"><link rel=\"icon\" href=\"/favicon.ico\"></head><body><ClickToc label=\"Contents\" levels=\"2,3\" /><main><slot /><nav><h2>Hidden</h2></nav></main><h2>Outside</h2></body></html>");
     put(&format!("{}/src/pages/index.click", dir), "---\nlayout = \"L\"\n---\n<h1>T</h1><h2>A &amp; <em>B</em></h2><h3 id=\"own\">Sub</h3><h2>A &amp; B</h2><h4>Deep</h4>");
     let m = markup(&strict_html(&dir));
     assert!(m.contains("<ol><li><a href=\"#a-b\">A &amp; B</a><ol><li><a href=\"#own\">Sub</a></li></ol></li><li><a href=\"#a-b-2\">A &amp; B</a></li></ol>"), "{}", m);
@@ -3923,7 +3940,7 @@ fn test_v080_toc_reads_the_finished_page() {
 fn test_v080_values_from_data_never_become_attributes() {
     let dir = primitive_site("click-v080-attrs", "", "");
     put(&format!("{}/src/data.json", dir), "{\"v\":\"x id=no class=foo aria-describedby=bar title=hit y\"}");
-    let page = page_with("", "<ClickToc id=\"contents\" label=\"Contents\" /><h2 title=\"{v}\">Contents</h2><h2 id=\"\">Next</h2><ClickField label=\"L\" hint=\"H\"><input-mask></input-mask><input\n\tclass='own \"q\"' placeholder=\"{v}\"></ClickField>");
+    let page = page_with("<link rel=\"icon\" href=\"/favicon.ico\">", "<ClickToc id=\"contents\" label=\"Contents\" /><h2 title=\"{v}\">Contents</h2><h2 id=\"\">Next</h2><ClickField label=\"L\" hint=\"H\"><input-mask></input-mask><input\n\tclass='own \"q\"' placeholder=\"{v}\"></ClickField>");
     put(&format!("{}/src/pages/index.click", dir), &format!("---\ntitle = \"A\"\ndata = \"src/data.json\"\n---\n{}", page));
     let m = markup(&strict_html(&dir));
     let input = m.split("<input").nth(2).unwrap().split('>').next().unwrap().to_string();
@@ -4460,6 +4477,157 @@ fn test_v091_cloudflare_worker_efficiency_guard() {
     let cfg = config::SiteConfig::defaults();
     let hdr = security::build_cloudflare_headers(&cfg, &["/wasm-bin/kernel.wasm".to_string()]);
     assert!(hdr.contains("/wasm-bin/*\n  ! Cache-Control\n  Cache-Control: public, max-age=300, stale-while-revalidate=86400"), "expected SWR cache rule for media-only .wasm dir:\n{}", hdr);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v092_favicon_integrity_guard() {
+    let valid_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\"><rect width=\"16\" height=\"16\"/></svg>";
+
+    // 0. Empty pages list produces zero findings
+    let empty_dir = fresh_dir("click-fav-empty");
+    let cfg_def = config::SiteConfig::defaults();
+    let f_empty = guards::favicon_integrity(&empty_dir, &empty_dir, &cfg_def, &[]).unwrap();
+    assert!(f_empty.is_empty(), "empty staging must produce no favicon findings: {:?}", f_empty);
+    let _ = std::fs::remove_dir_all(&empty_dir);
+
+    // 1. Clean valid favicon set passes `click build --strict` with zero favicon findings
+    let dir = fresh_dir("click-fav-clean");
+    put(&format!("{}/click.toml", dir), "site_url = \"https://site.test\"\n[build]\nprecompress = false\n");
+    std::fs::create_dir_all(format!("{}/public", dir)).unwrap();
+    std::fs::write(format!("{}/public/favicon.ico", dir), TEST_VALID_ICO).unwrap();
+    std::fs::write(format!("{}/public/favicon.svg", dir), valid_svg).unwrap();
+    std::fs::write(format!("{}/public/apple-touch-icon.png", dir), TEST_VALID_PNG).unwrap();
+    let clean_head = "<link rel=\"icon\" href=\"/favicon.ico?v=1\" sizes=\"any\"><link rel=\"icon\" href=\"/favicon.svg\" type=\"image/svg+xml\"><link rel=\"apple-touch-icon\" href=\"/apple-touch-icon.png?v=1\"><link rel=\"icon\" href=\"https://cdn.example.test/icon.png\">";
+    put(&format!("{}/src/pages/index.click", dir), &page_with(clean_head, "<p>Home</p>"));
+    assert_eq!(strict_error(&dir, "cloudflare"), "");
+
+    // Direct guard check: data: URI icon is ignored by favicon-link-broken, while non-PNG data: on apple-touch-icon fails format check
+    let data_pages = vec![(
+        "index.html".to_string(),
+        page_with("<link rel=\"icon\" href=\"data:image/svg+xml,<svg/>\"><link rel=\"apple-touch-icon\" href=\"data:image/png;base64,iVBORw0KGgo=\">", ""),
+    )];
+    let f_data_ok = guards::favicon_integrity(&dir, &format!("{}/dist", dir), &cfg_def, &data_pages).unwrap();
+    assert!(f_data_ok.is_empty(), "valid data: icon + PNG data: apple-touch-icon must pass: {:?}", f_data_ok);
+    let data_bad_apple = vec![(
+        "index.html".to_string(),
+        page_with("<link rel=\"icon\" href=\"data:image/svg+xml,<svg/>\"><link rel=\"apple-touch-icon\" href=\"data:image/webp;base64,UklGRg==\">", ""),
+    )];
+    let f_data_bad = guards::favicon_integrity(&dir, &format!("{}/dist", dir), &cfg_def, &data_bad_apple).unwrap();
+    assert!(f_data_bad.iter().any(|f| f.rule == "favicon-apple-touch-format" && f.severity == "error"), "non-PNG data: apple-touch-icon must fail: {:?}", f_data_bad);
+
+    // 2. favicon-ico-missing (Warn, fails --strict)
+    std::fs::remove_file(format!("{}/public/favicon.ico", dir)).unwrap();
+    put(&format!("{}/src/pages/index.click", dir), &page_with("<link rel=\"icon\" href=\"/favicon.svg\" type=\"image/svg+xml\"><link rel=\"apple-touch-icon\" href=\"/apple-touch-icon.png\">", "<p>Home</p>"));
+    let rep = builder::build_site(&dir, true).unwrap();
+    let miss = rep.findings.iter().find(|f| f.rule == "favicon-ico-missing").expect("expected favicon-ico-missing");
+    assert_eq!(miss.severity, "warn");
+    assert!(strict_error(&dir, "cloudflare").contains("[favicon-ico-missing]"));
+
+    // 3. favicon-ico-invalid (Error — catches PNG, SVG, HTML, and empty files renamed to .ico)
+    for (label, bad_bytes) in [
+        ("png", TEST_VALID_PNG),
+        ("svg", valid_svg.as_bytes()),
+        ("html", b"<!doctype html><html><body>404</body></html>" as &[u8]),
+        ("empty", b"" as &[u8]),
+    ] {
+        std::fs::write(format!("{}/public/favicon.ico", dir), bad_bytes).unwrap();
+        let mut opts = builder::BuildOptions::defaults();
+        opts.fail_on_audit_error = false;
+        opts.publish_output = false;
+        let rep = builder::build_site_ex(&dir, &opts).unwrap();
+        let hit = rep.findings.iter().find(|f| f.rule == "favicon-ico-invalid").expect(&format!("expected favicon-ico-invalid for {}", label));
+        assert_eq!(hit.severity, "error", "{}", label);
+        assert!(builder::build_site(&dir, true).is_err(), "favicon-ico-invalid ({}) must fail non-strict build", label);
+    }
+    std::fs::write(format!("{}/public/favicon.ico", dir), TEST_VALID_ICO).unwrap();
+
+    // 4. favicon-link-missing (Warn, fails --strict; inert <template> link does not count; shortcut icon satisfies)
+    put(&format!("{}/src/pages/index.click", dir), &page_with("<link rel=\"canonical\" href=\"https://site.test/\">", "<template><link rel=\"icon\" href=\"/favicon.ico\"></template>"));
+    let rep = builder::build_site(&dir, true).unwrap();
+    let hit = rep.findings.iter().find(|f| f.rule == "favicon-link-missing").expect("expected favicon-link-missing");
+    assert_eq!(hit.severity, "warn");
+    assert!(strict_error(&dir, "cloudflare").contains("[favicon-link-missing]"));
+
+    put(&format!("{}/src/pages/index.click", dir), &page_with("<link rel=\"shortcut icon\" href=\"/favicon.ico\">", "<p>ok</p>"));
+    assert_eq!(strict_error(&dir, "cloudflare"), "");
+
+    // Locale-root homepage (en/index.html without root index.html) is also checked
+    let locale_dir = fresh_dir("click-fav-locale");
+    put(&format!("{}/click.toml", locale_dir), "site_url = \"https://site.test\"\n[build]\nprecompress = false\n");
+    put_valid_favicon(&locale_dir);
+    put(&format!("{}/src/pages/en/index.click", locale_dir), &page_with("", "<p>Hello</p>"));
+    let rep = builder::build_site(&locale_dir, true).unwrap();
+    assert!(rep.findings.iter().any(|f| f.rule == "favicon-link-missing" && f.severity == "warn" && f.message.contains("/en/index.html")));
+    put(&format!("{}/src/pages/en/index.click", locale_dir), &page_with("<link rel=\"icon\" href=\"/favicon.ico\">", "<p>Hello</p>"));
+    assert_eq!(strict_error(&locale_dir, "cloudflare"), "");
+    let _ = std::fs::remove_dir_all(&locale_dir);
+
+    // 5. favicon-apple-touch-format (Error — .webp, .svg, .ico, or .png with non-PNG magic bytes)
+    std::fs::write(format!("{}/public/apple-touch-icon.webp", dir), TEST_VALID_WEBP).unwrap();
+    let mut check_opts = builder::BuildOptions::defaults();
+    check_opts.fail_on_audit_error = false;
+    check_opts.publish_output = false;
+
+    for (label, head, expect_broken) in [
+        ("webp-ext", "<link rel=\"icon\" href=\"/favicon.ico\"><link rel=\"apple-touch-icon\" href=\"/apple-touch-icon.webp\">", false),
+        ("svg-ext", "<link rel=\"icon\" href=\"/favicon.ico\"><link rel=\"apple-touch-icon\" href=\"/favicon.svg\">", false),
+        ("ico-ext", "<link rel=\"icon\" href=\"/favicon.ico\"><link rel=\"apple-touch-icon\" href=\"/favicon.ico\">", false),
+        ("precomposed-webp", "<link rel=\"icon\" href=\"/favicon.ico\"><link rel=\"apple-touch-icon-precomposed\" href=\"/apple-touch-icon.webp\">", false),
+    ] {
+        put(&format!("{}/src/pages/index.click", dir), &page_with(head, "<p>Home</p>"));
+        let rep = builder::build_site_ex(&dir, &check_opts).unwrap();
+        assert!(rep.findings.iter().any(|f| f.rule == "favicon-apple-touch-format" && f.severity == "error"), "expected apple-touch-format error for {}: {:?}", label, rep.findings);
+        assert_eq!(has_rule(&rep.findings, "favicon-link-broken"), expect_broken, "unexpected broken finding for {}: {:?}", label, rep.findings);
+    }
+
+    // .png extension whose bytes are actually WebP fails apple-touch-format AND link-broken
+    std::fs::write(format!("{}/public/apple-touch-icon.png", dir), TEST_VALID_WEBP).unwrap();
+    put(&format!("{}/src/pages/index.click", dir), &page_with("<link rel=\"icon\" href=\"/favicon.ico\"><link rel=\"apple-touch-icon\" href=\"/apple-touch-icon.png\">", "<p>Home</p>"));
+    let rep = builder::build_site_ex(&dir, &check_opts).unwrap();
+    assert!(rep.findings.iter().any(|f| f.rule == "favicon-apple-touch-format" && f.severity == "error"), "WebP disguised as apple-touch-icon.png must fail: {:?}", rep.findings);
+    assert!(rep.findings.iter().any(|f| f.rule == "favicon-link-broken" && f.severity == "error"), "WebP disguised as .png must fail magic check: {:?}", rep.findings);
+    std::fs::write(format!("{}/public/apple-touch-icon.png", dir), TEST_VALID_PNG).unwrap();
+
+    // 6. favicon-link-broken (Error — missing static file or mismatched magic bytes; ignores data:/http(s):/extensionless)
+    // 6a. Missing static file (with query string stripped)
+    put(&format!("{}/src/pages/index.click", dir), &page_with("<link rel=\"icon\" href=\"/does-not-exist.png?v=9\">", "<p>Home</p>"));
+    let rep = builder::build_site_ex(&dir, &check_opts).unwrap();
+    assert!(rep.findings.iter().any(|f| f.rule == "favicon-link-broken" && f.severity == "error" && f.message.contains("/does-not-exist.png")), "{:?}", rep.findings);
+
+    // 6b. Missing apple-touch-icon.png produces favicon-link-broken (not format error)
+    put(&format!("{}/src/pages/index.click", dir), &page_with("<link rel=\"icon\" href=\"/favicon.ico\"><link rel=\"apple-touch-icon\" href=\"/missing-apple.png\">", "<p>Home</p>"));
+    let rep = builder::build_site_ex(&dir, &check_opts).unwrap();
+    assert!(rep.findings.iter().any(|f| f.rule == "favicon-link-broken" && f.severity == "error"));
+    assert!(!has_rule(&rep.findings, "favicon-apple-touch-format"), "{:?}", rep.findings);
+
+    // 6c. Mismatched magic bytes across .png, .svg, .webp, .jpg
+    std::fs::write(format!("{}/public/bad.png", dir), valid_svg).unwrap();
+    std::fs::write(format!("{}/public/bad.svg", dir), "<!doctype html><html><body>not svg</body></html>").unwrap();
+    std::fs::write(format!("{}/public/bad.webp", dir), TEST_VALID_PNG).unwrap();
+    std::fs::write(format!("{}/public/bad.jpg", dir), TEST_VALID_PNG).unwrap();
+    std::fs::write(format!("{}/public/good.jpg", dir), TEST_VALID_JPEG).unwrap();
+
+    for bad_href in ["/bad.png", "/bad.svg", "/bad.webp", "/bad.jpg"] {
+        put(&format!("{}/src/pages/index.click", dir), &page_with(&format!("<link rel=\"icon\" href=\"{}\">", bad_href), "<p>Home</p>"));
+        let rep = builder::build_site_ex(&dir, &check_opts).unwrap();
+        assert!(rep.findings.iter().any(|f| f.rule == "favicon-link-broken" && f.severity == "error"), "expected magic mismatch for {}: {:?}", bad_href, rep.findings);
+    }
+
+    let _ = std::fs::remove_file(format!("{}/public/bad.svg", dir));
+    // Valid JPEG and extensionless route pass cleanly
+    put(&format!("{}/src/pages/index.click", dir), &page_with("<link rel=\"icon\" href=\"/good.jpg\"><link rel=\"icon\" href=\"/api/dynamic-icon\">", "<p>Home</p>"));
+    assert_eq!(strict_error(&dir, "cloudflare"), "");
+
+    // Multi-page deduplication: shared broken link across 3 pages emits one grouped finding
+    put(&format!("{}/src/pages/index.click", dir), &page_with("<link rel=\"icon\" href=\"/missing-shared.png\">", "<p>Home</p>"));
+    put(&format!("{}/src/pages/about.click", dir), &page_with("<link rel=\"icon\" href=\"/missing-shared.png\">", "<p>About</p>"));
+    put(&format!("{}/src/pages/contact.click", dir), &page_with("<link rel=\"icon\" href=\"/missing-shared.png\">", "<p>Contact</p>"));
+    let rep = builder::build_site_ex(&dir, &check_opts).unwrap();
+    let broken: Vec<&security::AuditFinding> = rep.findings.iter().filter(|f| f.rule == "favicon-link-broken").collect();
+    assert_eq!(broken.len(), 1, "expected 1 grouped finding, got {:?}", broken);
+    assert!(broken[0].message.contains("/index.html (and 2 more pages)"), "{}", broken[0].message);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
