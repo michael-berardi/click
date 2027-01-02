@@ -4629,5 +4629,22 @@ fn test_v092_favicon_integrity_guard() {
     assert_eq!(broken.len(), 1, "expected 1 grouped finding, got {:?}", broken);
     assert!(broken[0].message.contains("/index.html (and 2 more pages)"), "{}", broken[0].message);
 
+
+    // Hybrid/SSR site with custom public_dir (.click/assets) + static public/favicon.ico + synthetic shell.html:
+    let hybrid = format!("{}/hybrid", dir);
+    let hybrid_staging = format!("{}/staging", hybrid);
+    std::fs::create_dir_all(format!("{}/public", hybrid)).unwrap();
+    std::fs::create_dir_all(&hybrid_staging).unwrap();
+    std::fs::write(format!("{}/public/favicon.ico", hybrid), &[0x00u8, 0x00, 0x01, 0x00, 0x01, 0x00]).unwrap();
+    let mut hcfg = cfg_def.clone();
+    hcfg.public_dir = ".click/assets".to_string();
+    let shell_pages = vec![("shell.html".to_string(), "<!doctype html><html><head><title>Shell</title></head><body></body></html>".to_string())];
+    let hf = guards::favicon_integrity(&hybrid, &hybrid_staging, &hcfg, &shell_pages).unwrap();
+    assert!(hf.is_empty(), "expected hybrid shell.html + public/favicon.ico to pass, got {:?}", hf);
+
+    // Hybrid/SSR site with invalid public/favicon.ico still fails closed even on shell.html:
+    std::fs::write(format!("{}/public/favicon.ico", hybrid), b"<svg></svg>").unwrap();
+    let hf_bad = guards::favicon_integrity(&hybrid, &hybrid_staging, &hcfg, &shell_pages).unwrap();
+    assert!(hf_bad.iter().any(|x| x.rule == "favicon-ico-invalid"), "expected favicon-ico-invalid on hybrid public/, got {:?}", hf_bad);
     let _ = std::fs::remove_dir_all(&dir);
 }

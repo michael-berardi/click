@@ -1466,7 +1466,11 @@ fn find_homepage<'a>(pages: &'a [(String, String)]) -> Option<&'a (String, Strin
     }) {
         return Some(p);
     }
-    pages.iter().find(|(r, _)| !r.contains('/') && !is_not_found_rel(r))
+    pages.iter().find(|(r, _)| {
+        if r.contains('/') || is_not_found_rel(r) { return false; }
+        let stem = r.strip_suffix(".html").or_else(|| r.strip_suffix(".htm")).unwrap_or("");
+        is_locale_segment(stem)
+    })
 }
 
 fn local_icon_file(page: &str, href: &str, cfg: &SiteConfig) -> Option<String> {
@@ -1516,10 +1520,17 @@ pub fn favicon_integrity(project_dir: &str, staging: &str, cfg: &SiteConfig, pag
     } else {
         String::new()
     };
+    let fallback_public_ico = if !project_dir.is_empty() && cfg.public_dir.trim_matches('/') != "public" {
+        format!("{}/public/favicon.ico", project_dir.trim_end_matches('/'))
+    } else {
+        String::new()
+    };
     let ico_path = if is_regular_file(&staged_ico) {
         Some(staged_ico.as_str())
     } else if !public_ico.is_empty() && is_regular_file(&public_ico) {
         Some(public_ico.as_str())
+    } else if !fallback_public_ico.is_empty() && is_regular_file(&fallback_public_ico) {
+        Some(fallback_public_ico.as_str())
     } else {
         None
     };
@@ -1552,7 +1563,18 @@ pub fn favicon_integrity(project_dir: &str, staging: &str, cfg: &SiteConfig, pag
             return Ok(cached.clone());
         }
         let full = format!("{}/{}", staging_root, rel_path);
-        let res = if is_regular_file(&full) { Some(read_magic_head(&full)?) } else { None };
+        let fallback = if !project_dir.is_empty() && cfg.public_dir.trim_matches('/') != "public" {
+            format!("{}/public/{}", project_dir.trim_end_matches('/'), rel_path)
+        } else {
+            String::new()
+        };
+        let res = if is_regular_file(&full) {
+            Some(read_magic_head(&full)?)
+        } else if !fallback.is_empty() && is_regular_file(&fallback) {
+            Some(read_magic_head(&fallback)?)
+        } else {
+            None
+        };
         magic_cache.insert(rel_path.to_string(), res.clone());
         Ok(res)
     };

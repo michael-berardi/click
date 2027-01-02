@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.3 (2027-01-02)
+
+- **Hybrid/SSR favicon guard refinement**: `guards::favicon_integrity` now resolves static favicon files in `public/` when `public_dir` points to a generated staging folder (e.g., `.click/assets`), and restricts homepage icon checks to `index.html`, `<locale>/index.html`, and `<locale>.html` rather than treating synthetic SSR shell files such as `shell.html` as homepages.
+
 ## 0.9.2 (2027-01-02)
 
 - **Favicon integrity guard (`favicon-ico-missing`, `favicon-ico-invalid`, `favicon-link-missing`, `favicon-apple-touch-format`, `favicon-link-broken`)**: `click check` and `click build` now audit built sites for a valid binary `/favicon.ico` (`00 00 01 00` ICO magic bytes, catching missing files or PNG/SVG/HTML files renamed to `.ico`), presence of `<link rel="icon">` on homepages, PNG-only `apple-touch-icon` targets (rejecting unsupported WebP/SVG), and matching magic bytes for every local icon link.
